@@ -1403,11 +1403,11 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <a
                       href={flowBridgeZipHref}
-                      download="google-flow-auto-bridge-extension.zip"
+                      download="google-flow-auto-bridge-extension-v1.2.0.zip"
                       className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-bold bg-gradient-to-r from-cyan-600 to-indigo-600 text-white hover:brightness-110"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Tải Extension Flow Bridge (.zip)</span>
+                      <span>Tải Extension Flow Bridge v1.2 (.zip)</span>
                     </a>
                     <a
                       href="https://labs.google/fx/tools/flow"
@@ -1429,15 +1429,26 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                   </div>
                 </div>
 
+                {flowBridge?.connected &&
+                  flowBridge.extensionVersion &&
+                  flowBridge.extensionVersion !== '1.2.0' && (
+                    <div className="rounded-lg bg-amber-500/15 border border-amber-500/40 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200">
+                      <strong>Phát hiện Extension bản cũ (v{flowBridge.extensionVersion}):</strong> Bản cũ chỉ nhận diện đúng link{' '}
+                      <code className="font-mono">labs.google/fx/*</code> nên dễ báo &quot;Tab Google Flow: Chưa mở&quot;. Hãy bấm{' '}
+                      <strong>Tải Extension Flow Bridge v1.2 (.zip)</strong>, giải nén đè lên thư mục cũ rồi bấm <strong>Tải lại (Reload)</strong> trên{' '}
+                      <code className="font-mono">chrome://extensions</code> để tự động nhận mọi đường dẫn Google Flow + có nút <strong>Gắn tab hiện tại làm Flow</strong>.
+                    </div>
+                  )}
+
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-[11px]">
                   <div className="lg:col-span-7 rounded-lg bg-white/80 dark:bg-[#0d1328]/90 border border-slate-200 dark:border-slate-400/20 p-2.5 space-y-1">
                     <div className="font-bold text-slate-800 dark:text-slate-100">
-                      Cài đặt 1 lần trong 30 giây (đã nhúng sẵn App URL &amp; Bridge Token):
+                      Cài đặt / Cập nhật v1.2 trong 30 giây (đã nhúng sẵn App URL &amp; Bridge Token):
                     </div>
                     <ol className="list-decimal list-inside space-y-0.5 text-slate-600 dark:text-slate-300">
-                      <li>Bấm <strong>Tải Extension Flow Bridge (.zip)</strong> và giải nén thành 1 thư mục.</li>
-                      <li>Mở Chrome → vào <code className="font-mono font-semibold">chrome://extensions</code> → bật <strong>Developer mode</strong> → bấm <strong>Load unpacked</strong> chọn thư mục vừa giải nén.</li>
-                      <li>Mở tab <code className="font-mono font-semibold">https://labs.google/fx/tools/flow</code> (vào 1 dự án) và giữ tab mở — chọn nguồn <strong>Google Flow · Veo</strong> rồi bấm Chạy trên App.</li>
+                      <li>Bấm <strong>Tải Extension Flow Bridge v1.2 (.zip)</strong> và giải nén thành 1 thư mục (hoặc giải nén đè thư mục cũ).</li>
+                      <li>Mở Chrome → vào <code className="font-mono font-semibold">chrome://extensions</code> → bật <strong>Developer mode</strong> → bấm <strong>Load unpacked</strong> (hoặc bấm <strong>Tải lại ↻</strong> nếu giải nén đè).</li>
+                      <li>Mở tab <code className="font-mono font-semibold">https://labs.google/fx/tools/flow</code> (vào 1 dự án) — bản v1.2 tự nhận diện mọi link Flow, hoặc mở popup tiện ích bấm <strong>Gắn tab hiện tại làm Flow</strong> → <strong>Chạy ngay</strong>.</li>
                     </ol>
                   </div>
 
