@@ -32,7 +32,7 @@ export interface FlowBridgeActiveLease {
   workerId: string;
 }
 
-export const FLOW_BRIDGE_LATEST_VERSION = '1.2.0';
+export const FLOW_BRIDGE_LATEST_VERSION = '1.3.1';
 
 export interface FlowBridgeStatusSnapshot {
   connected: boolean;
@@ -402,10 +402,13 @@ export function buildFlowBridgeExtensionFiles(appUrl: string): Record<string, st
       host_permissions: [
         'https://labs.google/*',
         'https://*.labs.google/*',
+        'https://labs.google.com/*',
+        'https://*.labs.google.com/*',
         'https://flow.google/*',
         'https://*.flow.google/*',
         'https://flow.google.com/*',
         'https://*.flow.google.com/*',
+        'https://*.withgoogle.com/*',
         'https://*.googleusercontent.com/*',
         'https://*.googleapis.com/*',
         'https://storage.googleapis.com/*',
@@ -425,10 +428,13 @@ export function buildFlowBridgeExtensionFiles(appUrl: string): Record<string, st
           matches: [
             'https://labs.google/*',
             'https://*.labs.google/*',
+            'https://labs.google.com/*',
+            'https://*.labs.google.com/*',
             'https://flow.google/*',
             'https://*.flow.google/*',
             'https://flow.google.com/*',
             'https://*.flow.google.com/*',
+            'https://*.withgoogle.com/*',
           ],
           js: ['content.js'],
           run_at: 'document_idle',
@@ -454,6 +460,7 @@ self.DEFAULT_FLOW_BRIDGE_CONFIG = {
 const STORAGE_KEY = 'flow_bridge_settings_v1';
 const STATE_KEY = 'flow_bridge_runtime_v1';
 const PINNED_TAB_KEY = 'flow_bridge_pinned_tab_v1';
+const WORKER_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '1.3.0';
 
 let isClaimingOrRunning = false;
 let currentJob = null;
@@ -470,18 +477,19 @@ async function getSettings() {
 
 async function saveRuntime(patch) {
   const prev = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
-  const next = { ...prev, ...patch, updatedAt: Date.now() };
+  const next = { ...prev, ...patch, workerVersion: WORKER_VERSION, updatedAt: Date.now() };
   await chrome.storage.local.set({ [STATE_KEY]: next });
   return next;
 }
 
-function scoreGoogleFlowUrl(rawUrl) {
+function scoreGoogleFlowUrl(rawUrl, rawTitle) {
   if (!rawUrl || typeof rawUrl !== 'string') return 0;
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return 0;
     const host = (u.hostname || '').toLowerCase();
     const path = (u.pathname || '').toLowerCase();
+    const title = String(rawTitle || '').toLowerCase();
 
     if (
       host === 'flow.google' ||
@@ -490,15 +498,26 @@ function scoreGoogleFlowUrl(rawUrl) {
       host.endsWith('.flow.google.com') ||
       host === 'video.labs.google'
     ) {
-      return path.includes('/project') ? 120 : 105;
+      return path.includes('/project') ? 130 : 110;
     }
 
-    if (host === 'labs.google' || host.endsWith('.labs.google')) {
-      if (path.includes('/flow') && path.includes('/project')) return 120;
+    if (
+      host === 'labs.google' ||
+      host.endsWith('.labs.google') ||
+      host === 'labs.google.com' ||
+      host.endsWith('.labs.google.com')
+    ) {
+      if (path.includes('/flow') && path.includes('/project')) return 130;
+      if (path.includes('/project')) return 120;
       if (path.includes('/flow') || path.includes('/video-fx') || path.includes('/image-fx')) return 100;
       if (path.includes('/fx')) return 80;
       return 45;
     }
+
+    if (host.endsWith('.withgoogle.com') && (path.includes('/flow') || path.includes('/fx') || title.includes('flow'))) {
+      return 70;
+    }
+
     return 0;
   } catch {
     return 0;
@@ -515,38 +534,15 @@ async function getPinnedTab() {
       return null;
     }
     const url = tab.url || tab.pendingUrl || '';
-    if (!url || url.startsWith('chrome://') || url.startsWith('chrome-extension://')) {
+    // CRITICAL: Never allow localhost / App tab / non-Google-Flow URL to stay pinned as Google Flow!
+    if (scoreGoogleFlowUrl(url, tab.title) <= 0) {
+      await chrome.storage.local.remove(PINNED_TAB_KEY);
       return null;
     }
     return tab;
   } catch {
     return null;
   }
-}
-
-async function findFlowTab() {
-  const pinned = await getPinnedTab();
-  if (pinned && pinned.id) return pinned;
-
-  // Query all tabs across all windows (tabs permission is granted) so redirects like
-  // labs.google/fx/vi/tools/flow, labs.google/flow, flow.google, or pendingUrl are ALWAYS found.
-  const allTabs = await chrome.tabs.query({}).catch(() => []);
-  const scored = [];
-  for (const t of allTabs) {
-    if (!t || !t.id) continue;
-    const url = t.url || t.pendingUrl || '';
-    const score = scoreGoogleFlowUrl(url);
-    if (score > 0) {
-      scored.push({ tab: t, score, active: Boolean(t.active) });
-    }
-  }
-  if (scored.length === 0) return null;
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (a.active !== b.active) return a.active ? -1 : 1;
-    return (b.tab.id || 0) - (a.tab.id || 0);
-  });
-  return scored[0].tab;
 }
 
 async function ensureContentScriptReady(tabId) {
@@ -565,10 +561,74 @@ async function ensureContentScriptReady(tabId) {
   }
 }
 
+async function inspectTab(tabId) {
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'FLOW_INSPECT' });
+    if (res && res.ok) return res;
+  } catch {
+    // try injecting once
+    const ok = await ensureContentScriptReady(tabId);
+    if (!ok) return null;
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, { type: 'FLOW_INSPECT' });
+      if (res && res.ok) return res;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function findCandidateFlowTabs() {
+  const seen = new Set();
+  const list = [];
+
+  const pinned = await getPinnedTab();
+  if (pinned && pinned.id) {
+    seen.add(pinned.id);
+    list.push({ tab: pinned, score: 200, pinned: true, active: Boolean(pinned.active) });
+  }
+
+  const allTabs = await chrome.tabs.query({}).catch(() => []);
+  for (const t of allTabs) {
+    if (!t || !t.id || seen.has(t.id)) continue;
+    const url = t.url || t.pendingUrl || '';
+    const score = scoreGoogleFlowUrl(url, t.title);
+    if (score > 0) {
+      seen.add(t.id);
+      list.push({ tab: t, score, pinned: false, active: Boolean(t.active) });
+    }
+  }
+
+  list.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return (b.tab.id || 0) - (a.tab.id || 0);
+  });
+  return list;
+}
+
+async function findFlowTab(preferPromptReady) {
+  const candidates = await findCandidateFlowTabs();
+  if (candidates.length === 0) return null;
+  if (!preferPromptReady || candidates.length === 1) {
+    return candidates[0].tab;
+  }
+
+  // Prefer whichever open Flow tab actually has a live prompt input box mounted!
+  for (const item of candidates) {
+    const info = await inspectTab(item.tab.id);
+    if (info && info.hasPromptInput) {
+      return item.tab;
+    }
+  }
+  return candidates[0].tab;
+}
+
 async function sendHeartbeat() {
   const cfg = await getSettings();
   if (!cfg.appUrl || !cfg.token) return false;
-  const tab = await findFlowTab();
+  const tab = await findFlowTab(false);
   const detectedUrl = tab ? (tab.url || tab.pendingUrl || '') : '';
   const tabReady = Boolean(tab && tab.id);
   try {
@@ -579,7 +639,7 @@ async function sendHeartbeat() {
         'X-Flow-Bridge-Token': cfg.token,
       },
       body: JSON.stringify({
-        extensionVersion: self.DEFAULT_FLOW_BRIDGE_CONFIG.version || '1.2.0',
+        extensionVersion: WORKER_VERSION,
         activeTabUrl: detectedUrl,
         flowTabReady: tabReady,
         busyJobId: currentJob?.jobId || '',
@@ -663,12 +723,31 @@ function dataUrlToBlob(dataUrl, fallbackMime) {
   return new Blob([bytes], { type: mime });
 }
 
+async function runJobOnTabWithRetry(tabId, job) {
+  await ensureContentScriptReady(tabId);
+  try {
+    return await chrome.tabs.sendMessage(tabId, {
+      type: 'FLOW_RUN_JOB',
+      job,
+    });
+  } catch (err) {
+    const msg = String(err?.message || err || '');
+    // If clicking "New project" navigated the page and closed the message port, wait and retry once!
+    await new Promise((r) => setTimeout(r, msg.includes('port closed') ? 3500 : 1200));
+    await ensureContentScriptReady(tabId);
+    return await chrome.tabs.sendMessage(tabId, {
+      type: 'FLOW_RUN_JOB',
+      job,
+    });
+  }
+}
+
 async function pollAndExecuteNextJob() {
   if (isClaimingOrRunning) return;
   const cfg = await getSettings();
   if (!cfg.autoRun || !cfg.appUrl || !cfg.token) return;
 
-  const tab = await findFlowTab();
+  const tab = await findFlowTab(true);
   if (!tab || !tab.id) {
     await saveRuntime({ flowTabReady: false, flowTabUrl: '' });
     return;
@@ -702,28 +781,12 @@ async function pollAndExecuteNextJob() {
       lastStatusText: 'Đang gửi lệnh ' + currentJob.taskCode + ' sang tab Google Flow...',
     });
 
-    // Bring Flow tab into view briefly if it's still loading or discarded so DOM mounts cleanly
     if (tab.discarded) {
       await chrome.tabs.reload(tab.id).catch(() => {});
       await new Promise((r) => setTimeout(r, 2500));
     }
 
-    await ensureContentScriptReady(tab.id);
-
-    let result;
-    try {
-      result = await chrome.tabs.sendMessage(tab.id, {
-        type: 'FLOW_RUN_JOB',
-        job: currentJob,
-      });
-    } catch {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
-      await new Promise((r) => setTimeout(r, 900));
-      result = await chrome.tabs.sendMessage(tab.id, {
-        type: 'FLOW_RUN_JOB',
-        job: currentJob,
-      });
-    }
+    const result = await runJobOnTabWithRetry(tab.id, currentJob);
 
     if (!result || !result.ok) {
       const reason = result?.error || 'Tab Google Flow không trả về tệp kết quả.';
@@ -777,7 +840,6 @@ async function pollAndExecuteNextJob() {
 }
 
 function setupAlarms() {
-  // Chrome MV3 enforces >= 0.5 min alarm interval cleanly without warnings
   chrome.alarms.create('flow_bridge_tick', { periodInMinutes: 0.5 });
 }
 
@@ -803,10 +865,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-// Immediately detect when a Google Flow tab loads, redirects, or becomes active
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   const candidateUrl = changeInfo.url || tab?.url || tab?.pendingUrl || '';
-  if (scoreGoogleFlowUrl(candidateUrl) > 0 && (changeInfo.status === 'complete' || changeInfo.url)) {
+  if (scoreGoogleFlowUrl(candidateUrl, tab?.title) > 0 && (changeInfo.status === 'complete' || changeInfo.url)) {
     void ensureContentScriptReady(tabId).then(() =>
       sendHeartbeat().then((ok) => {
         if (ok) void pollAndExecuteNextJob();
@@ -827,7 +888,6 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   void sendHeartbeat();
 });
 
-// Fast in-memory tick while service worker is warm
 setInterval(() => {
   void sendHeartbeat().then((ok) => {
     if (ok) void pollAndExecuteNextJob();
@@ -838,7 +898,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'FLOW_TAB_READY') {
     void sendHeartbeat().then((ok) => {
       if (ok) void pollAndExecuteNextJob();
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, workerVersion: WORKER_VERSION });
     });
     return true;
   }
@@ -846,12 +906,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void sendHeartbeat().then(async (ok) => {
       const runtime = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
       const pinned = await getPinnedTab();
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+      const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
       sendResponse({
         ok,
+        workerVersion: WORKER_VERSION,
         runtime,
         pinnedTabId: pinned?.id || null,
-        currentTabUrl: activeTab?.url || '',
+        currentTabUrl: activeTab?.url || activeTab?.pendingUrl || '',
         currentTabId: activeTab?.id || null,
       });
     });
@@ -860,12 +921,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'POPUP_POLL_NOW') {
     void sendHeartbeat()
       .then((ok) => (ok ? pollAndExecuteNextJob() : undefined))
-      .then(() => sendResponse({ ok: true }));
+      .then(() => sendResponse({ ok: true, workerVersion: WORKER_VERSION }));
     return true;
   }
   if (msg?.type === 'POPUP_OPEN_OR_FOCUS_FLOW') {
     (async () => {
-      const existing = await findFlowTab();
+      const existing = await findFlowTab(false);
       if (existing && existing.id) {
         await chrome.tabs.update(existing.id, { active: true });
         if (existing.windowId) {
@@ -874,10 +935,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await ensureContentScriptReady(existing.id);
         await sendHeartbeat();
         void pollAndExecuteNextJob();
-        sendResponse({ ok: true, focused: true, tabId: existing.id });
+        sendResponse({ ok: true, focused: true, tabId: existing.id, workerVersion: WORKER_VERSION });
       } else {
         const created = await chrome.tabs.create({ url: 'https://labs.google/fx/tools/flow', active: true });
-        sendResponse({ ok: true, created: true, tabId: created?.id || null });
+        sendResponse({ ok: true, created: true, tabId: created?.id || null, workerVersion: WORKER_VERSION });
       }
     })();
     return true;
@@ -885,16 +946,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'POPUP_PIN_ACTIVE_TAB') {
     (async () => {
       try {
-        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!activeTab || !activeTab.id || !activeTab.url || activeTab.url.startsWith('chrome://')) {
-          sendResponse({ ok: false, error: 'Tab hiện tại không hợp lệ (hãy chuyển sang tab Google Flow trước).' });
+        const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const tabUrl = activeTab?.url || activeTab?.pendingUrl || '';
+        if (!activeTab || !activeTab.id || scoreGoogleFlowUrl(tabUrl, activeTab.title) <= 0) {
+          sendResponse({
+            ok: false,
+            error:
+              'Tab hiện tại (' +
+              (tabUrl || 'không xác định') +
+              ') KHÔNG phải trang Google Flow! Hãy chuyển sang tab labs.google/fx/tools/flow trước rồi bấm lại.',
+          });
           return;
         }
-        await chrome.storage.local.set({ [PINNED_TAB_KEY]: { tabId: activeTab.id, url: activeTab.url } });
+        await chrome.storage.local.set({ [PINNED_TAB_KEY]: { tabId: activeTab.id, url: tabUrl } });
         await ensureContentScriptReady(activeTab.id);
         await sendHeartbeat();
         void pollAndExecuteNextJob();
-        sendResponse({ ok: true, tabId: activeTab.id, url: activeTab.url });
+        sendResponse({ ok: true, tabId: activeTab.id, url: tabUrl, workerVersion: WORKER_VERSION });
       } catch (e) {
         sendResponse({ ok: false, error: String(e?.message || e) });
       }
@@ -927,7 +995,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 `;
 
   const contentJs = `(() => {
-  if (window.__FLOW_AUTO_BRIDGE_LOADED__) return;
+  if (window.__FLOW_AUTO_BRIDGE_LOADED_V131__) return;
+  window.__FLOW_AUTO_BRIDGE_LOADED_V131__ = true;
+  window.__FLOW_AUTO_BRIDGE_LOADED_V13__ = true;
   window.__FLOW_AUTO_BRIDGE_LOADED__ = true;
 
   let hudEl = null;
@@ -938,27 +1008,49 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   let manualResolveFn = null;
 
   function isFlowPageUrl() {
-    const href = (location.href || '').toLowerCase();
+    const host = (location.hostname || '').toLowerCase();
     return (
-      href.includes('flow.google') ||
-      href.includes('/flow') ||
-      href.includes('/fx') ||
-      href.includes('video.labs.google')
+      host === 'labs.google' ||
+      host.endsWith('.labs.google') ||
+      host === 'labs.google.com' ||
+      host.endsWith('.labs.google.com') ||
+      host === 'flow.google' ||
+      host.endsWith('.flow.google') ||
+      host === 'flow.google.com' ||
+      host.endsWith('.flow.google.com') ||
+      host.endsWith('.withgoogle.com')
     );
   }
 
   function queryAllDeep(selector, root = document) {
     const results = [];
+    const seen = new Set();
     const visit = (node) => {
       if (!node || !node.querySelectorAll) return;
       try {
-        node.querySelectorAll(selector).forEach((el) => results.push(el));
+        node.querySelectorAll(selector).forEach((el) => {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+        });
+      } catch {
+        // ignore invalid selector in sub-root
+      }
+      try {
+        const all = node.querySelectorAll('*');
+        for (const el of all) {
+          if (el.shadowRoot) visit(el.shadowRoot);
+          if (el.tagName === 'IFRAME') {
+            try {
+              if (el.contentDocument) visit(el.contentDocument);
+            } catch {
+              // cross-origin iframe
+            }
+          }
+        }
       } catch {
         // ignore
-      }
-      const all = node.querySelectorAll('*');
-      for (const el of all) {
-        if (el.shadowRoot) visit(el.shadowRoot);
       }
     };
     visit(root);
@@ -968,6 +1060,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   function ensureHud() {
     if (hudEl && document.body && document.body.contains(hudEl)) return;
     if (!document.body) return;
+    const oldHud = document.getElementById('n3on-flow-bridge-hud');
+    if (oldHud) oldHud.remove();
+
     hudEl = document.createElement('div');
     hudEl.id = 'n3on-flow-bridge-hud';
     hudEl.style.cssText = [
@@ -975,7 +1070,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       'right:16px',
       'bottom:16px',
       'z-index:2147483647',
-      'width:310px',
+      'width:320px',
       'padding:12px 14px',
       'border-radius:14px',
       'background:rgba(10,14,28,0.94)',
@@ -989,7 +1084,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     const title = document.createElement('div');
     title.style.cssText = 'display:flex;align-items:center;justify-content:space-between;font-weight:700;color:#22d3ee;margin-bottom:6px;';
-    title.textContent = 'Flow Auto-Bridge v1.2 · Đã kết nối';
+    title.textContent = 'Flow Auto-Bridge v${FLOW_BRIDGE_LATEST_VERSION} · Đã kết nối';
 
     hudStatusEl = document.createElement('div');
     hudStatusEl.style.cssText = 'font-weight:600;color:#f8fafc;line-height:1.35;';
@@ -1046,9 +1141,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   function isVisible(el) {
     if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    try {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return (
+        rect.width >= 16 &&
+        rect.height >= 12 &&
+        style.visibility !== 'hidden' &&
+        style.display !== 'none' &&
+        parseFloat(style.opacity || '1') > 0
+      );
+    } catch {
+      return false;
+    }
   }
 
   function snapshotExistingMedia() {
@@ -1125,52 +1230,117 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return null;
   }
 
-  function findPromptInput() {
-    const candidates = queryAllDeep(
-      'textarea, [contenteditable="true"], [role="textbox"], div[data-slate-editor="true"], .ProseMirror'
-    ).filter((el) => isVisible(el) && !el.closest('#n3on-flow-bridge-hud'));
+  function scorePromptElement(el) {
+    if (!el || !isVisible(el)) return -1;
+    if (el.closest && el.closest('#n3on-flow-bridge-hud')) return -1;
+    if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') return -1;
+    if (el.getAttribute('contenteditable') === 'false') return -1;
 
-    if (candidates.length === 0) return null;
-    candidates.sort((a, b) => {
-      const ra = a.getBoundingClientRect();
-      const rb = b.getBoundingClientRect();
-      return rb.width * rb.height - ra.width * ra.height;
-    });
-    return candidates[0];
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 60 || rect.height < 16) return -1;
+
+    const hint = (
+      (el.getAttribute('placeholder') || '') +
+      ' ' +
+      (el.getAttribute('aria-label') || '') +
+      ' ' +
+      (el.getAttribute('data-placeholder') || '') +
+      ' ' +
+      (el.getAttribute('name') || '') +
+      ' ' +
+      (el.id || '') +
+      ' ' +
+      (el.parentElement?.textContent?.slice(0, 120) || '')
+    ).toLowerCase();
+
+    // Avoid top search bars / project rename fields unless nothing else exists
+    if (/search|tìm kiếm|filter|lọc|rename|đổi tên|project title|tên dự án|email|password/.test(hint)) {
+      return 10;
+    }
+
+    let score = Math.min(rect.width * rect.height, 200000) / 500;
+    if (el.tagName === 'TEXTAREA') score += 600;
+    else if (el.hasAttribute('contenteditable') || el.getAttribute('role') === 'textbox') score += 550;
+    else if (el.tagName === 'INPUT') score += 200;
+
+    if (/prompt|generate|describe|video|image|scene|frame|tạo|mô tả|nhập|cảnh|write|type|what do you want|make|imagine|story/.test(hint)) {
+      score += 1000;
+    }
+
+    // Flow's main composer is usually positioned in the lower portion of the workspace
+    if (rect.top >= window.innerHeight * 0.35) {
+      score += 250;
+    }
+
+    return score;
+  }
+
+  function findPromptInput() {
+    const selector = [
+      'textarea',
+      '[contenteditable]:not([contenteditable="false"])',
+      '[role="textbox"]',
+      'div[data-slate-editor="true"]',
+      'div[data-lexical-editor="true"]',
+      '.ProseMirror',
+      'input[type="text"]',
+      'input:not([type])',
+    ].join(', ');
+
+    const scored = queryAllDeep(selector)
+      .map((el) => ({ el, score: scorePromptElement(el) }))
+      .filter((x) => x.score > 20)
+      .sort((a, b) => b.score - a.score);
+
+    return scored.length > 0 ? scored[0].el : null;
+  }
+
+  async function waitForPromptInput(timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const found = findPromptInput();
+      if (found) return found;
+      await sleep(450);
+    }
+    return findPromptInput();
   }
 
   async function tryAutoEnterFlowProject() {
     const enterPatterns = [
+      /^\\+?\\s*new project$/i,
       /new project/i,
       /dự án mới/i,
       /create with flow/i,
       /tạo dự án/i,
       /start creating/i,
-      /bắt đầu/i,
+      /open flow/i,
+      /add to scene/i,
+      /thêm vào cảnh/i,
     ];
-    const clickables = queryAllDeep('button, a').filter(
+    const clickables = queryAllDeep('button, a, [role="button"]').filter(
       (el) => isVisible(el) && !el.disabled && !el.closest('#n3on-flow-bridge-hud')
     );
     for (const pat of enterPatterns) {
       const hit = clickables.find((el) => {
-        const txt = (el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '');
+        const txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
+        if (txt.length > 80) return false;
         return pat.test(txt);
       });
       if (hit) {
         hit.click();
-        for (let i = 0; i < 8; i += 1) {
-          await sleep(600);
-          const found = findPromptInput();
-          if (found) return found;
-        }
+        const found = await waitForPromptInput(7500);
+        if (found) return found;
       }
     }
     return null;
   }
 
   async function fillPrompt(el, text) {
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    el.click();
     el.focus();
-    await sleep(150);
+    await sleep(180);
+
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -1179,26 +1349,46 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
+      // Handle contenteditable / Slate / Lexical / ProseMirror cleanly
+      try {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } catch {
+        // ignore selection errors
+      }
       document.execCommand('selectAll', false);
-      document.execCommand('insertText', false, text);
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      const inserted = document.execCommand('insertText', false, text);
+      if (!inserted || !(el.textContent || '').includes(text.slice(0, 16))) {
+        el.textContent = text;
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      }
     }
-    await sleep(250);
+    await sleep(300);
   }
 
   async function trySwitchFlowMode(kind) {
-    const keywords =
+    const exactOrModePatterns =
       kind === 'image'
-        ? ['image', 'tạo ảnh', 'create image', 'text to image', 'imagen']
-        : ['frames to video', 'ingredients to video', 'text to video', 'video', 'tạo video'];
-    const buttons = queryAllDeep('button, [role="tab"], [role="option"]').filter(
-      (b) => isVisible(b) && !b.closest('#n3on-flow-bridge-hud')
+        ? [/^images?$/i, /create image/i, /text to image/i, /tạo ảnh/i, /hình ảnh/i]
+        : [/frames to video/i, /ingredients to video/i, /text to video/i, /^videos?$/i, /tạo video/i];
+    const forbidden = /add|upload|delete|remove|download|settings|close|xóa|tải|lưu|export|project|dự án/i;
+
+    const buttons = queryAllDeep('button, [role="tab"], [role="option"], [role="radio"]').filter(
+      (b) => isVisible(b) && !b.disabled && !b.closest('#n3on-flow-bridge-hud')
     );
-    for (const kw of keywords) {
-      const hit = buttons.find((b) => (b.textContent || b.getAttribute('aria-label') || '').toLowerCase().includes(kw));
-      if (hit && hit.getAttribute('aria-selected') !== 'true') {
+
+    for (const pat of exactOrModePatterns) {
+      const hit = buttons.find((b) => {
+        const txt = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();
+        if (!txt || txt.length > 36 || forbidden.test(txt)) return false;
+        return pat.test(txt);
+      });
+      if (hit && hit.getAttribute('aria-selected') !== 'true' && hit.getAttribute('aria-checked') !== 'true') {
         hit.click();
-        await sleep(500);
+        await sleep(600);
         return true;
       }
     }
@@ -1234,41 +1424,80 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   function findSubmitButton(promptEl) {
-    const allButtons = queryAllDeep('button').filter(
-      (b) => isVisible(b) && !b.disabled && !b.closest('#n3on-flow-bridge-hud')
-    );
     const labelPatterns = [
       /generate/i,
-      /create/i,
+      /arrow_forward/i,
+      /arrow_upward/i,
       /send/i,
       /submit/i,
-      /arrow_forward/i,
-      /tạo/i,
+      /^create$/i,
+      /^tạo$/i,
+      /^gửi$/i,
     ];
-    for (const pat of labelPatterns) {
-      const match = allButtons.find((b) => {
-        const txt = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '');
-        return pat.test(txt);
-      });
-      if (match) return match;
+    const forbidden = /new project|dự án mới|sign in|đăng nhập|upgrade|nâng cấp|cancel|hủy|close|đóng|add|upload|attach|settings|cài đặt/i;
+    const isEnabledBtn = (b) =>
+      isVisible(b) &&
+      !b.disabled &&
+      b.getAttribute('aria-disabled') !== 'true' &&
+      !b.closest('#n3on-flow-bridge-hud');
+
+    const matchInList = (list) => {
+      for (const pat of labelPatterns) {
+        const found = list.find((b) => {
+          const txt = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+          if (forbidden.test(txt)) return false;
+          return pat.test(txt);
+        });
+        if (found) return found;
+      }
+      return null;
+    };
+
+    // 1. Search inside ancestor containers near the prompt box first!
+    let parent = promptEl?.parentElement;
+    for (let depth = 0; depth < 6 && parent; depth += 1) {
+      const localBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter(isEnabledBtn);
+      if (localBtns.length > 0) {
+        const matched = matchInList(localBtns);
+        if (matched) return matched;
+        if (depth >= 1 && localBtns.length <= 12) {
+          const sortedRight = [...localBtns].sort(
+            (a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right
+          );
+          const candidate = sortedRight.find((b) => {
+            const txt = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();
+            return !forbidden.test(txt) && !/aspect|ratio|model|expand|more|menu|help/i.test(txt);
+          });
+          if (candidate) return candidate;
+        }
+      }
+      parent = parent.parentElement;
     }
-    const container = promptEl?.closest('form') || promptEl?.parentElement?.parentElement;
-    if (container) {
-      const localBtns = Array.from(container.querySelectorAll('button')).filter((b) => isVisible(b) && !b.disabled);
-      if (localBtns.length > 0) return localBtns[localBtns.length - 1];
-    }
-    return null;
+
+    // 2. Fallback to whole page
+    const allButtons = queryAllDeep('button, [role="button"]').filter(isEnabledBtn);
+    return matchInList(allButtons);
   }
 
   async function runFlowJobOnPage(job) {
+    if (!isFlowPageUrl()) {
+      return {
+        ok: false,
+        error:
+          'Tab hiện tại (' +
+          location.hostname +
+          ') không phải trang Google Flow (labs.google / flow.google). Hãy mở tab Google Flow và không gắn nhầm tab App.',
+      };
+    }
+
     activeJobRef = job;
     setHud(
       'Đang chạy [' + job.taskCode + '] · ' + (job.kind === 'image' ? 'Tạo Ảnh Flow' : 'Tạo Video Veo'),
-      'Phiên ' + job.sessionId + ' — Đang chuẩn bị khung nhập...',
+      'Phiên ' + job.sessionId + ' — Đang tìm khung nhập prompt...',
       true
     );
 
-    let promptEl = findPromptInput();
+    let promptEl = await waitForPromptInput(3500);
     if (!promptEl) {
       setHud('[' + job.taskCode + '] Đang tự mở dự án Google Flow...', 'Tìm nút New project / Dự án mới...', true);
       promptEl = await tryAutoEnterFlowProject();
@@ -1276,13 +1505,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     if (promptEl) {
       await trySwitchFlowMode(job.kind);
-      promptEl = findPromptInput() || promptEl;
+      promptEl = (await waitForPromptInput(1500)) || promptEl;
     }
 
     if (!promptEl) {
+      const diagUrl = location.hostname + location.pathname.slice(0, 48);
+      const editablesCount = queryAllDeep('textarea, [contenteditable], [role="textbox"], input[type="text"]').length;
+      const errMsg =
+        'Không tìm thấy ô nhập prompt trên tab Flow (' +
+        diagUrl +
+        ', inputs=' +
+        editablesCount +
+        '). Hãy mở sẵn 1 dự án (New project) trên Google Flow, đảm bảo thấy khung nhập mô tả ở đáy màn hình rồi bấm Chạy lại.';
+      setHud('Chưa thấy ô nhập prompt [' + job.taskCode + ']', 'URL: ' + diagUrl + ' — Hãy vào trong Dự án mới trên Flow.', false);
+      activeJobRef = null;
       return {
         ok: false,
-        error: 'Không tìm thấy ô nhập prompt trên trang Google Flow. Hãy đăng nhập và bấm vào "New project" (Dự án mới) trên tab Google Flow rồi thử lại.',
+        error: errMsg,
       };
     }
 
@@ -1299,14 +1538,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     setHud('[' + job.taskCode + '] Đang điền prompt & bấm Generate...', job.prompt.slice(0, 90) + '...', true);
     await fillPrompt(promptEl, job.prompt);
+    // Give React time to enable the Generate button after prompt input event
+    await sleep(450);
 
     const submitBtn = findSubmitButton(promptEl);
+    let submitInfo = '';
     if (submitBtn) {
       submitBtn.click();
+      submitInfo = (submitBtn.textContent || submitBtn.getAttribute('aria-label') || 'Generate').trim().slice(0, 28);
     } else {
       promptEl.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
       );
+      promptEl.dispatchEvent(
+        new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
+      );
+      submitInfo = 'Enter';
     }
 
     const maxWaitMs = job.kind === 'image' ? 180_000 : 360_000;
@@ -1318,7 +1565,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
         setHud(
           '[' + job.taskCode + '] Đang chờ Google Flow render (' + elapsedSec + 's)...',
-          'Tự động bắt ' + (job.kind === 'image' ? 'ảnh' : 'video MP4') + ' ngay khi xuất hiện (hoặc bấm nút dưới để gửi ngay).',
+          'Đã gửi vào ' + promptEl.tagName + ' → nút [' + submitInfo + ']. Tự động bắt ' + (job.kind === 'image' ? 'ảnh' : 'video MP4') + ' khi xong.',
           true
         );
 
@@ -1361,6 +1608,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true, url: location.href });
       return true;
     }
+    if (msg?.type === 'FLOW_INSPECT') {
+      ensureHud();
+      const promptEl = findPromptInput();
+      sendResponse({
+        ok: true,
+        url: location.href,
+        title: document.title,
+        hasPromptInput: Boolean(promptEl),
+        promptTag: promptEl ? promptEl.tagName : '',
+      });
+      return true;
+    }
     if (msg?.type === 'FLOW_RUN_JOB' && msg.job) {
       void runFlowJobOnPage(msg.job).then((res) => sendResponse(res));
       return true;
@@ -1375,11 +1634,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   <meta charset="utf-8" />
   <title>Google Flow Auto-Bridge</title>
   <style>
-    body { width: 356px; margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif; background: #0a0f1e; color: #e2e8f0; font-size: 12px; }
+    body { width: 364px; margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif; background: #0a0f1e; color: #e2e8f0; font-size: 12px; }
     h1 { margin: 0 0 8px; font-size: 14px; color: #22d3ee; display: flex; justify-content: space-between; align-items: center; }
     .badge { font-size: 10px; padding: 2px 7px; border-radius: 6px; font-weight: 700; }
     .on { background: rgba(16,185,129,0.2); color: #34d399; border: 1px solid rgba(16,185,129,0.45); }
     .off { background: rgba(244,63,94,0.2); color: #fb7185; border: 1px solid rgba(244,63,94,0.45); }
+    .warn { display: none; margin-bottom: 8px; padding: 8px 10px; border-radius: 8px; background: rgba(245,158,11,0.16); border: 1px solid rgba(245,158,11,0.5); color: #fde68a; font-size: 11px; line-height: 1.4; }
+    .warn button { margin-top: 6px; width: 100%; background: #d97706; color: white; }
     label { display: block; margin-top: 8px; font-weight: 600; color: #94a3b8; font-size: 11px; }
     input[type="text"] { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px 9px; border-radius: 8px; border: 1px solid #334155; background: #111827; color: #f8fafc; font-size: 11px; }
     .row { display: flex; gap: 6px; margin-top: 8px; }
@@ -1396,6 +1657,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     <span>Flow Auto-Bridge v${FLOW_BRIDGE_LATEST_VERSION}</span>
     <span id="connBadge" class="badge off">Đang kiểm tra</span>
   </h1>
+  <div id="staleWarn" class="warn">
+    <div>Phát hiện Service Worker đang giữ bản cũ. Hãy bấm nút dưới để nạp bản v${FLOW_BRIDGE_LATEST_VERSION} ngay:</div>
+    <button id="reloadExtBtn" type="button">Nạp lại tiện ích v${FLOW_BRIDGE_LATEST_VERSION} ngay</button>
+  </div>
   <label>Địa chỉ App (Trung Tâm Điều Phối AI)</label>
   <input id="appUrl" type="text" placeholder="http://127.0.0.1:3000 hoặc https://..." />
   <label>Bridge Token</label>
@@ -1420,6 +1685,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 `;
 
   const popupJs = `const STORAGE_KEY = 'flow_bridge_settings_v1';
+const STATE_KEY = 'flow_bridge_runtime_v1';
+const PINNED_TAB_KEY = 'flow_bridge_pinned_tab_v1';
+const EXPECTED_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '1.3.0';
 
 async function loadPopup() {
   const saved = (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] || {};
@@ -1434,70 +1702,159 @@ function shortUrl(u) {
   if (!u) return '';
   try {
     const parsed = new URL(u);
-    return parsed.hostname + parsed.pathname.slice(0, 38);
+    return parsed.hostname + parsed.pathname.slice(0, 42);
   } catch {
-    return String(u).slice(0, 48);
+    return String(u).slice(0, 52);
   }
 }
 
-function refreshStatus() {
-  chrome.runtime.sendMessage({ type: 'POPUP_PING' }, (res) => {
-    const badge = document.getElementById('connBadge');
-    const box = document.getElementById('statusBox');
-    if (res && res.ok) {
-      badge.textContent = 'Trực tuyến';
-      badge.className = 'badge on';
-      const rt = res.runtime || {};
-      const tabLine = rt.flowTabReady
-        ? 'Tab Google Flow: ĐÃ MỞ & SẴN SÀNG' + (rt.flowTabUrl ? ' (' + shortUrl(rt.flowTabUrl) + ')' : '')
-        : 'Tab Google Flow: Chưa thấy tab Flow — bấm "Mở Google Flow" hoặc chuyển sang tab Flow rồi bấm "Gắn tab hiện tại làm Flow"';
-      const lines = [
-        tabLine,
-        'Tác vụ Flow đang chờ: ' + (rt.pendingJobsCount ?? 0),
-        rt.activeJob ? 'Đang xử lý: ' + rt.activeJob.taskCode + ' (' + rt.activeJob.kind + ')' : '',
-        rt.lastStatusText ? 'Trạng thái: ' + rt.lastStatusText : '',
-      ].filter(Boolean);
-      box.textContent = lines.join('\\n');
-    } else {
-      badge.textContent = 'Ngoại tuyến';
-      badge.className = 'badge off';
-      box.textContent = (res?.runtime?.lastError) || 'Không kết nối được App. Kiểm tra App URL & Token.';
+function isFlowUrl(u) {
+  if (!u) return false;
+  const s = String(u).toLowerCase();
+  return s.includes('labs.google') || s.includes('flow.google') || s.includes('withgoogle.com');
+}
+
+function sendBgMessage(payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(payload, (res) => {
+        const err = chrome.runtime.lastError;
+        if (err) resolve({ ok: false, _runtimeError: err.message });
+        else resolve(res || { ok: false });
+      });
+    } catch (e) {
+      resolve({ ok: false, _runtimeError: String(e?.message || e) });
     }
   });
 }
+
+async function getActiveBrowserTab() {
+  const queries = [
+    { active: true, lastFocusedWindow: true },
+    { active: true, currentWindow: true },
+    { active: true },
+  ];
+  for (const q of queries) {
+    try {
+      const tabs = await chrome.tabs.query(q);
+      const valid = (tabs || []).find((t) => t && t.id && (t.url || t.pendingUrl));
+      if (valid) return valid;
+    } catch {
+      // try next query
+    }
+  }
+  return null;
+}
+
+async function refreshStatus() {
+  const badge = document.getElementById('connBadge');
+  const box = document.getElementById('statusBox');
+  const warn = document.getElementById('staleWarn');
+  const res = await sendBgMessage({ type: 'POPUP_PING' });
+
+  if (!res.workerVersion || res.workerVersion !== EXPECTED_VERSION) {
+    if (warn) warn.style.display = 'block';
+  } else if (warn) {
+    warn.style.display = 'none';
+  }
+
+  if (res && res.ok) {
+    badge.textContent = 'Trực tuyến';
+    badge.className = 'badge on';
+    const rt = res.runtime || {};
+    const tabLine = rt.flowTabReady
+      ? 'Tab Google Flow: ĐÃ MỞ & SẴN SÀNG' + (rt.flowTabUrl ? ' (' + shortUrl(rt.flowTabUrl) + ')' : '')
+      : 'Tab Google Flow: Chưa thấy tab Flow — bấm "Mở Google Flow" hoặc chuyển sang tab Flow rồi bấm "Gắn tab hiện tại làm Flow"';
+    const lines = [
+      tabLine,
+      'Tác vụ Flow đang chờ: ' + (rt.pendingJobsCount ?? 0),
+      rt.activeJob ? 'Đang xử lý: ' + rt.activeJob.taskCode + ' (' + rt.activeJob.kind + ')' : '',
+      rt.lastStatusText ? 'Trạng thái: ' + rt.lastStatusText : '',
+    ].filter(Boolean);
+    box.textContent = lines.join('\\n');
+  } else {
+    badge.textContent = 'Ngoại tuyến';
+    badge.className = 'badge off';
+    box.textContent =
+      (res?.runtime?.lastError) ||
+      res?._runtimeError ||
+      'Không kết nối được App. Kiểm tra App URL & Token.';
+  }
+}
+
+document.getElementById('reloadExtBtn').addEventListener('click', () => {
+  chrome.runtime.reload();
+});
 
 document.getElementById('saveBtn').addEventListener('click', async () => {
   const appUrl = document.getElementById('appUrl').value.trim().replace(/\\/+$/, '');
   const token = document.getElementById('token').value.trim();
   const autoRun = document.getElementById('autoRun').checked;
   await chrome.storage.local.set({ [STORAGE_KEY]: { appUrl, token, autoRun } });
-  chrome.runtime.sendMessage({ type: 'POPUP_POLL_NOW' }, () => refreshStatus());
+  await sendBgMessage({ type: 'POPUP_POLL_NOW' });
+  refreshStatus();
 });
 
-document.getElementById('openFlowBtn').addEventListener('click', () => {
-  chrome.runtime.sendMessage({ type: 'POPUP_OPEN_OR_FOCUS_FLOW' }, () => {
-    setTimeout(refreshStatus, 800);
-  });
-});
-
-document.getElementById('pinTabBtn').addEventListener('click', () => {
+// Direct chrome.tabs call from popup so "Mở Google Flow" ALWAYS works immediately
+document.getElementById('openFlowBtn').addEventListener('click', async () => {
   const box = document.getElementById('statusBox');
-  chrome.runtime.sendMessage({ type: 'POPUP_PIN_ACTIVE_TAB' }, (res) => {
-    if (res && res.ok) {
-      box.textContent = 'Đã gắn tab hiện tại làm Google Flow (' + shortUrl(res.url) + ') — đang kiểm tra tác vụ chờ...';
-      setTimeout(refreshStatus, 600);
+  try {
+    const allTabs = await chrome.tabs.query({}).catch(() => []);
+    const existing = allTabs.find((t) => t && t.id && isFlowUrl(t.url || t.pendingUrl));
+    if (existing && existing.id) {
+      await chrome.tabs.update(existing.id, { active: true });
+      if (existing.windowId) {
+        await chrome.windows.update(existing.windowId, { focused: true }).catch(() => {});
+      }
+      box.textContent = 'Đã chuyển sang tab Google Flow (' + shortUrl(existing.url || existing.pendingUrl) + ')';
     } else {
-      box.textContent = res?.error || 'Không thể gắn tab hiện tại.';
+      await chrome.tabs.create({ url: 'https://labs.google/fx/tools/flow', active: true });
+      box.textContent = 'Đã mở tab Google Flow mới — hãy đăng nhập và mở 1 Dự án mới (New project).';
     }
-  });
+    void sendBgMessage({ type: 'POPUP_POLL_NOW' });
+    setTimeout(refreshStatus, 800);
+  } catch (e) {
+    box.textContent = 'Lỗi mở Google Flow: ' + String(e?.message || e);
+  }
 });
 
-document.getElementById('runNowBtn').addEventListener('click', () => {
+// Direct pin + script injection from popup ONLY for real Google Flow tabs (never localhost / App tab!)
+document.getElementById('pinTabBtn').addEventListener('click', async () => {
+  const box = document.getElementById('statusBox');
+  try {
+    const activeTab = await getActiveBrowserTab();
+    const tabUrl = activeTab?.url || activeTab?.pendingUrl || '';
+    if (!activeTab || !activeTab.id || !isFlowUrl(tabUrl)) {
+      await chrome.storage.local.remove(PINNED_TAB_KEY);
+      box.textContent =
+        'KHÔNG gắn được tab "' +
+        (shortUrl(tabUrl) || 'trang hiện tại') +
+        '" vì đây KHÔNG phải trang Google Flow!\\nHãy bấm "Mở Google Flow" hoặc chuyển sang tab labs.google/fx/tools/flow trước rồi mới bấm lại.';
+      return;
+    }
+    await chrome.storage.local.set({ [PINNED_TAB_KEY]: { tabId: activeTab.id, url: tabUrl } });
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: activeTab.id }, files: ['content.js'] });
+    } catch {
+      // already injected or host permissions
+    }
+    const prev = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
+    await chrome.storage.local.set({
+      [STATE_KEY]: { ...prev, flowTabReady: true, flowTabUrl: tabUrl, updatedAt: Date.now() },
+    });
+    box.textContent = 'Đã gắn tab Google Flow (' + shortUrl(tabUrl) + ') — đang kiểm tra tác vụ chờ...';
+    await sendBgMessage({ type: 'POPUP_POLL_NOW' });
+    setTimeout(refreshStatus, 600);
+  } catch (e) {
+    box.textContent = 'Lỗi gắn tab hiện tại: ' + String(e?.message || e);
+  }
+});
+
+document.getElementById('runNowBtn').addEventListener('click', async () => {
   const box = document.getElementById('statusBox');
   box.textContent = 'Đang quét & đẩy tác vụ Flow đang chờ...';
-  chrome.runtime.sendMessage({ type: 'POPUP_POLL_NOW' }, () => {
-    setTimeout(refreshStatus, 700);
-  });
+  await sendBgMessage({ type: 'POPUP_POLL_NOW' });
+  setTimeout(refreshStatus, 700);
 });
 
 loadPopup();
@@ -1511,12 +1868,12 @@ Gói Extension này đã tự động cấu hình sẵn:
 - Bridge Token: ${cfg.token}
 
 CÁCH CÀI / CẬP NHẬT TRONG 30 GIÂY:
-1. Giải nén tệp ZIP này thành một thư mục trên máy tính (nếu đã cài bản cũ v1.1.0, hãy giải nén đè hoặc xóa bản cũ).
+1. Giải nén tệp ZIP này thành một thư mục trên máy tính (nếu đã cài bản cũ, hãy giải nén đè hoặc xóa bản cũ).
 2. Mở trình duyệt Chrome đã đăng nhập tài khoản Google Flow (labs.google/fx/tools/flow).
 3. Truy cập: chrome://extensions
 4. Bật công tắc "Developer mode" (Chế độ dành cho nhà phát triển) ở góc trên bên phải.
 5. Bấm "Load unpacked" (Tải tiện ích đã giải nén) và chọn thư mục vừa giải nén (hoặc bấm nút Tải lại ↻ nếu giải nén đè).
-6. Mở tab https://labs.google/fx/tools/flow (vào 1 dự án mới) — Extension v1.2.0 tự động nhận diện mọi đường dẫn Google Flow (kể cả /fx/vi/tools/flow, /flow, flow.google) và có nút "Gắn tab hiện tại làm Flow" + "Chạy ngay" ngay trong popup tiện ích.
+6. Mở tab https://labs.google/fx/tools/flow → bấm "New project" (Dự án mới) để thấy khung nhập prompt ở đáy màn hình.
 7. Quay lại App → Trung Tâm Điều Phối AI → Chọn nguồn "Google Flow · Veo" và bấm Chạy!
 `;
 

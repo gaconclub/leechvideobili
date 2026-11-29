@@ -1,5 +1,7 @@
 (() => {
-  if (window.__FLOW_AUTO_BRIDGE_LOADED__) return;
+  if (window.__FLOW_AUTO_BRIDGE_LOADED_V131__) return;
+  window.__FLOW_AUTO_BRIDGE_LOADED_V131__ = true;
+  window.__FLOW_AUTO_BRIDGE_LOADED_V13__ = true;
   window.__FLOW_AUTO_BRIDGE_LOADED__ = true;
 
   let hudEl = null;
@@ -10,27 +12,49 @@
   let manualResolveFn = null;
 
   function isFlowPageUrl() {
-    const href = (location.href || '').toLowerCase();
+    const host = (location.hostname || '').toLowerCase();
     return (
-      href.includes('flow.google') ||
-      href.includes('/flow') ||
-      href.includes('/fx') ||
-      href.includes('video.labs.google')
+      host === 'labs.google' ||
+      host.endsWith('.labs.google') ||
+      host === 'labs.google.com' ||
+      host.endsWith('.labs.google.com') ||
+      host === 'flow.google' ||
+      host.endsWith('.flow.google') ||
+      host === 'flow.google.com' ||
+      host.endsWith('.flow.google.com') ||
+      host.endsWith('.withgoogle.com')
     );
   }
 
   function queryAllDeep(selector, root = document) {
     const results = [];
+    const seen = new Set();
     const visit = (node) => {
       if (!node || !node.querySelectorAll) return;
       try {
-        node.querySelectorAll(selector).forEach((el) => results.push(el));
+        node.querySelectorAll(selector).forEach((el) => {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+        });
+      } catch {
+        // ignore invalid selector in sub-root
+      }
+      try {
+        const all = node.querySelectorAll('*');
+        for (const el of all) {
+          if (el.shadowRoot) visit(el.shadowRoot);
+          if (el.tagName === 'IFRAME') {
+            try {
+              if (el.contentDocument) visit(el.contentDocument);
+            } catch {
+              // cross-origin iframe
+            }
+          }
+        }
       } catch {
         // ignore
-      }
-      const all = node.querySelectorAll('*');
-      for (const el of all) {
-        if (el.shadowRoot) visit(el.shadowRoot);
       }
     };
     visit(root);
@@ -40,6 +64,9 @@
   function ensureHud() {
     if (hudEl && document.body && document.body.contains(hudEl)) return;
     if (!document.body) return;
+    const oldHud = document.getElementById('n3on-flow-bridge-hud');
+    if (oldHud) oldHud.remove();
+
     hudEl = document.createElement('div');
     hudEl.id = 'n3on-flow-bridge-hud';
     hudEl.style.cssText = [
@@ -47,7 +74,7 @@
       'right:16px',
       'bottom:16px',
       'z-index:2147483647',
-      'width:310px',
+      'width:320px',
       'padding:12px 14px',
       'border-radius:14px',
       'background:rgba(10,14,28,0.94)',
@@ -61,7 +88,7 @@
 
     const title = document.createElement('div');
     title.style.cssText = 'display:flex;align-items:center;justify-content:space-between;font-weight:700;color:#22d3ee;margin-bottom:6px;';
-    title.textContent = 'Flow Auto-Bridge v1.2 · Đã kết nối';
+    title.textContent = 'Flow Auto-Bridge v1.3.1 · Đã kết nối';
 
     hudStatusEl = document.createElement('div');
     hudStatusEl.style.cssText = 'font-weight:600;color:#f8fafc;line-height:1.35;';
@@ -118,9 +145,19 @@
 
   function isVisible(el) {
     if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    try {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return (
+        rect.width >= 16 &&
+        rect.height >= 12 &&
+        style.visibility !== 'hidden' &&
+        style.display !== 'none' &&
+        parseFloat(style.opacity || '1') > 0
+      );
+    } catch {
+      return false;
+    }
   }
 
   function snapshotExistingMedia() {
@@ -197,52 +234,117 @@
     return null;
   }
 
-  function findPromptInput() {
-    const candidates = queryAllDeep(
-      'textarea, [contenteditable="true"], [role="textbox"], div[data-slate-editor="true"], .ProseMirror'
-    ).filter((el) => isVisible(el) && !el.closest('#n3on-flow-bridge-hud'));
+  function scorePromptElement(el) {
+    if (!el || !isVisible(el)) return -1;
+    if (el.closest && el.closest('#n3on-flow-bridge-hud')) return -1;
+    if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') return -1;
+    if (el.getAttribute('contenteditable') === 'false') return -1;
 
-    if (candidates.length === 0) return null;
-    candidates.sort((a, b) => {
-      const ra = a.getBoundingClientRect();
-      const rb = b.getBoundingClientRect();
-      return rb.width * rb.height - ra.width * ra.height;
-    });
-    return candidates[0];
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 60 || rect.height < 16) return -1;
+
+    const hint = (
+      (el.getAttribute('placeholder') || '') +
+      ' ' +
+      (el.getAttribute('aria-label') || '') +
+      ' ' +
+      (el.getAttribute('data-placeholder') || '') +
+      ' ' +
+      (el.getAttribute('name') || '') +
+      ' ' +
+      (el.id || '') +
+      ' ' +
+      (el.parentElement?.textContent?.slice(0, 120) || '')
+    ).toLowerCase();
+
+    // Avoid top search bars / project rename fields unless nothing else exists
+    if (/search|tìm kiếm|filter|lọc|rename|đổi tên|project title|tên dự án|email|password/.test(hint)) {
+      return 10;
+    }
+
+    let score = Math.min(rect.width * rect.height, 200000) / 500;
+    if (el.tagName === 'TEXTAREA') score += 600;
+    else if (el.hasAttribute('contenteditable') || el.getAttribute('role') === 'textbox') score += 550;
+    else if (el.tagName === 'INPUT') score += 200;
+
+    if (/prompt|generate|describe|video|image|scene|frame|tạo|mô tả|nhập|cảnh|write|type|what do you want|make|imagine|story/.test(hint)) {
+      score += 1000;
+    }
+
+    // Flow's main composer is usually positioned in the lower portion of the workspace
+    if (rect.top >= window.innerHeight * 0.35) {
+      score += 250;
+    }
+
+    return score;
+  }
+
+  function findPromptInput() {
+    const selector = [
+      'textarea',
+      '[contenteditable]:not([contenteditable="false"])',
+      '[role="textbox"]',
+      'div[data-slate-editor="true"]',
+      'div[data-lexical-editor="true"]',
+      '.ProseMirror',
+      'input[type="text"]',
+      'input:not([type])',
+    ].join(', ');
+
+    const scored = queryAllDeep(selector)
+      .map((el) => ({ el, score: scorePromptElement(el) }))
+      .filter((x) => x.score > 20)
+      .sort((a, b) => b.score - a.score);
+
+    return scored.length > 0 ? scored[0].el : null;
+  }
+
+  async function waitForPromptInput(timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const found = findPromptInput();
+      if (found) return found;
+      await sleep(450);
+    }
+    return findPromptInput();
   }
 
   async function tryAutoEnterFlowProject() {
     const enterPatterns = [
+      /^\+?\s*new project$/i,
       /new project/i,
       /dự án mới/i,
       /create with flow/i,
       /tạo dự án/i,
       /start creating/i,
-      /bắt đầu/i,
+      /open flow/i,
+      /add to scene/i,
+      /thêm vào cảnh/i,
     ];
-    const clickables = queryAllDeep('button, a').filter(
+    const clickables = queryAllDeep('button, a, [role="button"]').filter(
       (el) => isVisible(el) && !el.disabled && !el.closest('#n3on-flow-bridge-hud')
     );
     for (const pat of enterPatterns) {
       const hit = clickables.find((el) => {
-        const txt = (el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '');
+        const txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
+        if (txt.length > 80) return false;
         return pat.test(txt);
       });
       if (hit) {
         hit.click();
-        for (let i = 0; i < 8; i += 1) {
-          await sleep(600);
-          const found = findPromptInput();
-          if (found) return found;
-        }
+        const found = await waitForPromptInput(7500);
+        if (found) return found;
       }
     }
     return null;
   }
 
   async function fillPrompt(el, text) {
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    el.click();
     el.focus();
-    await sleep(150);
+    await sleep(180);
+
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -251,26 +353,46 @@
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
+      // Handle contenteditable / Slate / Lexical / ProseMirror cleanly
+      try {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } catch {
+        // ignore selection errors
+      }
       document.execCommand('selectAll', false);
-      document.execCommand('insertText', false, text);
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      const inserted = document.execCommand('insertText', false, text);
+      if (!inserted || !(el.textContent || '').includes(text.slice(0, 16))) {
+        el.textContent = text;
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      }
     }
-    await sleep(250);
+    await sleep(300);
   }
 
   async function trySwitchFlowMode(kind) {
-    const keywords =
+    const exactOrModePatterns =
       kind === 'image'
-        ? ['image', 'tạo ảnh', 'create image', 'text to image', 'imagen']
-        : ['frames to video', 'ingredients to video', 'text to video', 'video', 'tạo video'];
-    const buttons = queryAllDeep('button, [role="tab"], [role="option"]').filter(
-      (b) => isVisible(b) && !b.closest('#n3on-flow-bridge-hud')
+        ? [/^images?$/i, /create image/i, /text to image/i, /tạo ảnh/i, /hình ảnh/i]
+        : [/frames to video/i, /ingredients to video/i, /text to video/i, /^videos?$/i, /tạo video/i];
+    const forbidden = /add|upload|delete|remove|download|settings|close|xóa|tải|lưu|export|project|dự án/i;
+
+    const buttons = queryAllDeep('button, [role="tab"], [role="option"], [role="radio"]').filter(
+      (b) => isVisible(b) && !b.disabled && !b.closest('#n3on-flow-bridge-hud')
     );
-    for (const kw of keywords) {
-      const hit = buttons.find((b) => (b.textContent || b.getAttribute('aria-label') || '').toLowerCase().includes(kw));
-      if (hit && hit.getAttribute('aria-selected') !== 'true') {
+
+    for (const pat of exactOrModePatterns) {
+      const hit = buttons.find((b) => {
+        const txt = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();
+        if (!txt || txt.length > 36 || forbidden.test(txt)) return false;
+        return pat.test(txt);
+      });
+      if (hit && hit.getAttribute('aria-selected') !== 'true' && hit.getAttribute('aria-checked') !== 'true') {
         hit.click();
-        await sleep(500);
+        await sleep(600);
         return true;
       }
     }
@@ -306,41 +428,80 @@
   }
 
   function findSubmitButton(promptEl) {
-    const allButtons = queryAllDeep('button').filter(
-      (b) => isVisible(b) && !b.disabled && !b.closest('#n3on-flow-bridge-hud')
-    );
     const labelPatterns = [
       /generate/i,
-      /create/i,
+      /arrow_forward/i,
+      /arrow_upward/i,
       /send/i,
       /submit/i,
-      /arrow_forward/i,
-      /tạo/i,
+      /^create$/i,
+      /^tạo$/i,
+      /^gửi$/i,
     ];
-    for (const pat of labelPatterns) {
-      const match = allButtons.find((b) => {
-        const txt = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '');
-        return pat.test(txt);
-      });
-      if (match) return match;
+    const forbidden = /new project|dự án mới|sign in|đăng nhập|upgrade|nâng cấp|cancel|hủy|close|đóng|add|upload|attach|settings|cài đặt/i;
+    const isEnabledBtn = (b) =>
+      isVisible(b) &&
+      !b.disabled &&
+      b.getAttribute('aria-disabled') !== 'true' &&
+      !b.closest('#n3on-flow-bridge-hud');
+
+    const matchInList = (list) => {
+      for (const pat of labelPatterns) {
+        const found = list.find((b) => {
+          const txt = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+          if (forbidden.test(txt)) return false;
+          return pat.test(txt);
+        });
+        if (found) return found;
+      }
+      return null;
+    };
+
+    // 1. Search inside ancestor containers near the prompt box first!
+    let parent = promptEl?.parentElement;
+    for (let depth = 0; depth < 6 && parent; depth += 1) {
+      const localBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter(isEnabledBtn);
+      if (localBtns.length > 0) {
+        const matched = matchInList(localBtns);
+        if (matched) return matched;
+        if (depth >= 1 && localBtns.length <= 12) {
+          const sortedRight = [...localBtns].sort(
+            (a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right
+          );
+          const candidate = sortedRight.find((b) => {
+            const txt = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();
+            return !forbidden.test(txt) && !/aspect|ratio|model|expand|more|menu|help/i.test(txt);
+          });
+          if (candidate) return candidate;
+        }
+      }
+      parent = parent.parentElement;
     }
-    const container = promptEl?.closest('form') || promptEl?.parentElement?.parentElement;
-    if (container) {
-      const localBtns = Array.from(container.querySelectorAll('button')).filter((b) => isVisible(b) && !b.disabled);
-      if (localBtns.length > 0) return localBtns[localBtns.length - 1];
-    }
-    return null;
+
+    // 2. Fallback to whole page
+    const allButtons = queryAllDeep('button, [role="button"]').filter(isEnabledBtn);
+    return matchInList(allButtons);
   }
 
   async function runFlowJobOnPage(job) {
+    if (!isFlowPageUrl()) {
+      return {
+        ok: false,
+        error:
+          'Tab hiện tại (' +
+          location.hostname +
+          ') không phải trang Google Flow (labs.google / flow.google). Hãy mở tab Google Flow và không gắn nhầm tab App.',
+      };
+    }
+
     activeJobRef = job;
     setHud(
       'Đang chạy [' + job.taskCode + '] · ' + (job.kind === 'image' ? 'Tạo Ảnh Flow' : 'Tạo Video Veo'),
-      'Phiên ' + job.sessionId + ' — Đang chuẩn bị khung nhập...',
+      'Phiên ' + job.sessionId + ' — Đang tìm khung nhập prompt...',
       true
     );
 
-    let promptEl = findPromptInput();
+    let promptEl = await waitForPromptInput(3500);
     if (!promptEl) {
       setHud('[' + job.taskCode + '] Đang tự mở dự án Google Flow...', 'Tìm nút New project / Dự án mới...', true);
       promptEl = await tryAutoEnterFlowProject();
@@ -348,13 +509,23 @@
 
     if (promptEl) {
       await trySwitchFlowMode(job.kind);
-      promptEl = findPromptInput() || promptEl;
+      promptEl = (await waitForPromptInput(1500)) || promptEl;
     }
 
     if (!promptEl) {
+      const diagUrl = location.hostname + location.pathname.slice(0, 48);
+      const editablesCount = queryAllDeep('textarea, [contenteditable], [role="textbox"], input[type="text"]').length;
+      const errMsg =
+        'Không tìm thấy ô nhập prompt trên tab Flow (' +
+        diagUrl +
+        ', inputs=' +
+        editablesCount +
+        '). Hãy mở sẵn 1 dự án (New project) trên Google Flow, đảm bảo thấy khung nhập mô tả ở đáy màn hình rồi bấm Chạy lại.';
+      setHud('Chưa thấy ô nhập prompt [' + job.taskCode + ']', 'URL: ' + diagUrl + ' — Hãy vào trong Dự án mới trên Flow.', false);
+      activeJobRef = null;
       return {
         ok: false,
-        error: 'Không tìm thấy ô nhập prompt trên trang Google Flow. Hãy đăng nhập và bấm vào "New project" (Dự án mới) trên tab Google Flow rồi thử lại.',
+        error: errMsg,
       };
     }
 
@@ -371,14 +542,22 @@
 
     setHud('[' + job.taskCode + '] Đang điền prompt & bấm Generate...', job.prompt.slice(0, 90) + '...', true);
     await fillPrompt(promptEl, job.prompt);
+    // Give React time to enable the Generate button after prompt input event
+    await sleep(450);
 
     const submitBtn = findSubmitButton(promptEl);
+    let submitInfo = '';
     if (submitBtn) {
       submitBtn.click();
+      submitInfo = (submitBtn.textContent || submitBtn.getAttribute('aria-label') || 'Generate').trim().slice(0, 28);
     } else {
       promptEl.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
       );
+      promptEl.dispatchEvent(
+        new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
+      );
+      submitInfo = 'Enter';
     }
 
     const maxWaitMs = job.kind === 'image' ? 180_000 : 360_000;
@@ -390,7 +569,7 @@
         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
         setHud(
           '[' + job.taskCode + '] Đang chờ Google Flow render (' + elapsedSec + 's)...',
-          'Tự động bắt ' + (job.kind === 'image' ? 'ảnh' : 'video MP4') + ' ngay khi xuất hiện (hoặc bấm nút dưới để gửi ngay).',
+          'Đã gửi vào ' + promptEl.tagName + ' → nút [' + submitInfo + ']. Tự động bắt ' + (job.kind === 'image' ? 'ảnh' : 'video MP4') + ' khi xong.',
           true
         );
 
@@ -431,6 +610,18 @@
     if (msg?.type === 'FLOW_PING') {
       ensureHud();
       sendResponse({ ok: true, url: location.href });
+      return true;
+    }
+    if (msg?.type === 'FLOW_INSPECT') {
+      ensureHud();
+      const promptEl = findPromptInput();
+      sendResponse({
+        ok: true,
+        url: location.href,
+        title: document.title,
+        hasPromptInput: Boolean(promptEl),
+        promptTag: promptEl ? promptEl.tagName : '',
+      });
       return true;
     }
     if (msg?.type === 'FLOW_RUN_JOB' && msg.job) {
