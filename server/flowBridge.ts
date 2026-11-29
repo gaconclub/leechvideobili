@@ -32,7 +32,7 @@ export interface FlowBridgeActiveLease {
   workerId: string;
 }
 
-export const FLOW_BRIDGE_LATEST_VERSION = '1.3.1';
+export const FLOW_BRIDGE_LATEST_VERSION = '1.4.0';
 
 export interface FlowBridgeStatusSnapshot {
   connected: boolean;
@@ -464,6 +464,39 @@ const WORKER_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRI
 
 let isClaimingOrRunning = false;
 let currentJob = null;
+let pendingRestoreTab = null;
+
+async function focusTabForSubmit(tabId) {
+  try {
+    const target = await chrome.tabs.get(tabId).catch(() => null);
+    if (!target || !target.id) return false;
+    const [activeBefore] = await chrome.tabs.query({ active: true, windowId: target.windowId }).catch(() => []);
+    if (activeBefore && activeBefore.id && activeBefore.id !== tabId && !pendingRestoreTab) {
+      pendingRestoreTab = { tabId: activeBefore.id, windowId: activeBefore.windowId };
+    }
+    if (!target.active) {
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 380));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function restorePreviousTabIfNeeded() {
+  const prev = pendingRestoreTab;
+  pendingRestoreTab = null;
+  if (!prev || !prev.tabId) return;
+  try {
+    const stillExists = await chrome.tabs.get(prev.tabId).catch(() => null);
+    if (stillExists && stillExists.id) {
+      await chrome.tabs.update(prev.tabId, { active: true }).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
 
 async function getSettings() {
   const res = await chrome.storage.local.get(STORAGE_KEY);
@@ -786,6 +819,10 @@ async function pollAndExecuteNextJob() {
       await new Promise((r) => setTimeout(r, 2500));
     }
 
+    // Briefly focus Flow tab so React/Slate/Lexical & pointer events run un-throttled;
+    // content.js sends FLOW_SUBMIT_CONFIRMED right after Flow starts generating to restore previous tab.
+    await focusTabForSubmit(tab.id);
+
     const result = await runJobOnTabWithRetry(tab.id, currentJob);
 
     if (!result || !result.ok) {
@@ -824,6 +861,8 @@ async function pollAndExecuteNextJob() {
       activeJob: null,
       lastStatusText: 'Hoàn tất ' + currentJob.taskCode + ' và đã gửi về App!',
     });
+    // Chain seamlessly to the next queued scene!
+    setTimeout(() => void pollAndExecuteNextJob(), 1500);
   } catch (err) {
     if (currentJob) {
       await reportJobFailure(currentJob, String(err?.message || err));
@@ -833,6 +872,7 @@ async function pollAndExecuteNextJob() {
       lastStatusText: 'Lỗi thực thi: ' + String(err?.message || err),
     });
   } finally {
+    await restorePreviousTabIfNeeded();
     currentJob = null;
     isClaimingOrRunning = false;
     void sendHeartbeat();
@@ -900,6 +940,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (ok) void pollAndExecuteNextJob();
       sendResponse({ ok: true, workerVersion: WORKER_VERSION });
     });
+    return true;
+  }
+  if (msg?.type === 'FLOW_FOCUS_FOR_SUBMIT') {
+    const tabId = sender?.tab?.id;
+    void (tabId ? focusTabForSubmit(tabId) : Promise.resolve(false)).then((ok) => {
+      sendResponse({ ok });
+    });
+    return true;
+  }
+  if (msg?.type === 'FLOW_SUBMIT_CONFIRMED') {
+    // Wait briefly so any click animations settle, then restore user's previous tab
+    setTimeout(() => void restorePreviousTabIfNeeded(), 900);
+    sendResponse({ ok: true });
     return true;
   }
   if (msg?.type === 'POPUP_PING') {
@@ -995,17 +1048,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 `;
 
   const contentJs = `(() => {
-  if (window.__FLOW_AUTO_BRIDGE_LOADED_V131__) return;
+  if (window.__FLOW_AUTO_BRIDGE_LOADED_V140__) return;
+  window.__FLOW_AUTO_BRIDGE_LOADED_V140__ = true;
   window.__FLOW_AUTO_BRIDGE_LOADED_V131__ = true;
   window.__FLOW_AUTO_BRIDGE_LOADED_V13__ = true;
   window.__FLOW_AUTO_BRIDGE_LOADED__ = true;
+
+  const LEARNED_SUBMIT_KEY = 'flow_bridge_learned_submit_v1';
 
   let hudEl = null;
   let hudStatusEl = null;
   let hudSubEl = null;
   let hudCaptureBtn = null;
+  let hudLearnBtn = null;
   let activeJobRef = null;
   let manualResolveFn = null;
+  let isLearningSubmit = false;
 
   function isFlowPageUrl() {
     const host = (location.hostname || '').toLowerCase();
@@ -1121,21 +1179,70 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     });
 
+    hudLearnBtn = document.createElement('button');
+    hudLearnBtn.type = 'button';
+    hudLearnBtn.textContent = 'Ghi nhớ nút Gửi trên Flow (1 lần)';
+    hudLearnBtn.style.cssText = [
+      'display:none',
+      'margin-top:6px',
+      'width:100%',
+      'padding:6px 10px',
+      'border-radius:8px',
+      'border:1px solid rgba(245,158,11,0.55)',
+      'background:rgba(245,158,11,0.18)',
+      'color:#fde68a',
+      'font-weight:700',
+      'font-size:11px',
+      'cursor:pointer',
+    ].join(';');
+    hudLearnBtn.addEventListener('click', () => {
+      isLearningSubmit = true;
+      setHud('Hãy bấm 1 lần vào nút Gửi/Tạo trên Flow', 'Tiện ích sẽ tự ghi nhớ nút này cho mọi cảnh tiếp theo!', true);
+    });
+
     hudEl.appendChild(title);
     hudEl.appendChild(hudStatusEl);
     hudEl.appendChild(hudSubEl);
     hudEl.appendChild(hudCaptureBtn);
+    hudEl.appendChild(hudLearnBtn);
     document.body.appendChild(hudEl);
   }
 
-  function setHud(mainText, subText, showManualBtn) {
+  function setHud(mainText, subText, showManualBtn, showLearnBtn) {
     ensureHud();
     if (hudStatusEl) hudStatusEl.textContent = mainText;
     if (hudSubEl && subText !== undefined) hudSubEl.textContent = subText;
     if (hudCaptureBtn && showManualBtn !== undefined) {
       hudCaptureBtn.style.display = showManualBtn ? 'block' : 'none';
     }
+    if (hudLearnBtn && showLearnBtn !== undefined) {
+      hudLearnBtn.style.display = showLearnBtn ? 'block' : 'none';
+    }
   }
+
+  // Capture user's manual click when learning submit button
+  document.addEventListener(
+    'click',
+    (ev) => {
+      if (!isLearningSubmit) return;
+      const target = ev.target?.closest ? ev.target.closest('button, [role="button"], input[type="submit"]') : null;
+      if (!target || (target.closest && target.closest('#n3on-flow-bridge-hud'))) return;
+      isLearningSubmit = false;
+      const sig = {
+        ariaLabel: (target.getAttribute('aria-label') || '').trim(),
+        text: (target.textContent || '').trim().slice(0, 48),
+        dataTestId: (target.getAttribute('data-testid') || '').trim(),
+        type: (target.getAttribute('type') || '').trim(),
+      };
+      try {
+        localStorage.setItem(LEARNED_SUBMIT_KEY, JSON.stringify(sig));
+      } catch {
+        // ignore
+      }
+      setHud('Đã ghi nhớ nút Gửi của Google Flow!', 'Các cảnh sau sẽ tự động bấm nút [' + (sig.ariaLabel || sig.text || 'Submit') + '].', true, false);
+    },
+    true
+  );
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1335,21 +1442,97 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return null;
   }
 
-  async function fillPrompt(el, text) {
-    el.scrollIntoView({ block: 'center', behavior: 'instant' });
-    el.click();
+  function getPromptValue(el) {
+    if (!el) return '';
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return String(el.value || '');
+    return String(el.innerText || el.textContent || '');
+  }
+
+  function realClick(el) {
+    if (!el) return;
+    try {
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    } catch {
+      // ignore
+    }
+    const rect = el.getBoundingClientRect();
+    const cx = Math.round(rect.left + rect.width / 2);
+    const cy = Math.round(rect.top + rect.height / 2);
+    const commonMouse = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: cx,
+      clientY: cy,
+      button: 0,
+      buttons: 1,
+    };
+    const commonPointer = {
+      ...commonMouse,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+    };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerover', commonPointer));
+      el.dispatchEvent(new MouseEvent('mouseover', commonMouse));
+      el.dispatchEvent(new PointerEvent('pointerenter', { ...commonPointer, bubbles: false }));
+      el.dispatchEvent(new PointerEvent('pointerdown', commonPointer));
+      el.dispatchEvent(new MouseEvent('mousedown', commonMouse));
+      if (typeof el.focus === 'function') el.focus();
+      el.dispatchEvent(new PointerEvent('pointerup', { ...commonPointer, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('mouseup', { ...commonMouse, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('click', { ...commonMouse, buttons: 0 }));
+    } catch {
+      try {
+        el.click();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function fireEnterKey(el, withCtrl) {
+    if (!el) return;
     el.focus();
-    await sleep(180);
+    const opts = {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      ctrlKey: Boolean(withCtrl),
+      metaKey: false,
+      shiftKey: false,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    };
+    el.dispatchEvent(new KeyboardEvent('keydown', opts));
+    el.dispatchEvent(new KeyboardEvent('keypress', opts));
+    el.dispatchEvent(new KeyboardEvent('keyup', opts));
+  }
+
+  async function fillPrompt(el, text) {
+    realClick(el);
+    el.focus();
+    await sleep(220);
 
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      const prevVal = el.value;
       if (setter) setter.call(el, text);
       else el.value = text;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      // Reset React's internal value tracker so controlled onChange ALWAYS fires
+      if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+        el._valueTracker.setValue(prevVal === text ? '' : prevVal);
+      }
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
-      // Handle contenteditable / Slate / Lexical / ProseMirror cleanly
+      // Modern Slate / Lexical / TipTap / ProseMirror contenteditable editors:
+      // 1) Select all existing text
       try {
         const sel = window.getSelection();
         const range = document.createRange();
@@ -1357,16 +1540,52 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sel.removeAllRanges();
         sel.addRange(range);
       } catch {
-        // ignore selection errors
+        // ignore
       }
       document.execCommand('selectAll', false);
-      const inserted = document.execCommand('insertText', false, text);
-      if (!inserted || !(el.textContent || '').includes(text.slice(0, 16))) {
+      document.execCommand('delete', false);
+      await sleep(80);
+
+      // 2) Try synthetic ClipboardEvent('paste') — Slate/Lexical/ProseMirror all handle paste cleanly!
+      let pastedOk = false;
+      try {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', text);
+        const pasteEvt = new ClipboardEvent('paste', {
+          clipboardData: dt,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        });
+        el.dispatchEvent(pasteEvt);
+        await sleep(160);
+        pastedOk = getPromptValue(el).trim().length >= Math.min(10, text.trim().length);
+      } catch {
+        pastedOk = false;
+      }
+
+      // 3) Fallback to native execCommand('insertText')
+      if (!pastedOk) {
+        document.execCommand('selectAll', false);
+        document.execCommand('insertText', false, text);
+        await sleep(140);
+      }
+
+      // 4) Final fallback: beforeinput + textContent + input
+      if (getPromptValue(el).trim().length < Math.min(10, text.trim().length)) {
+        el.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: text,
+          })
+        );
         el.textContent = text;
         el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
       }
     }
-    await sleep(300);
+    await sleep(420);
   }
 
   async function trySwitchFlowMode(kind) {
@@ -1387,7 +1606,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return pat.test(txt);
       });
       if (hit && hit.getAttribute('aria-selected') !== 'true' && hit.getAttribute('aria-checked') !== 'true') {
-        hit.click();
+        realClick(hit);
         await sleep(600);
         return true;
       }
@@ -1423,60 +1642,251 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return dt.files.length;
   }
 
-  function findSubmitButton(promptEl) {
-    const labelPatterns = [
-      /generate/i,
-      /arrow_forward/i,
-      /arrow_upward/i,
-      /send/i,
-      /submit/i,
-      /^create$/i,
-      /^tạo$/i,
-      /^gửi$/i,
-    ];
-    const forbidden = /new project|dự án mới|sign in|đăng nhập|upgrade|nâng cấp|cancel|hủy|close|đóng|add|upload|attach|settings|cài đặt/i;
-    const isEnabledBtn = (b) =>
-      isVisible(b) &&
-      !b.disabled &&
-      b.getAttribute('aria-disabled') !== 'true' &&
-      !b.closest('#n3on-flow-bridge-hud');
-
-    const matchInList = (list) => {
-      for (const pat of labelPatterns) {
-        const found = list.find((b) => {
-          const txt = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
-          if (forbidden.test(txt)) return false;
-          return pat.test(txt);
-        });
-        if (found) return found;
-      }
+  function getLearnedSubmitSignature() {
+    try {
+      const raw = localStorage.getItem(LEARNED_SUBMIT_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
       return null;
-    };
+    }
+  }
 
-    // 1. Search inside ancestor containers near the prompt box first!
-    let parent = promptEl?.parentElement;
-    for (let depth = 0; depth < 6 && parent; depth += 1) {
-      const localBtns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter(isEnabledBtn);
-      if (localBtns.length > 0) {
-        const matched = matchInList(localBtns);
-        if (matched) return matched;
-        if (depth >= 1 && localBtns.length <= 12) {
-          const sortedRight = [...localBtns].sort(
-            (a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right
-          );
-          const candidate = sortedRight.find((b) => {
-            const txt = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();
-            return !forbidden.test(txt) && !/aspect|ratio|model|expand|more|menu|help/i.test(txt);
-          });
-          if (candidate) return candidate;
-        }
+  function describeButton(b) {
+    if (!b) return '';
+    return (
+      (b.getAttribute('aria-label') || '') +
+      ' ' +
+      (b.textContent || '') +
+      ' ' +
+      (b.getAttribute('title') || '')
+    )
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, 32);
+  }
+
+  function findSubmitCandidates(promptEl) {
+    const learned = getLearnedSubmitSignature();
+    const promptRect = promptEl ? promptEl.getBoundingClientRect() : null;
+
+    // Locate composer container(s) up to 6 ancestors above promptEl (bounded height <= 420px)
+    const composerNodes = new Set();
+    let p = promptEl?.parentElement;
+    for (let depth = 0; depth < 7 && p && p !== document.body; depth += 1) {
+      const r = p.getBoundingClientRect();
+      if (r.height > 0 && r.height <= 460) {
+        composerNodes.add(p);
       }
-      parent = parent.parentElement;
+      p = p.parentElement;
     }
 
-    // 2. Fallback to whole page
-    const allButtons = queryAllDeep('button, [role="button"]').filter(isEnabledBtn);
-    return matchInList(allButtons);
+    const forbidden =
+      /new project|dự án mới|sign in|đăng nhập|upgrade|nâng cấp|cancel|hủy|close|đóng|delete|xóa|remove|download|tải xuống|upload|attach|add_photo|add_a_photo|settings|tune|cài đặt|aspect|ratio|tỷ lệ|model|veo\\s*\\d|imagen\\s*\\d|expand|collapse|more_vert|more_horiz|menu|help|feedback|share|chia sẻ|mic|voice|record|history|lịch sử|undo|redo|zoom|crop|edit|chỉnh sửa|frames to video|text to video|ingredients|scene builder|trình dựng|jump to|outputs? per prompt/i;
+
+    const allButtons = queryAllDeep('button, [role="button"], input[type="submit"]').filter((b) => {
+      if (!isVisible(b)) return false;
+      if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+      if (b.closest && b.closest('#n3on-flow-bridge-hud')) return false;
+      const role = (b.getAttribute('role') || '').toLowerCase();
+      if (role === 'tab' || role === 'option' || role === 'menuitem' || role === 'combobox' || role === 'radio') {
+        return false;
+      }
+      const hasPopup = (b.getAttribute('aria-haspopup') || '').toLowerCase();
+      if (hasPopup === 'listbox' || hasPopup === 'menu' || hasPopup === 'dialog' || hasPopup === 'true') {
+        return false;
+      }
+      return true;
+    });
+
+    const scored = [];
+    for (const b of allButtons) {
+      const aria = (b.getAttribute('aria-label') || '').trim();
+      const title = (b.getAttribute('title') || '').trim();
+      const txt = (b.textContent || '').replace(/\\s+/g, ' ').trim();
+      const dataTestId = (b.getAttribute('data-testid') || '').trim();
+      const combined = (aria + ' ' + txt + ' ' + title + ' ' + dataTestId).trim();
+
+      if (combined.length > 90) continue;
+      if (forbidden.test(combined)) continue;
+
+      let score = 0;
+
+      // User-taught submit button gets absolute highest priority
+      if (learned) {
+        if (
+          (learned.dataTestId && dataTestId === learned.dataTestId) ||
+          (learned.ariaLabel && aria === learned.ariaLabel) ||
+          (learned.text && txt === learned.text && txt.length > 0)
+        ) {
+          score += 2200;
+        }
+      }
+
+      if (b.getAttribute('type') === 'submit') score += 1200;
+
+      // Exact Material Symbols / Flow submit labels (arrow_forward, arrow_upward, send, generate)
+      if (/arrow_forward|arrow_upward|arrow_right_alt|send|generate|submit|\\beast\\b|\\bnorth\\b/i.test(combined)) {
+        score += 1100;
+      }
+
+      // Standalone or icon+text Create / Tạo / Gửi
+      if (/^(create|tạo|gửi|run|go)$/i.test(txt) || /^(create|generate|tạo|gửi)/i.test(aria)) {
+        score += 950;
+      } else if (/\\b(create|tạo|gửi)\\b/i.test(combined) && txt.length <= 28) {
+        score += 500;
+      }
+
+      // Check if button belongs to the same composer container as promptEl
+      let inComposer = false;
+      for (const node of composerNodes) {
+        if (node.contains(b)) {
+          inComposer = true;
+          break;
+        }
+      }
+      if (inComposer) {
+        score += 550;
+      }
+
+      const br = b.getBoundingClientRect();
+      if (promptRect) {
+        const dy = Math.abs((br.top + br.bottom) / 2 - (promptRect.top + promptRect.bottom) / 2);
+        const isRightSide = br.left >= promptRect.left + promptRect.width * 0.45;
+        const isNearVertically = dy <= Math.max(180, promptRect.height + 110);
+        if (isRightSide && isNearVertically) {
+          score += 420;
+          // Tie-breaker: further right inside composer is almost always the Send arrow button!
+          score += Math.min(180, Math.round((br.right - promptRect.left) / 10));
+        } else if (!inComposer && dy > 260) {
+          score -= 350;
+        }
+      }
+
+      // Bonus for compact icon / primary circular submit buttons inside the composer
+      const hasIcon = Boolean(b.querySelector('svg, i, .google-symbols, .material-icons, .material-symbols-outlined'));
+      if (inComposer && hasIcon && txt.length <= 24) {
+        score += 200;
+      }
+      try {
+        const cs = window.getComputedStyle(b);
+        const bg = cs.backgroundColor || '';
+        if (inComposer && bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+          score += 140;
+        }
+      } catch {
+        // ignore
+      }
+
+      if (score >= 450) {
+        scored.push({ el: b, score, label: describeButton(b) || 'SubmitBtn' });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored;
+  }
+
+  function countBusyIndicators() {
+    let count = 0;
+    queryAllDeep('[role="progressbar"], [aria-busy="true"], progress').forEach((el) => {
+      if (isVisible(el) && !el.closest('#n3on-flow-bridge-hud')) count += 1;
+    });
+    return count;
+  }
+
+  function checkSubmissionAccepted(promptEl, initialPromptLen, initialBusyCount, initialMediaCount, clickedBtn) {
+    // 1. Prompt box cleared or shrank dramatically (Google Flow clears the composer on submit!)
+    const nowLen = getPromptValue(promptEl).trim().length;
+    if (initialPromptLen >= 12 && nowLen <= Math.floor(initialPromptLen * 0.45)) {
+      return { accepted: true, reason: 'prompt_cleared' };
+    }
+    // 2. Clicked submit button became disabled / removed / turned into Stop/Loading
+    if (clickedBtn) {
+      if (!document.contains(clickedBtn) || clickedBtn.disabled || clickedBtn.getAttribute('aria-disabled') === 'true') {
+        return { accepted: true, reason: 'button_disabled' };
+      }
+    }
+    // 3. New progress bar / spinner appeared
+    if (countBusyIndicators() > initialBusyCount) {
+      return { accepted: true, reason: 'progressbar_appeared' };
+    }
+    // 4. New image/video element already appeared
+    if (snapshotExistingMedia().size > initialMediaCount) {
+      return { accepted: true, reason: 'media_count_increased' };
+    }
+    return { accepted: false, reason: 'still_waiting' };
+  }
+
+  async function autoSubmitPrompt(promptEl, jobPrompt, baselineUrls) {
+    const initialPromptLen = getPromptValue(promptEl).trim().length;
+    const initialBusyCount = countBusyIndicators();
+    const initialMediaCount = baselineUrls.size;
+    let lastSubmitInfo = 'Chưa bấm';
+
+    // Stage 1: Score all submit candidates and perform full human-like pointer/mouse click on #1
+    const candidates1 = findSubmitCandidates(promptEl);
+    if (candidates1.length > 0) {
+      const top = candidates1[0];
+      lastSubmitInfo = top.label;
+      setHud('Đang tự động bấm nút Gửi trên Flow...', 'Nút [' + top.label + '] (score ' + top.score + ')', true, false);
+      realClick(top.el);
+      await sleep(1400);
+      const check1 = checkSubmissionAccepted(promptEl, initialPromptLen, initialBusyCount, initialMediaCount, top.el);
+      if (check1.accepted) return { confirmed: true, submitInfo: top.label + ' (' + check1.reason + ')' };
+    }
+
+    // Stage 2: Focus prompt + Enter / Ctrl+Enter / form.requestSubmit()
+    setHud('Thử gửi bằng phím Enter trên Google Flow...', 'Tự động thử cách 2/4...', true, false);
+    fireEnterKey(promptEl, false);
+    await sleep(900);
+    const check2a = checkSubmissionAccepted(promptEl, initialPromptLen, initialBusyCount, initialMediaCount, null);
+    if (check2a.accepted) return { confirmed: true, submitInfo: 'Enter (' + check2a.reason + ')' };
+
+    const form = promptEl.closest ? promptEl.closest('form') : null;
+    if (form && typeof form.requestSubmit === 'function') {
+      try {
+        form.requestSubmit();
+      } catch {
+        // ignore
+      }
+      await sleep(900);
+      const check2b = checkSubmissionAccepted(promptEl, initialPromptLen, initialBusyCount, initialMediaCount, null);
+      if (check2b.accepted) return { confirmed: true, submitInfo: 'FormSubmit (' + check2b.reason + ')' };
+    }
+
+    // Stage 3: Request tab focus, re-sync prompt input event, then click top candidate + Ctrl+Enter
+    setHud('Đang kích hoạt tab Flow & gửi lại lệnh...', 'Tự động thử cách 3/4...', true, false);
+    await chrome.runtime.sendMessage({ type: 'FLOW_FOCUS_FOR_SUBMIT' }).catch(() => {});
+    await sleep(350);
+    if (getPromptValue(promptEl).trim().length < Math.min(10, jobPrompt.trim().length)) {
+      await fillPrompt(promptEl, jobPrompt);
+    }
+    const candidates3 = findSubmitCandidates(promptEl);
+    if (candidates3.length > 0) {
+      const top3 = candidates3[0];
+      lastSubmitInfo = top3.label;
+      realClick(top3.el);
+      await sleep(1200);
+      const check3a = checkSubmissionAccepted(promptEl, initialPromptLen, initialBusyCount, initialMediaCount, top3.el);
+      if (check3a.accepted) return { confirmed: true, submitInfo: top3.label + ' (' + check3a.reason + ')' };
+    }
+    fireEnterKey(promptEl, true);
+    await sleep(1000);
+    const check3b = checkSubmissionAccepted(promptEl, initialPromptLen, initialBusyCount, initialMediaCount, null);
+    if (check3b.accepted) return { confirmed: true, submitInfo: 'Ctrl+Enter (' + check3b.reason + ')' };
+
+    // Stage 4: Try 2nd-ranked candidate button inside the composer (if distinct from #1)
+    if (candidates3.length > 1) {
+      const second = candidates3[1];
+      lastSubmitInfo = second.label;
+      setHud('Thử nút gửi dự phòng [' + second.label + ']...', 'Tự động thử cách 4/4...', true, false);
+      realClick(second.el);
+      await sleep(1300);
+      const check4 = checkSubmissionAccepted(promptEl, initialPromptLen, initialBusyCount, initialMediaCount, second.el);
+      if (check4.accepted) return { confirmed: true, submitInfo: second.label + ' (' + check4.reason + ')' };
+    }
+
+    return { confirmed: false, submitInfo: lastSubmitInfo };
   }
 
   async function runFlowJobOnPage(job) {
@@ -1494,12 +1904,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     setHud(
       'Đang chạy [' + job.taskCode + '] · ' + (job.kind === 'image' ? 'Tạo Ảnh Flow' : 'Tạo Video Veo'),
       'Phiên ' + job.sessionId + ' — Đang tìm khung nhập prompt...',
-      true
+      true,
+      false
     );
 
     let promptEl = await waitForPromptInput(3500);
     if (!promptEl) {
-      setHud('[' + job.taskCode + '] Đang tự mở dự án Google Flow...', 'Tìm nút New project / Dự án mới...', true);
+      setHud('[' + job.taskCode + '] Đang tự mở dự án Google Flow...', 'Tìm nút New project / Dự án mới...', true, false);
       promptEl = await tryAutoEnterFlowProject();
     }
 
@@ -1517,7 +1928,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ', inputs=' +
         editablesCount +
         '). Hãy mở sẵn 1 dự án (New project) trên Google Flow, đảm bảo thấy khung nhập mô tả ở đáy màn hình rồi bấm Chạy lại.';
-      setHud('Chưa thấy ô nhập prompt [' + job.taskCode + ']', 'URL: ' + diagUrl + ' — Hãy vào trong Dự án mới trên Flow.', false);
+      setHud('Chưa thấy ô nhập prompt [' + job.taskCode + ']', 'URL: ' + diagUrl + ' — Hãy vào trong Dự án mới trên Flow.', false, false);
       activeJobRef = null;
       return {
         ok: false,
@@ -1529,31 +1940,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       setHud(
         '[' + job.taskCode + '] Đang nạp ' + job.referenceImages.length + ' ảnh tham chiếu...',
         'Đang tải ảnh khóa nhân vật / keyframe lên Flow',
-        true
+        true,
+        false
       );
       await tryAttachReferenceImages(job.referenceImages);
     }
 
     const baselineUrls = snapshotExistingMedia();
 
-    setHud('[' + job.taskCode + '] Đang điền prompt & bấm Generate...', job.prompt.slice(0, 90) + '...', true);
+    setHud('[' + job.taskCode + '] Đang điền prompt vào Google Flow...', job.prompt.slice(0, 90) + '...', true, false);
     await fillPrompt(promptEl, job.prompt);
-    // Give React time to enable the Generate button after prompt input event
-    await sleep(450);
 
-    const submitBtn = findSubmitButton(promptEl);
-    let submitInfo = '';
-    if (submitBtn) {
-      submitBtn.click();
-      submitInfo = (submitBtn.textContent || submitBtn.getAttribute('aria-label') || 'Generate').trim().slice(0, 28);
-    } else {
-      promptEl.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
-      );
-      promptEl.dispatchEvent(
-        new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
-      );
-      submitInfo = 'Enter';
+    const submitOutcome = await autoSubmitPrompt(promptEl, job.prompt, baselineUrls);
+    if (submitOutcome.confirmed) {
+      chrome.runtime.sendMessage({ type: 'FLOW_SUBMIT_CONFIRMED' }).catch(() => {});
     }
 
     const maxWaitMs = job.kind === 'image' ? 180_000 : 360_000;
@@ -1563,11 +1963,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       manualResolveFn = resolve;
       const timer = setInterval(async () => {
         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
-        setHud(
-          '[' + job.taskCode + '] Đang chờ Google Flow render (' + elapsedSec + 's)...',
-          'Đã gửi vào ' + promptEl.tagName + ' → nút [' + submitInfo + ']. Tự động bắt ' + (job.kind === 'image' ? 'ảnh' : 'video MP4') + ' khi xong.',
-          true
-        );
+        if (submitOutcome.confirmed) {
+          setHud(
+            '[' + job.taskCode + '] Google Flow đang render (' + elapsedSec + 's)...',
+            'Đã gửi tự động [' + submitOutcome.submitInfo + ']. Sẽ tự bắt ' + (job.kind === 'image' ? 'ảnh' : 'video MP4') + ' khi xong.',
+            true,
+            false
+          );
+        } else {
+          setHud(
+            '[' + job.taskCode + '] Chờ Flow render (' + elapsedSec + 's)...',
+            'Đã điền prompt & thử [' + submitOutcome.submitInfo + ']. Nếu Flow chưa chạy, hãy bấm nút "Ghi nhớ nút Gửi" dưới đây 1 lần rồi bấm Gửi trên Flow.',
+            true,
+            true
+          );
+        }
 
         const found = await captureLatestMedia(job.kind, baselineUrls);
         if (found && found.ok) {
@@ -1590,9 +2000,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const outcome = await waitPromise;
     activeJobRef = null;
     if (outcome?.ok) {
-      setHud('Đã hoàn tất [' + job.taskCode + ']!', 'Đang đẩy tệp về Trung Tâm Điều Phối AI...', false);
+      setHud('Đã hoàn tất [' + job.taskCode + ']!', 'Đang đẩy tệp về Trung Tâm Điều Phối AI...', false, false);
     } else {
-      setHud('Tác vụ [' + job.taskCode + '] chưa hoàn tất', outcome?.error || '', false);
+      setHud('Tác vụ [' + job.taskCode + '] chưa hoàn tất', outcome?.error || '', false, false);
     }
     return outcome;
   }

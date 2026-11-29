@@ -7,6 +7,39 @@ const WORKER_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRI
 
 let isClaimingOrRunning = false;
 let currentJob = null;
+let pendingRestoreTab = null;
+
+async function focusTabForSubmit(tabId) {
+  try {
+    const target = await chrome.tabs.get(tabId).catch(() => null);
+    if (!target || !target.id) return false;
+    const [activeBefore] = await chrome.tabs.query({ active: true, windowId: target.windowId }).catch(() => []);
+    if (activeBefore && activeBefore.id && activeBefore.id !== tabId && !pendingRestoreTab) {
+      pendingRestoreTab = { tabId: activeBefore.id, windowId: activeBefore.windowId };
+    }
+    if (!target.active) {
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 380));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function restorePreviousTabIfNeeded() {
+  const prev = pendingRestoreTab;
+  pendingRestoreTab = null;
+  if (!prev || !prev.tabId) return;
+  try {
+    const stillExists = await chrome.tabs.get(prev.tabId).catch(() => null);
+    if (stillExists && stillExists.id) {
+      await chrome.tabs.update(prev.tabId, { active: true }).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
 
 async function getSettings() {
   const res = await chrome.storage.local.get(STORAGE_KEY);
@@ -329,6 +362,10 @@ async function pollAndExecuteNextJob() {
       await new Promise((r) => setTimeout(r, 2500));
     }
 
+    // Briefly focus Flow tab so React/Slate/Lexical & pointer events run un-throttled;
+    // content.js sends FLOW_SUBMIT_CONFIRMED right after Flow starts generating to restore previous tab.
+    await focusTabForSubmit(tab.id);
+
     const result = await runJobOnTabWithRetry(tab.id, currentJob);
 
     if (!result || !result.ok) {
@@ -367,6 +404,8 @@ async function pollAndExecuteNextJob() {
       activeJob: null,
       lastStatusText: 'Hoàn tất ' + currentJob.taskCode + ' và đã gửi về App!',
     });
+    // Chain seamlessly to the next queued scene!
+    setTimeout(() => void pollAndExecuteNextJob(), 1500);
   } catch (err) {
     if (currentJob) {
       await reportJobFailure(currentJob, String(err?.message || err));
@@ -376,6 +415,7 @@ async function pollAndExecuteNextJob() {
       lastStatusText: 'Lỗi thực thi: ' + String(err?.message || err),
     });
   } finally {
+    await restorePreviousTabIfNeeded();
     currentJob = null;
     isClaimingOrRunning = false;
     void sendHeartbeat();
@@ -443,6 +483,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (ok) void pollAndExecuteNextJob();
       sendResponse({ ok: true, workerVersion: WORKER_VERSION });
     });
+    return true;
+  }
+  if (msg?.type === 'FLOW_FOCUS_FOR_SUBMIT') {
+    const tabId = sender?.tab?.id;
+    void (tabId ? focusTabForSubmit(tabId) : Promise.resolve(false)).then((ok) => {
+      sendResponse({ ok });
+    });
+    return true;
+  }
+  if (msg?.type === 'FLOW_SUBMIT_CONFIRMED') {
+    // Wait briefly so any click animations settle, then restore user's previous tab
+    setTimeout(() => void restorePreviousTabIfNeeded(), 900);
+    sendResponse({ ok: true });
     return true;
   }
   if (msg?.type === 'POPUP_PING') {
