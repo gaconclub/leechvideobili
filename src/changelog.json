@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.41",
-    "date": "28/11/2026",
-    "title": "feat(ai): prevent metadata leakage in image generation",
+    "version": "1.0.42",
+    "date": "29/11/2026",
+    "title": "feat: upgrade flow-bridge to v1.2.0",
     "changes": [
-      "feat(ai): prevent metadata leakage in image generation"
+      "feat: upgrade flow-bridge to v1.2.0"
     ]
   },
   {

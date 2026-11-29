@@ -9,6 +9,16 @@ async function loadPopup() {
   refreshStatus();
 }
 
+function shortUrl(u) {
+  if (!u) return '';
+  try {
+    const parsed = new URL(u);
+    return parsed.hostname + parsed.pathname.slice(0, 38);
+  } catch {
+    return String(u).slice(0, 48);
+  }
+}
+
 function refreshStatus() {
   chrome.runtime.sendMessage({ type: 'POPUP_PING' }, (res) => {
     const badge = document.getElementById('connBadge');
@@ -17,13 +27,16 @@ function refreshStatus() {
       badge.textContent = 'Trực tuyến';
       badge.className = 'badge on';
       const rt = res.runtime || {};
+      const tabLine = rt.flowTabReady
+        ? 'Tab Google Flow: ĐÃ MỞ & SẴN SÀNG' + (rt.flowTabUrl ? ' (' + shortUrl(rt.flowTabUrl) + ')' : '')
+        : 'Tab Google Flow: Chưa thấy tab Flow — bấm "Mở Google Flow" hoặc chuyển sang tab Flow rồi bấm "Gắn tab hiện tại làm Flow"';
       const lines = [
-        'Tab Google Flow: ' + (rt.flowTabReady ? 'ĐÃ MỞ & SẴN SÀNG' : 'Chưa mở (bấm Mở Google Flow)'),
+        tabLine,
         'Tác vụ Flow đang chờ: ' + (rt.pendingJobsCount ?? 0),
         rt.activeJob ? 'Đang xử lý: ' + rt.activeJob.taskCode + ' (' + rt.activeJob.kind + ')' : '',
         rt.lastStatusText ? 'Trạng thái: ' + rt.lastStatusText : '',
       ].filter(Boolean);
-      box.textContent = lines.join(' · ');
+      box.textContent = lines.join('\n');
     } else {
       badge.textContent = 'Ngoại tuyến';
       badge.className = 'badge off';
@@ -41,7 +54,29 @@ document.getElementById('saveBtn').addEventListener('click', async () => {
 });
 
 document.getElementById('openFlowBtn').addEventListener('click', () => {
-  chrome.tabs.create({ url: 'https://labs.google/fx/tools/flow' });
+  chrome.runtime.sendMessage({ type: 'POPUP_OPEN_OR_FOCUS_FLOW' }, () => {
+    setTimeout(refreshStatus, 800);
+  });
+});
+
+document.getElementById('pinTabBtn').addEventListener('click', () => {
+  const box = document.getElementById('statusBox');
+  chrome.runtime.sendMessage({ type: 'POPUP_PIN_ACTIVE_TAB' }, (res) => {
+    if (res && res.ok) {
+      box.textContent = 'Đã gắn tab hiện tại làm Google Flow (' + shortUrl(res.url) + ') — đang kiểm tra tác vụ chờ...';
+      setTimeout(refreshStatus, 600);
+    } else {
+      box.textContent = res?.error || 'Không thể gắn tab hiện tại.';
+    }
+  });
+});
+
+document.getElementById('runNowBtn').addEventListener('click', () => {
+  const box = document.getElementById('statusBox');
+  box.textContent = 'Đang quét & đẩy tác vụ Flow đang chờ...';
+  chrome.runtime.sendMessage({ type: 'POPUP_POLL_NOW' }, () => {
+    setTimeout(refreshStatus, 700);
+  });
 });
 
 loadPopup();

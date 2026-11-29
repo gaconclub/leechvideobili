@@ -9,8 +9,37 @@
   let activeJobRef = null;
   let manualResolveFn = null;
 
+  function isFlowPageUrl() {
+    const href = (location.href || '').toLowerCase();
+    return (
+      href.includes('flow.google') ||
+      href.includes('/flow') ||
+      href.includes('/fx') ||
+      href.includes('video.labs.google')
+    );
+  }
+
+  function queryAllDeep(selector, root = document) {
+    const results = [];
+    const visit = (node) => {
+      if (!node || !node.querySelectorAll) return;
+      try {
+        node.querySelectorAll(selector).forEach((el) => results.push(el));
+      } catch {
+        // ignore
+      }
+      const all = node.querySelectorAll('*');
+      for (const el of all) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return results;
+  }
+
   function ensureHud() {
-    if (hudEl && document.body.contains(hudEl)) return;
+    if (hudEl && document.body && document.body.contains(hudEl)) return;
+    if (!document.body) return;
     hudEl = document.createElement('div');
     hudEl.id = 'n3on-flow-bridge-hud';
     hudEl.style.cssText = [
@@ -18,7 +47,7 @@
       'right:16px',
       'bottom:16px',
       'z-index:2147483647',
-      'width:300px',
+      'width:310px',
       'padding:12px 14px',
       'border-radius:14px',
       'background:rgba(10,14,28,0.94)',
@@ -32,7 +61,7 @@
 
     const title = document.createElement('div');
     title.style.cssText = 'display:flex;align-items:center;justify-content:space-between;font-weight:700;color:#22d3ee;margin-bottom:6px;';
-    title.textContent = 'Flow Auto-Bridge · Đã kết nối';
+    title.textContent = 'Flow Auto-Bridge v1.2 · Đã kết nối';
 
     hudStatusEl = document.createElement('div');
     hudStatusEl.style.cssText = 'font-weight:600;color:#f8fafc;line-height:1.35;';
@@ -96,11 +125,11 @@
 
   function snapshotExistingMedia() {
     const urls = new Set();
-    document.querySelectorAll('video, video source').forEach((el) => {
+    queryAllDeep('video, video source').forEach((el) => {
       const s = el.currentSrc || el.getAttribute('src') || '';
       if (s) urls.add(s);
     });
-    document.querySelectorAll('img').forEach((img) => {
+    queryAllDeep('img').forEach((img) => {
       const s = img.currentSrc || img.src || '';
       if (s) urls.add(s);
     });
@@ -122,7 +151,7 @@
 
   async function captureLatestMedia(kind, baselineUrls) {
     if (kind === 'video') {
-      const videos = Array.from(document.querySelectorAll('video')).reverse();
+      const videos = queryAllDeep('video').reverse();
       for (const v of videos) {
         const src = v.currentSrc || v.src || v.querySelector('source')?.src || '';
         if (!src || baselineUrls.has(src)) continue;
@@ -140,18 +169,16 @@
       return null;
     }
 
-    // Image mode: look for newly generated large image (ignore tiny icons/avatars/dataURLs uploaded by us)
-    const imgs = Array.from(document.querySelectorAll('img')).reverse();
+    const imgs = queryAllDeep('img').reverse();
     for (const img of imgs) {
       const src = img.currentSrc || img.src || '';
       if (!src || baselineUrls.has(src)) continue;
       if (!img.complete || img.naturalWidth < 320 || img.naturalHeight < 320) continue;
-      if (src.includes('googleusercontent.com/a/')) continue; // skip Google avatar
+      if (src.includes('googleusercontent.com/a/')) continue;
       try {
         const payload = await blobUrlToDataUrl(src, 'image/png');
         return { ok: true, ...payload, mediaUrl: src };
       } catch {
-        // Canvas fallback if CORS allows
         try {
           const canvas = document.createElement('canvas');
           canvas.width = img.naturalWidth;
@@ -171,20 +198,46 @@
   }
 
   function findPromptInput() {
-    const candidates = [
-      ...Array.from(document.querySelectorAll('textarea')),
-      ...Array.from(document.querySelectorAll('[contenteditable="true"]')),
-      ...Array.from(document.querySelectorAll('[role="textbox"]')),
-    ].filter((el) => isVisible(el) && !el.closest('#n3on-flow-bridge-hud'));
+    const candidates = queryAllDeep(
+      'textarea, [contenteditable="true"], [role="textbox"], div[data-slate-editor="true"], .ProseMirror'
+    ).filter((el) => isVisible(el) && !el.closest('#n3on-flow-bridge-hud'));
 
     if (candidates.length === 0) return null;
-    // Prefer largest/primary prompt box (usually bottom composer or main textarea)
     candidates.sort((a, b) => {
       const ra = a.getBoundingClientRect();
       const rb = b.getBoundingClientRect();
       return rb.width * rb.height - ra.width * ra.height;
     });
     return candidates[0];
+  }
+
+  async function tryAutoEnterFlowProject() {
+    const enterPatterns = [
+      /new project/i,
+      /dự án mới/i,
+      /create with flow/i,
+      /tạo dự án/i,
+      /start creating/i,
+      /bắt đầu/i,
+    ];
+    const clickables = queryAllDeep('button, a').filter(
+      (el) => isVisible(el) && !el.disabled && !el.closest('#n3on-flow-bridge-hud')
+    );
+    for (const pat of enterPatterns) {
+      const hit = clickables.find((el) => {
+        const txt = (el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '');
+        return pat.test(txt);
+      });
+      if (hit) {
+        hit.click();
+        for (let i = 0; i < 8; i += 1) {
+          await sleep(600);
+          const found = findPromptInput();
+          if (found) return found;
+        }
+      }
+    }
+    return null;
   }
 
   async function fillPrompt(el, text) {
@@ -210,7 +263,7 @@
       kind === 'image'
         ? ['image', 'tạo ảnh', 'create image', 'text to image', 'imagen']
         : ['frames to video', 'ingredients to video', 'text to video', 'video', 'tạo video'];
-    const buttons = Array.from(document.querySelectorAll('button, [role="tab"], [role="option"]')).filter(
+    const buttons = queryAllDeep('button, [role="tab"], [role="option"]').filter(
       (b) => isVisible(b) && !b.closest('#n3on-flow-bridge-hud')
     );
     for (const kw of keywords) {
@@ -226,7 +279,7 @@
 
   async function tryAttachReferenceImages(refs) {
     if (!Array.isArray(refs) || refs.length === 0) return 0;
-    const fileInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter(
+    const fileInputs = queryAllDeep('input[type="file"]').filter(
       (inp) => !inp.disabled && !inp.closest('#n3on-flow-bridge-hud')
     );
     if (fileInputs.length === 0) return 0;
@@ -253,7 +306,7 @@
   }
 
   function findSubmitButton(promptEl) {
-    const allButtons = Array.from(document.querySelectorAll('button')).filter(
+    const allButtons = queryAllDeep('button').filter(
       (b) => isVisible(b) && !b.disabled && !b.closest('#n3on-flow-bridge-hud')
     );
     const labelPatterns = [
@@ -271,7 +324,6 @@
       });
       if (match) return match;
     }
-    // Fallback: closest button inside same form/composer container as promptEl
     const container = promptEl?.closest('form') || promptEl?.parentElement?.parentElement;
     if (container) {
       const localBtns = Array.from(container.querySelectorAll('button')).filter((b) => isVisible(b) && !b.disabled);
@@ -288,13 +340,21 @@
       true
     );
 
-    await trySwitchFlowMode(job.kind);
+    let promptEl = findPromptInput();
+    if (!promptEl) {
+      setHud('[' + job.taskCode + '] Đang tự mở dự án Google Flow...', 'Tìm nút New project / Dự án mới...', true);
+      promptEl = await tryAutoEnterFlowProject();
+    }
 
-    const promptEl = findPromptInput();
+    if (promptEl) {
+      await trySwitchFlowMode(job.kind);
+      promptEl = findPromptInput() || promptEl;
+    }
+
     if (!promptEl) {
       return {
         ok: false,
-        error: 'Không tìm thấy ô nhập prompt trên trang Google Flow. Hãy mở đúng màn hình tạo dự án trên labs.google/fx/tools/flow.',
+        error: 'Không tìm thấy ô nhập prompt trên trang Google Flow. Hãy đăng nhập và bấm vào "New project" (Dự án mới) trên tab Google Flow rồi thử lại.',
       };
     }
 
@@ -307,7 +367,6 @@
       await tryAttachReferenceImages(job.referenceImages);
     }
 
-    // Snapshot AFTER uploading refs so uploaded thumbnails aren't mistaken for generated output
     const baselineUrls = snapshotExistingMedia();
 
     setHud('[' + job.taskCode + '] Đang điền prompt & bấm Generate...', job.prompt.slice(0, 90) + '...', true);
@@ -363,9 +422,17 @@
     return outcome;
   }
 
-  ensureHud();
+  if (isFlowPageUrl()) {
+    ensureHud();
+    chrome.runtime.sendMessage({ type: 'FLOW_TAB_READY', url: location.href }).catch(() => {});
+  }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'FLOW_PING') {
+      ensureHud();
+      sendResponse({ ok: true, url: location.href });
+      return true;
+    }
     if (msg?.type === 'FLOW_RUN_JOB' && msg.job) {
       void runFlowJobOnPage(msg.job).then((res) => sendResponse(res));
       return true;
