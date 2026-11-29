@@ -4,5 +4,5 @@ self.DEFAULT_FLOW_BRIDGE_CONFIG = {
   token: "fb_5d76e18e46072b4b04507380b6354269da3c99b0",
   autoRun: true,
   pollIntervalSec: 5,
-  version: "1.2.0"
+  version: "1.3.1"
 };

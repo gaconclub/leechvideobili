@@ -4,11 +4,13 @@
   <meta charset="utf-8" />
   <title>Google Flow Auto-Bridge</title>
   <style>
-    body { width: 356px; margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif; background: #0a0f1e; color: #e2e8f0; font-size: 12px; }
+    body { width: 364px; margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif; background: #0a0f1e; color: #e2e8f0; font-size: 12px; }
     h1 { margin: 0 0 8px; font-size: 14px; color: #22d3ee; display: flex; justify-content: space-between; align-items: center; }
     .badge { font-size: 10px; padding: 2px 7px; border-radius: 6px; font-weight: 700; }
     .on { background: rgba(16,185,129,0.2); color: #34d399; border: 1px solid rgba(16,185,129,0.45); }
     .off { background: rgba(244,63,94,0.2); color: #fb7185; border: 1px solid rgba(244,63,94,0.45); }
+    .warn { display: none; margin-bottom: 8px; padding: 8px 10px; border-radius: 8px; background: rgba(245,158,11,0.16); border: 1px solid rgba(245,158,11,0.5); color: #fde68a; font-size: 11px; line-height: 1.4; }
+    .warn button { margin-top: 6px; width: 100%; background: #d97706; color: white; }
     label { display: block; margin-top: 8px; font-weight: 600; color: #94a3b8; font-size: 11px; }
     input[type="text"] { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px 9px; border-radius: 8px; border: 1px solid #334155; background: #111827; color: #f8fafc; font-size: 11px; }
     .row { display: flex; gap: 6px; margin-top: 8px; }
@@ -22,9 +24,13 @@
 </head>
 <body>
   <h1>
-    <span>Flow Auto-Bridge v1.2.0</span>
+    <span>Flow Auto-Bridge v1.3.1</span>
     <span id="connBadge" class="badge off">Đang kiểm tra</span>
   </h1>
+  <div id="staleWarn" class="warn">
+    <div>Phát hiện Service Worker đang giữ bản cũ. Hãy bấm nút dưới để nạp bản v1.3.1 ngay:</div>
+    <button id="reloadExtBtn" type="button">Nạp lại tiện ích v1.3.1 ngay</button>
+  </div>
   <label>Địa chỉ App (Trung Tâm Điều Phối AI)</label>
   <input id="appUrl" type="text" placeholder="http://127.0.0.1:3000 hoặc https://..." />
   <label>Bridge Token</label>

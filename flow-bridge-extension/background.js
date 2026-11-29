@@ -3,6 +3,7 @@ importScripts('config.js');
 const STORAGE_KEY = 'flow_bridge_settings_v1';
 const STATE_KEY = 'flow_bridge_runtime_v1';
 const PINNED_TAB_KEY = 'flow_bridge_pinned_tab_v1';
+const WORKER_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '1.3.0';
 
 let isClaimingOrRunning = false;
 let currentJob = null;
@@ -19,18 +20,19 @@ async function getSettings() {
 
 async function saveRuntime(patch) {
   const prev = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
-  const next = { ...prev, ...patch, updatedAt: Date.now() };
+  const next = { ...prev, ...patch, workerVersion: WORKER_VERSION, updatedAt: Date.now() };
   await chrome.storage.local.set({ [STATE_KEY]: next });
   return next;
 }
 
-function scoreGoogleFlowUrl(rawUrl) {
+function scoreGoogleFlowUrl(rawUrl, rawTitle) {
   if (!rawUrl || typeof rawUrl !== 'string') return 0;
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return 0;
     const host = (u.hostname || '').toLowerCase();
     const path = (u.pathname || '').toLowerCase();
+    const title = String(rawTitle || '').toLowerCase();
 
     if (
       host === 'flow.google' ||
@@ -39,15 +41,26 @@ function scoreGoogleFlowUrl(rawUrl) {
       host.endsWith('.flow.google.com') ||
       host === 'video.labs.google'
     ) {
-      return path.includes('/project') ? 120 : 105;
+      return path.includes('/project') ? 130 : 110;
     }
 
-    if (host === 'labs.google' || host.endsWith('.labs.google')) {
-      if (path.includes('/flow') && path.includes('/project')) return 120;
+    if (
+      host === 'labs.google' ||
+      host.endsWith('.labs.google') ||
+      host === 'labs.google.com' ||
+      host.endsWith('.labs.google.com')
+    ) {
+      if (path.includes('/flow') && path.includes('/project')) return 130;
+      if (path.includes('/project')) return 120;
       if (path.includes('/flow') || path.includes('/video-fx') || path.includes('/image-fx')) return 100;
       if (path.includes('/fx')) return 80;
       return 45;
     }
+
+    if (host.endsWith('.withgoogle.com') && (path.includes('/flow') || path.includes('/fx') || title.includes('flow'))) {
+      return 70;
+    }
+
     return 0;
   } catch {
     return 0;
@@ -64,38 +77,15 @@ async function getPinnedTab() {
       return null;
     }
     const url = tab.url || tab.pendingUrl || '';
-    if (!url || url.startsWith('chrome://') || url.startsWith('chrome-extension://')) {
+    // CRITICAL: Never allow localhost / App tab / non-Google-Flow URL to stay pinned as Google Flow!
+    if (scoreGoogleFlowUrl(url, tab.title) <= 0) {
+      await chrome.storage.local.remove(PINNED_TAB_KEY);
       return null;
     }
     return tab;
   } catch {
     return null;
   }
-}
-
-async function findFlowTab() {
-  const pinned = await getPinnedTab();
-  if (pinned && pinned.id) return pinned;
-
-  // Query all tabs across all windows (tabs permission is granted) so redirects like
-  // labs.google/fx/vi/tools/flow, labs.google/flow, flow.google, or pendingUrl are ALWAYS found.
-  const allTabs = await chrome.tabs.query({}).catch(() => []);
-  const scored = [];
-  for (const t of allTabs) {
-    if (!t || !t.id) continue;
-    const url = t.url || t.pendingUrl || '';
-    const score = scoreGoogleFlowUrl(url);
-    if (score > 0) {
-      scored.push({ tab: t, score, active: Boolean(t.active) });
-    }
-  }
-  if (scored.length === 0) return null;
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (a.active !== b.active) return a.active ? -1 : 1;
-    return (b.tab.id || 0) - (a.tab.id || 0);
-  });
-  return scored[0].tab;
 }
 
 async function ensureContentScriptReady(tabId) {
@@ -114,10 +104,74 @@ async function ensureContentScriptReady(tabId) {
   }
 }
 
+async function inspectTab(tabId) {
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'FLOW_INSPECT' });
+    if (res && res.ok) return res;
+  } catch {
+    // try injecting once
+    const ok = await ensureContentScriptReady(tabId);
+    if (!ok) return null;
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, { type: 'FLOW_INSPECT' });
+      if (res && res.ok) return res;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function findCandidateFlowTabs() {
+  const seen = new Set();
+  const list = [];
+
+  const pinned = await getPinnedTab();
+  if (pinned && pinned.id) {
+    seen.add(pinned.id);
+    list.push({ tab: pinned, score: 200, pinned: true, active: Boolean(pinned.active) });
+  }
+
+  const allTabs = await chrome.tabs.query({}).catch(() => []);
+  for (const t of allTabs) {
+    if (!t || !t.id || seen.has(t.id)) continue;
+    const url = t.url || t.pendingUrl || '';
+    const score = scoreGoogleFlowUrl(url, t.title);
+    if (score > 0) {
+      seen.add(t.id);
+      list.push({ tab: t, score, pinned: false, active: Boolean(t.active) });
+    }
+  }
+
+  list.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return (b.tab.id || 0) - (a.tab.id || 0);
+  });
+  return list;
+}
+
+async function findFlowTab(preferPromptReady) {
+  const candidates = await findCandidateFlowTabs();
+  if (candidates.length === 0) return null;
+  if (!preferPromptReady || candidates.length === 1) {
+    return candidates[0].tab;
+  }
+
+  // Prefer whichever open Flow tab actually has a live prompt input box mounted!
+  for (const item of candidates) {
+    const info = await inspectTab(item.tab.id);
+    if (info && info.hasPromptInput) {
+      return item.tab;
+    }
+  }
+  return candidates[0].tab;
+}
+
 async function sendHeartbeat() {
   const cfg = await getSettings();
   if (!cfg.appUrl || !cfg.token) return false;
-  const tab = await findFlowTab();
+  const tab = await findFlowTab(false);
   const detectedUrl = tab ? (tab.url || tab.pendingUrl || '') : '';
   const tabReady = Boolean(tab && tab.id);
   try {
@@ -128,7 +182,7 @@ async function sendHeartbeat() {
         'X-Flow-Bridge-Token': cfg.token,
       },
       body: JSON.stringify({
-        extensionVersion: self.DEFAULT_FLOW_BRIDGE_CONFIG.version || '1.2.0',
+        extensionVersion: WORKER_VERSION,
         activeTabUrl: detectedUrl,
         flowTabReady: tabReady,
         busyJobId: currentJob?.jobId || '',
@@ -212,12 +266,31 @@ function dataUrlToBlob(dataUrl, fallbackMime) {
   return new Blob([bytes], { type: mime });
 }
 
+async function runJobOnTabWithRetry(tabId, job) {
+  await ensureContentScriptReady(tabId);
+  try {
+    return await chrome.tabs.sendMessage(tabId, {
+      type: 'FLOW_RUN_JOB',
+      job,
+    });
+  } catch (err) {
+    const msg = String(err?.message || err || '');
+    // If clicking "New project" navigated the page and closed the message port, wait and retry once!
+    await new Promise((r) => setTimeout(r, msg.includes('port closed') ? 3500 : 1200));
+    await ensureContentScriptReady(tabId);
+    return await chrome.tabs.sendMessage(tabId, {
+      type: 'FLOW_RUN_JOB',
+      job,
+    });
+  }
+}
+
 async function pollAndExecuteNextJob() {
   if (isClaimingOrRunning) return;
   const cfg = await getSettings();
   if (!cfg.autoRun || !cfg.appUrl || !cfg.token) return;
 
-  const tab = await findFlowTab();
+  const tab = await findFlowTab(true);
   if (!tab || !tab.id) {
     await saveRuntime({ flowTabReady: false, flowTabUrl: '' });
     return;
@@ -251,28 +324,12 @@ async function pollAndExecuteNextJob() {
       lastStatusText: 'Đang gửi lệnh ' + currentJob.taskCode + ' sang tab Google Flow...',
     });
 
-    // Bring Flow tab into view briefly if it's still loading or discarded so DOM mounts cleanly
     if (tab.discarded) {
       await chrome.tabs.reload(tab.id).catch(() => {});
       await new Promise((r) => setTimeout(r, 2500));
     }
 
-    await ensureContentScriptReady(tab.id);
-
-    let result;
-    try {
-      result = await chrome.tabs.sendMessage(tab.id, {
-        type: 'FLOW_RUN_JOB',
-        job: currentJob,
-      });
-    } catch {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
-      await new Promise((r) => setTimeout(r, 900));
-      result = await chrome.tabs.sendMessage(tab.id, {
-        type: 'FLOW_RUN_JOB',
-        job: currentJob,
-      });
-    }
+    const result = await runJobOnTabWithRetry(tab.id, currentJob);
 
     if (!result || !result.ok) {
       const reason = result?.error || 'Tab Google Flow không trả về tệp kết quả.';
@@ -326,7 +383,6 @@ async function pollAndExecuteNextJob() {
 }
 
 function setupAlarms() {
-  // Chrome MV3 enforces >= 0.5 min alarm interval cleanly without warnings
   chrome.alarms.create('flow_bridge_tick', { periodInMinutes: 0.5 });
 }
 
@@ -352,10 +408,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-// Immediately detect when a Google Flow tab loads, redirects, or becomes active
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   const candidateUrl = changeInfo.url || tab?.url || tab?.pendingUrl || '';
-  if (scoreGoogleFlowUrl(candidateUrl) > 0 && (changeInfo.status === 'complete' || changeInfo.url)) {
+  if (scoreGoogleFlowUrl(candidateUrl, tab?.title) > 0 && (changeInfo.status === 'complete' || changeInfo.url)) {
     void ensureContentScriptReady(tabId).then(() =>
       sendHeartbeat().then((ok) => {
         if (ok) void pollAndExecuteNextJob();
@@ -376,7 +431,6 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   void sendHeartbeat();
 });
 
-// Fast in-memory tick while service worker is warm
 setInterval(() => {
   void sendHeartbeat().then((ok) => {
     if (ok) void pollAndExecuteNextJob();
@@ -387,7 +441,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'FLOW_TAB_READY') {
     void sendHeartbeat().then((ok) => {
       if (ok) void pollAndExecuteNextJob();
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, workerVersion: WORKER_VERSION });
     });
     return true;
   }
@@ -395,12 +449,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void sendHeartbeat().then(async (ok) => {
       const runtime = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
       const pinned = await getPinnedTab();
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+      const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
       sendResponse({
         ok,
+        workerVersion: WORKER_VERSION,
         runtime,
         pinnedTabId: pinned?.id || null,
-        currentTabUrl: activeTab?.url || '',
+        currentTabUrl: activeTab?.url || activeTab?.pendingUrl || '',
         currentTabId: activeTab?.id || null,
       });
     });
@@ -409,12 +464,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'POPUP_POLL_NOW') {
     void sendHeartbeat()
       .then((ok) => (ok ? pollAndExecuteNextJob() : undefined))
-      .then(() => sendResponse({ ok: true }));
+      .then(() => sendResponse({ ok: true, workerVersion: WORKER_VERSION }));
     return true;
   }
   if (msg?.type === 'POPUP_OPEN_OR_FOCUS_FLOW') {
     (async () => {
-      const existing = await findFlowTab();
+      const existing = await findFlowTab(false);
       if (existing && existing.id) {
         await chrome.tabs.update(existing.id, { active: true });
         if (existing.windowId) {
@@ -423,10 +478,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await ensureContentScriptReady(existing.id);
         await sendHeartbeat();
         void pollAndExecuteNextJob();
-        sendResponse({ ok: true, focused: true, tabId: existing.id });
+        sendResponse({ ok: true, focused: true, tabId: existing.id, workerVersion: WORKER_VERSION });
       } else {
         const created = await chrome.tabs.create({ url: 'https://labs.google/fx/tools/flow', active: true });
-        sendResponse({ ok: true, created: true, tabId: created?.id || null });
+        sendResponse({ ok: true, created: true, tabId: created?.id || null, workerVersion: WORKER_VERSION });
       }
     })();
     return true;
@@ -434,16 +489,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'POPUP_PIN_ACTIVE_TAB') {
     (async () => {
       try {
-        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!activeTab || !activeTab.id || !activeTab.url || activeTab.url.startsWith('chrome://')) {
-          sendResponse({ ok: false, error: 'Tab hiện tại không hợp lệ (hãy chuyển sang tab Google Flow trước).' });
+        const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const tabUrl = activeTab?.url || activeTab?.pendingUrl || '';
+        if (!activeTab || !activeTab.id || scoreGoogleFlowUrl(tabUrl, activeTab.title) <= 0) {
+          sendResponse({
+            ok: false,
+            error:
+              'Tab hiện tại (' +
+              (tabUrl || 'không xác định') +
+              ') KHÔNG phải trang Google Flow! Hãy chuyển sang tab labs.google/fx/tools/flow trước rồi bấm lại.',
+          });
           return;
         }
-        await chrome.storage.local.set({ [PINNED_TAB_KEY]: { tabId: activeTab.id, url: activeTab.url } });
+        await chrome.storage.local.set({ [PINNED_TAB_KEY]: { tabId: activeTab.id, url: tabUrl } });
         await ensureContentScriptReady(activeTab.id);
         await sendHeartbeat();
         void pollAndExecuteNextJob();
-        sendResponse({ ok: true, tabId: activeTab.id, url: activeTab.url });
+        sendResponse({ ok: true, tabId: activeTab.id, url: tabUrl, workerVersion: WORKER_VERSION });
       } catch (e) {
         sendResponse({ ok: false, error: String(e?.message || e) });
       }
