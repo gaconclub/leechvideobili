@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.43",
+    "version": "1.0.44",
     "date": "29/11/2026",
-    "title": "chore: upgrade Flow Bridge extension to v1.3.1",
+    "title": "feat(extension): update Flow Bridge to v1.4.0",
     "changes": [
-      "chore: upgrade Flow Bridge extension to v1.3.1"
+      "feat(extension): update Flow Bridge to v1.4.0"
     ]
   },
   {

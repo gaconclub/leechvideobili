@@ -1,4 +1,4 @@
-HƯỚNG DẪN CÀI ĐẶT GOOGLE FLOW AUTO-BRIDGE v1.3.1 (CHROME EXTENSION)
+HƯỚNG DẪN CÀI ĐẶT GOOGLE FLOW AUTO-BRIDGE v1.4.0 (CHROME EXTENSION)
 ====================================================================
 
 Gói Extension này đã tự động cấu hình sẵn:
