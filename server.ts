@@ -4175,6 +4175,8 @@ async function maybeApplyBatchLocalization(params: {
   format: 'mp4' | 'mkv' | 'webm' | 'mp3' | 'm4a';
   title: string;
   localization?: Partial<BatchLocalizationConfig>;
+  customLogoFile?: string | null;
+  customLogo?: CustomLogoParam;
   tempFiles: string[];
   tempDirs: string[];
 }): Promise<void> {
@@ -4186,6 +4188,8 @@ async function maybeApplyBatchLocalization(params: {
     format,
     title,
     localization,
+    customLogoFile,
+    customLogo,
     tempFiles,
     tempDirs,
   } = params;
@@ -4216,6 +4220,8 @@ async function maybeApplyBatchLocalization(params: {
     videoTitle: title,
     config: normalized,
     workDir,
+    customLogoFile,
+    customLogo,
     onProgress: (pct, stepLabel) => {
       job.progress = Math.max(job.progress, Math.min(99, Math.round(pct)));
       job.stepLabel = stepLabel;
@@ -4451,7 +4457,9 @@ async function processDownloadJob(
     }) => {
       let delogoFilter: string | null = null;
       const needsDims =
-        (params.watermark && params.watermark !== 'none') || Boolean(customLogoFile) || transform.hasZoom;
+        (params.watermark && params.watermark !== 'none') ||
+        (!localizationActive && Boolean(customLogoFile)) ||
+        transform.hasZoom;
 
       let dims: { width: number; height: number } | null = null;
       if (needsDims) {
@@ -4459,7 +4467,7 @@ async function processDownloadJob(
         if (!dims && opts.widthHint && opts.heightHint) {
           dims = { width: opts.widthHint, height: opts.heightHint };
         }
-        if (!dims && (customLogoFile || transform.hasZoom)) {
+        if (!dims && ((!localizationActive && customLogoFile) || transform.hasZoom)) {
           dims = { width: 1920, height: 1080 };
         }
       }
@@ -4477,7 +4485,7 @@ async function processDownloadJob(
         transform.hasMirror ||
         transform.hasZoom ||
         transform.hasSpeed ||
-        Boolean(customLogoFile);
+        (!localizationActive && Boolean(customLogoFile));
 
       // Avoid double transcoding when Batch Localization is active and no pre-filters are applied
       if (localizationActive && !hasCustomOps) {
@@ -4510,7 +4518,7 @@ async function processDownloadJob(
         finalPath,
         delogoFilter,
         dims,
-        customLogoFile,
+        customLogoFile: localizationActive ? null : customLogoFile,
         customLogo: params.customLogo,
         transform,
       });
@@ -4855,6 +4863,8 @@ async function processDownloadJob(
       format: params.format,
       title: params.partTitle ? `${params.title} - ${params.partTitle}` : params.title,
       localization: params.localization,
+      customLogoFile,
+      customLogo: params.customLogo,
       tempFiles,
       tempDirs,
     });
@@ -5186,14 +5196,16 @@ async function processYouTubeDownloadJob(
       const hasAudioStream = await probeHasAudio(rawPath);
       const codecs = await probeStreamCodecs(rawPath);
       const needsDims =
-        (params.watermark && params.watermark !== 'none') || Boolean(customLogoFile) || transform.hasZoom;
+        (params.watermark && params.watermark !== 'none') ||
+        (!localizationActiveYt && Boolean(customLogoFile)) ||
+        transform.hasZoom;
 
       let dims: { width: number; height: number } | null = null;
       let delogoFilter: string | null = null;
 
       if (needsDims) {
         dims = await probeVideoDimensions(rawPath);
-        if (!dims && (customLogoFile || transform.hasZoom)) {
+        if (!dims && ((!localizationActiveYt && customLogoFile) || transform.hasZoom)) {
           dims = { width: 1920, height: 1080 };
         }
         if (dims && params.watermark && params.watermark !== 'none') {
@@ -5210,7 +5222,7 @@ async function processYouTubeDownloadJob(
         transform.hasMirror ||
         transform.hasZoom ||
         transform.hasSpeed ||
-        Boolean(customLogoFile);
+        (!localizationActiveYt && Boolean(customLogoFile));
 
       if (localizationActiveYt && !hasCustomOps) {
         // Skip redundant first transcode when Batch Localization will encode final output directly
@@ -5228,7 +5240,7 @@ async function processYouTubeDownloadJob(
           finalPath,
           delogoFilter,
           dims,
-          customLogoFile,
+          customLogoFile: localizationActiveYt ? null : customLogoFile,
           customLogo: params.customLogo,
           transform,
           forceMp4Transcode,
@@ -5244,6 +5256,8 @@ async function processYouTubeDownloadJob(
       format: params.format,
       title: params.title,
       localization: params.localization,
+      customLogoFile,
+      customLogo: params.customLogo,
       tempFiles,
       tempDirs,
     });

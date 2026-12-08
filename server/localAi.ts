@@ -9,6 +9,11 @@ import type {
   LocalWhisperModel,
 } from '../src/types/bilibili';
 import type { DetectedSubtitleBox, LocalizedDialogueSegment } from './batchLocalization';
+import {
+  autoStartLocalMuse2ApiOnServerBoot,
+  chatWithMuse2ApiSparkFailover,
+  getMuse2ApiStatus,
+} from './muse2api';
 
 const DEFAULT_OLLAMA_URL = 'http://127.0.0.1:11434';
 
@@ -1350,6 +1355,405 @@ export async function translateSegmentsWithOllama(params: {
   return translatedResults;
 }
 
+function parseNumberedFallbackItems(rawText: string, expectedCount: number): Map<number, string> {
+  const map = new Map<number, string>();
+  const lines = String(rawText || '').split(/\r?\n/);
+  for (const line of lines) {
+    const m = line.trim().match(/^(?:\[)?(\d{1,3})(?:\])?[\.\:\-\)]\s+(.+)$/);
+    if (!m) continue;
+    const id = Number(m[1]);
+    const txt = String(m[2] || '').replace(/^["'「『]+|["'」』]+$/g, '').replace(/\s+/g, ' ').trim();
+    if (Number.isFinite(id) && id >= 1 && id <= expectedCount && txt) {
+      map.set(id, txt);
+    }
+  }
+  return map;
+}
+
+async function analyzeMusePronounBible(params: {
+  cues: RawTimedCue[];
+  videoTitle: string;
+  config: BatchLocalizationConfig;
+}): Promise<PronounContextBible> {
+  const fallback: PronounContextBible = {
+    genre: configGenreFallback(params.config.translationStyle),
+    contextSummary: params.videoTitle || 'Video hội thoại ngắn',
+    pronounGuide:
+      params.config.targetLanguage === 'vi'
+        ? 'Xác định rõ quan hệ giữa các nhân vật từ lời thoại: tình cảm/vợ chồng dùng anh - em; gia đình dùng bố/mẹ/ông/bà - con/cháu; bạn bè thân dùng tao - mày hoặc tớ - cậu; đồng nghiệp dùng tôi - anh/chị/sếp; cổ trang dùng ta - ngươi / huynh - muội / sư phụ - đệ tử; kể chuyện/review dùng ngôi thứ 3 (anh ấy/cô ấy/hắn/nàng). Giữ thống nhất từ đầu đến cuối.'
+        : 'Keep character pronouns and social register consistent across the entire video.',
+  };
+
+  if (params.cues.length === 0) return fallback;
+
+  const total = params.cues.length;
+  const sampleIndices = new Set<number>();
+  if (total <= 24) {
+    for (let i = 0; i < total; i += 1) sampleIndices.add(i);
+  } else {
+    for (let i = 0; i < 12; i += 1) sampleIndices.add(i);
+    for (let i = 0; i < 6; i += 1) sampleIndices.add(Math.floor(total * 0.45) + i);
+    for (let i = Math.max(0, total - 6); i < total; i += 1) sampleIndices.add(i);
+  }
+  const sampleLines = Array.from(sampleIndices)
+    .sort((a, b) => a - b)
+    .map((idx) => `${idx + 1}. ${params.cues[idx].text}`)
+    .join('\n');
+
+  try {
+    const prompt =
+      params.config.targetLanguage === 'vi'
+        ? [
+            `Phân tích nhanh kịch bản video sau để chốt BẢNG XƯNG HÔ TIẾNG VIỆT trước khi dịch lồng tiếng.`,
+            `Tiêu đề: ${params.videoTitle || 'Video ngắn'}`,
+            `Mẫu lời thoại:\n${sampleLines}`,
+            `Chỉ trả về duy nhất 1 JSON object hợp lệ (không giải thích thêm, 100% bằng Tiếng Việt):`,
+            `{"genre":"thể loại (ví dụ: phim ngắn tình cảm / tổng tài / gia đình / cổ trang / hài / review kể chuyện)","contextSummary":"tóm tắt 1 câu nội dung và ai đang nói với ai","pronounGuide":"liệt kê rõ cặp xưng hô cố định giữa từng vai (ví dụ: Nam chính - Nữ chính: anh / em; Mẹ - Con: mẹ / con; Bạn thân: tao / mày; Người kể chuyện: ngôi thứ 3)"}`,
+          ].join('\n')
+        : [
+            `Analyze the dialogue sample below to lock character relationships and pronoun register before translation.`,
+            `Title: ${params.videoTitle || 'Short video'}`,
+            `Sample lines:\n${sampleLines}`,
+            `Return ONLY valid JSON with 3 fields: {"genre":"...","contextSummary":"...","pronounGuide":"..."}`,
+          ].join('\n');
+
+    const res = await chatWithMuse2ApiSparkFailover(
+      [{ role: 'user', content: prompt }],
+      { timeoutSec: 60, label: 'pronoun-bible' }
+    );
+    const cleaned = res.text.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
+    const startObj = cleaned.indexOf('{');
+    const endObj = cleaned.lastIndexOf('}');
+    const jsonStr = startObj >= 0 && endObj > startObj ? cleaned.slice(startObj, endObj + 1) : cleaned;
+    const parsed = JSON.parse(jsonStr);
+    const genre = String(parsed?.genre || '').trim();
+    const contextSummary = String(parsed?.contextSummary || '').trim();
+    const pronounGuide = String(parsed?.pronounGuide || '').trim();
+    if (!pronounGuide) return fallback;
+    return {
+      genre: genre || fallback.genre,
+      contextSummary: contextSummary || fallback.contextSummary,
+      pronounGuide,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function translateSegmentsWithMuseSpark(params: {
+  cues: RawTimedCue[];
+  videoTitle: string;
+  config: BatchLocalizationConfig;
+  onProgress?: (label: string) => void;
+}): Promise<LocalizedDialogueSegment[]> {
+  const { cues, videoTitle, config, onProgress } = params;
+  if (cues.length === 0) return [];
+
+  const langMeta = LANGUAGE_NAME_MAP[config.targetLanguage] || LANGUAGE_NAME_MAP.vi;
+  const styleRule = STYLE_PROMPT_VI[config.translationStyle] || STYLE_PROMPT_VI.natural_drama;
+  const isVi = config.targetLanguage === 'vi';
+
+  onProgress?.(`AI Muse (muse-spark) đang phân tích bối cảnh & xưng hô nhân vật...`);
+  const bible = await analyzeMusePronounBible({ cues, videoTitle, config });
+
+  const CHUNK_SIZE = 18;
+  const totalChunks = Math.ceil(cues.length / CHUNK_SIZE);
+  const translatedResults: LocalizedDialogueSegment[] = [];
+
+  for (let c = 0; c < totalChunks; c += 1) {
+    const startIdx = c * CHUNK_SIZE;
+    const chunk = cues.slice(startIdx, startIdx + CHUNK_SIZE);
+
+    const payloadItems = chunk.map((cue, idx) => ({
+      id: idx + 1,
+      sec: Number(Math.max(0.4, cue.endSec - cue.startSec).toFixed(1)),
+      text: cue.text.replace(/(.)\1{5,}/g, '$1$1$1'),
+    }));
+
+    const prevContextLines = translatedResults
+      .slice(-3)
+      .map((s) => `- "${s.sourceText}" => "${s.translatedText}"`)
+      .join('\n');
+
+    const systemPrompt = isVi
+      ? [
+          `Bạn là đạo diễn lồng tiếng Việt chuyên nghiệp, dịch lời thoại video (chủ yếu tiếng Trung) sang 100% Tiếng Việt có dấu tự nhiên.`,
+          `Tiêu đề video: ${videoTitle || 'Video ngắn'}.`,
+          `Thể loại & bối cảnh: ${bible.genre} — ${bible.contextSummary}.`,
+          `QUY TẮC XƯNG HÔ BẮT BUỘC (GIỮ THỐNG NHẤT XUYÊN SUỐT): ${bible.pronounGuide}`,
+          `Phong cách: ${styleRule}`,
+          config.voiceStylePrompt ? `Chỉ đạo thêm: ${config.voiceStylePrompt}` : '',
+          `LUẬT TUYỆT ĐỐI:`,
+          `1. Dịch TẤT CẢ các câu trong "items" sang 100% TIẾNG VIỆT CÓ DẤU tự nhiên như người Việt nói ngoài đời.`,
+          `2. TUYỆT ĐỐI CẤM trả về tiếng Anh, TUYỆT ĐỐI CẤM để sót chữ Hán (nếu có tên riêng đặc biệt hãy phiên âm Hán-Việt).`,
+          `3. Chọn đại từ xưng hô (anh/em, bố/con, mẹ/con, tao/mày, tớ/cậu, tôi/sếp, ta/ngươi, huynh/muội, cô ấy/anh ta) ĐÚNG VỚI BỐI CẢNH VÀ QUAN HỆ ở trên; không dịch cứng nhắc "我/你" thành "tôi/bạn".`,
+          `4. Nếu nhận dạng giọng nói (ASR) hoặc OCR bị sai chính tả đồng âm tiếng Trung, hãy tự hiểu theo ngữ cảnh và dịch đúng nghĩa.`,
+          `5. Câu dịch gọn vừa đủ đọc lồng tiếng trong khoảng "sec" giây.`,
+          `6. Chỉ xuất duy nhất 1 JSON hợp lệ (không markdown, không giải thích): {"items":[{"id":1,"translated":"..."}]} đủ mọi id từ 1 đến ${payloadItems.length}.`,
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : [
+          `You are a professional video dubbing translator translating dialogue into natural ${langMeta.en}.`,
+          `Video title: ${videoTitle || 'Short video'}.`,
+          `Genre & context: ${bible.genre} — ${bible.contextSummary}.`,
+          `Pronoun & register rule: ${bible.pronounGuide}`,
+          `Style: ${styleRule}`,
+          config.voiceStylePrompt ? `Extra direction: ${config.voiceStylePrompt}` : '',
+          `STRICT RULES:`,
+          `1. Translate EVERY item strictly into ${langMeta.en}. NEVER leave Chinese characters untranslated.`,
+          `2. Fix any ASR/OCR homophone typos using full context.`,
+          `3. Keep translations concise enough to speak naturally in "sec" seconds.`,
+          `4. Output ONLY valid JSON (no markdown prose): {"items":[{"id":1,"translated":"..."}]} with all IDs 1..${payloadItems.length}.`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+    const userContent = prevContextLines
+      ? isVi
+        ? `Các câu ngay trước đó (CHỈ ĐỂ THAM KHẢO MẠCH TRUYỆN VÀ XƯNG HÔ, KHÔNG DỊCH LẠI):\n${prevContextLines}\n\nHãy dịch danh sách sau sang 100% Tiếng Việt:\n${JSON.stringify({ items: payloadItems })}`
+        : `Previous context lines (for continuity only, do not include in output):\n${prevContextLines}\n\nTranslate these items into ${langMeta.en}:\n${JSON.stringify({ items: payloadItems })}`
+      : JSON.stringify({ items: payloadItems });
+
+    onProgress?.(
+      `AI Muse (muse-spark) đang dịch đoạn ${c + 1}/${totalChunks} (${langMeta.vi})...`
+    );
+
+    const sparkRes = await chatWithMuse2ApiSparkFailover(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userContent },
+      ],
+      {
+        timeoutSec: 95,
+        label: `chunk-${c + 1}/${totalChunks}`,
+        onRotateNotice: (accountLabel) => {
+          onProgress?.(
+            `AI Muse (${accountLabel}) đang dịch đoạn ${c + 1}/${totalChunks} (${langMeta.vi})...`
+          );
+        },
+      }
+    );
+
+    let translatedMap = parseOllamaJsonItems(sparkRes.text);
+    if (translatedMap.size === 0) {
+      translatedMap = parseNumberedFallbackItems(sparkRes.text, payloadItems.length);
+    }
+
+    const findNeedsRepair = () => {
+      const bad: number[] = [];
+      chunk.forEach((cue, idx) => {
+        const cand = (translatedMap.get(idx + 1) || '').trim();
+        if (localTranslationNeedsRepair(cand, cue.text, config.targetLanguage)) {
+          bad.push(idx);
+        }
+      });
+      return bad;
+    };
+
+    // Repair Layer 1: Batch retry missing/untranslated lines via Muse Spark failover
+    const needsRetryIdxs = findNeedsRepair();
+    if (needsRetryIdxs.length > 0 && needsRetryIdxs.length <= chunk.length) {
+      const retryItems = needsRetryIdxs.map((idx) => ({
+        id: idx + 1,
+        sec: Number(Math.max(0.4, chunk[idx].endSec - chunk[idx].startSec).toFixed(1)),
+        text: chunk[idx].text,
+      }));
+      try {
+        const retryPrompt = isVi
+          ? `Lần dịch trước còn thiếu hoặc sót chữ Hán/tiếng Anh. Hãy dịch lại TẤT CẢ các câu dưới đây sang 100% TIẾNG VIỆT CÓ DẤU đúng xưng hô [${bible.pronounGuide}]. Chỉ trả về JSON {"items":[{"id":...,"translated":"..."}]}:\n${JSON.stringify({ items: retryItems })}`
+          : `Repair & translate ALL items below strictly into ${langMeta.en}. Output JSON {"items":[{"id":...,"translated":"..."}]}:\n${JSON.stringify({ items: retryItems })}`;
+
+        const retryRes = await chatWithMuse2ApiSparkFailover(
+          [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: retryPrompt },
+          ],
+          { timeoutSec: 75, label: `repair-${c + 1}` }
+        );
+        let retryMap = parseOllamaJsonItems(retryRes.text);
+        if (retryMap.size === 0) {
+          retryMap = parseNumberedFallbackItems(retryRes.text, chunk.length);
+        }
+        for (const [k, v] of retryMap.entries()) {
+          const cleanV = v.trim();
+          const src = chunk[k - 1]?.text || '';
+          if (cleanV && !localTranslationNeedsRepair(cleanV, src, config.targetLanguage)) {
+            translatedMap.set(k, cleanV);
+          } else if (cleanV && !translatedMap.get(k)) {
+            translatedMap.set(k, cleanV);
+          }
+        }
+      } catch {
+        // non-fatal, single-line rescue runs next
+      }
+    }
+
+    // Repair Layer 2: Single-line rescue for any stubborn line
+    const stubbornIdxs = findNeedsRepair();
+    for (const idx of stubbornIdxs) {
+      const cue = chunk[idx];
+      try {
+        const singlePrompt = isVi
+          ? [
+              `Bối cảnh: ${bible.contextSummary}. Xưng hô: ${bible.pronounGuide}.`,
+              `Dịch DUY NHẤT câu sau sang 100% Tiếng Việt có dấu tự nhiên (ngắn gọn vừa đọc ${Math.max(0.5, cue.endSec - cue.startSec).toFixed(1)} giây).`,
+              `Không giải thích, không chữ Hán, không tiếng Anh. Chỉ xuất duy nhất 1 câu Tiếng Việt:`,
+              cue.text.replace(/(.)\1{5,}/g, '$1$1$1'),
+            ].join('\n')
+          : `Translate ONLY this line strictly into natural ${langMeta.en}. Output ONLY the translated line:\n${cue.text.replace(/(.)\1{5,}/g, '$1$1$1')}`;
+
+        const singleRes = await chatWithMuse2ApiSparkFailover(
+          [{ role: 'user', content: singlePrompt }],
+          { timeoutSec: 45, label: `rescue-line-${idx + 1}` }
+        );
+        const singleText = singleRes.text
+          .replace(/^["'「『]+|["'」』]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (
+          singleText &&
+          !hasLeftoverForeignScript(singleText, config.targetLanguage) &&
+          !hasUnexpectedEnglishLeak(singleText, config.targetLanguage)
+        ) {
+          translatedMap.set(idx + 1, singleText);
+        }
+      } catch {
+        // ignore stubborn line failure
+      }
+    }
+
+    chunk.forEach((cue, idx) => {
+      const candidate = (translatedMap.get(idx + 1) || '').replace(/\s+/g, ' ').trim();
+      const translatedText = candidate || cue.text.replace(/\s+/g, ' ').trim();
+      if (!translatedText) return;
+      translatedResults.push({
+        index: translatedResults.length,
+        startSec: Number(cue.startSec.toFixed(2)),
+        endSec: Number(Math.max(cue.startSec + 0.35, cue.endSec).toFixed(2)),
+        speakerGender: 'neutral',
+        emotion: 'natural',
+        sourceText: cue.text,
+        translatedText,
+      });
+    });
+  }
+
+  return translatedResults;
+}
+
+async function extractLocalAudioAndOcrCues(params: {
+  inputVideoPath: string;
+  durationSec: number;
+  hasAudio: boolean;
+  videoTitle: string;
+  config: BatchLocalizationConfig;
+  workDir: string;
+  onProgress?: (pct: number, label: string) => void;
+}): Promise<{
+  mergedCues: RawTimedCue[];
+  detectedBox: DetectedSubtitleBox | null;
+}> {
+  const { inputVideoPath, durationSec, hasAudio, videoTitle, config, workDir, onProgress } = params;
+  let audioCues: RawTimedCue[] = [];
+
+  // Step 1 (Audio-First): Extract filtered vocal-enhanced 16kHz mono WAV + run faster-whisper
+  if (hasAudio) {
+    onProgress?.(85, `Local Whisper (${config.localWhisperModel}) đang lọc tạp âm & nhận dạng giọng nói...`);
+    const fullAudioWav = path.join(workDir, 'local_src_16k.wav');
+    const wavTimeoutMs = Math.max(
+      300_000,
+      Math.min(1_800_000, Math.round(durationSec * 2_000) + 120_000)
+    );
+    const extractFiltered = await spawnAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        inputVideoPath,
+        '-vn',
+        '-af',
+        'highpass=f=85,lowpass=f=7600,dynaudnorm=f=150:g=13',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-c:a',
+        'pcm_s16le',
+        fullAudioWav,
+      ],
+      { hardTimeoutMs: wavTimeoutMs, inactivityTimeoutMs: 150_000 }
+    ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+
+    if (extractFiltered.code !== 0 || !fs.existsSync(fullAudioWav)) {
+      await spawnAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          inputVideoPath,
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-c:a',
+          'pcm_s16le',
+          fullAudioWav,
+        ],
+        { hardTimeoutMs: wavTimeoutMs, inactivityTimeoutMs: 150_000 }
+      );
+    }
+
+    const hintLanguage: 'zh' | 'auto' = /[\u4e00-\u9fff]/.test(videoTitle) ? 'zh' : 'auto';
+    const asr = await transcribeAudioWithLocalWhisper({
+      audioPath: fullAudioWav,
+      model: config.localWhisperModel,
+      workDir,
+      durationSec,
+      hintLanguage,
+    });
+    audioCues = asr.segments;
+    try {
+      if (fs.existsSync(fullAudioWav)) fs.unlinkSync(fullAudioWav);
+    } catch {
+      // ignore
+    }
+  }
+
+  // Step 2 (OCR-Fallback): Run RapidOCR ONNX if audio has sparse/no dialogue OR user forced 'always'
+  const totalSpeechChars = audioCues.reduce((acc, s) => acc + s.text.length, 0);
+  const coveredSpeechSec = audioCues.reduce((acc, s) => acc + Math.max(0, s.endSec - s.startSec), 0);
+  const speechCoverageRatio = durationSec > 0 ? coveredSpeechSec / durationSec : 1;
+
+  const shouldRunOcr =
+    config.localOcrMode === 'always' ||
+    (config.localOcrMode === 'auto_fallback' &&
+      (totalSpeechChars < 60 || (durationSec >= 8 && speechCoverageRatio < 0.28)));
+
+  let ocrCues: RawTimedCue[] = [];
+  let ocrDetectedBox: DetectedSubtitleBox | null = null;
+
+  if (shouldRunOcr) {
+    const pyInfo = await resolveLocalAiPython(false);
+    if (pyInfo.rapidOcrInstalled) {
+      onProgress?.(87, 'RapidOCR (ONNX) đang quét chữ cứng trên màn hình (OCR-Fallback)...');
+      const ocrRes = await extractHardsubWithLocalOcr({
+        videoPath: inputVideoPath,
+        durationSec,
+        workDir,
+        yOffsetPercent: Math.max(45, config.subBandTopPercent - 12),
+        heightPercent: Math.min(55, 100 - Math.max(45, config.subBandTopPercent - 12)),
+      });
+      ocrCues = ocrRes.segments;
+      ocrDetectedBox = ocrRes.detectedBox;
+    }
+  }
+
+  const mergedCues = mergeAudioAndOcrCues(audioCues, ocrCues);
+  return { mergedCues, detectedBox: ocrDetectedBox };
+}
+
 export async function runLocalAudioFirstOcrPipeline(params: {
   inputVideoPath: string;
   durationSec: number;
@@ -1362,107 +1766,12 @@ export async function runLocalAudioFirstOcrPipeline(params: {
   segments: LocalizedDialogueSegment[];
   detectedBox: DetectedSubtitleBox | null;
 }> {
-  const { inputVideoPath, durationSec, hasAudio, videoTitle, config, workDir, onProgress } = params;
+  const { videoTitle, config, onProgress } = params;
 
   return withLocalAiLock(async () => {
-    let audioCues: RawTimedCue[] = [];
-
-    // Step 1 (Audio-First): Extract filtered vocal-enhanced 16kHz mono WAV + run faster-whisper
-    if (hasAudio) {
-      onProgress?.(85, `Local Whisper (${config.localWhisperModel}) đang lọc tạp âm & nhận dạng giọng nói...`);
-      const fullAudioWav = path.join(workDir, 'local_src_16k.wav');
-      const wavTimeoutMs = Math.max(
-        300_000,
-        Math.min(1_800_000, Math.round(durationSec * 2_000) + 120_000)
-      );
-      const extractFiltered = await spawnAsync(
-        'ffmpeg',
-        [
-          '-y',
-          '-i',
-          inputVideoPath,
-          '-vn',
-          '-af',
-          'highpass=f=85,lowpass=f=7600,dynaudnorm=f=150:g=13',
-          '-ac',
-          '1',
-          '-ar',
-          '16000',
-          '-c:a',
-          'pcm_s16le',
-          fullAudioWav,
-        ],
-        { hardTimeoutMs: wavTimeoutMs, inactivityTimeoutMs: 150_000 }
-      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-
-      if (extractFiltered.code !== 0 || !fs.existsSync(fullAudioWav)) {
-        await spawnAsync(
-          'ffmpeg',
-          [
-            '-y',
-            '-i',
-            inputVideoPath,
-            '-vn',
-            '-ac',
-            '1',
-            '-ar',
-            '16000',
-            '-c:a',
-            'pcm_s16le',
-            fullAudioWav,
-          ],
-          { hardTimeoutMs: wavTimeoutMs, inactivityTimeoutMs: 150_000 }
-        );
-      }
-
-      const hintLanguage: 'zh' | 'auto' = /[\u4e00-\u9fff]/.test(videoTitle) ? 'zh' : 'auto';
-      const asr = await transcribeAudioWithLocalWhisper({
-        audioPath: fullAudioWav,
-        model: config.localWhisperModel,
-        workDir,
-        durationSec,
-        hintLanguage,
-      });
-      audioCues = asr.segments;
-      try {
-        if (fs.existsSync(fullAudioWav)) fs.unlinkSync(fullAudioWav);
-      } catch {
-        // ignore
-      }
-    }
-
-    // Step 2 (OCR-Fallback): Run RapidOCR ONNX if audio has sparse/no dialogue OR user forced 'always'
-    const totalSpeechChars = audioCues.reduce((acc, s) => acc + s.text.length, 0);
-    const coveredSpeechSec = audioCues.reduce((acc, s) => acc + Math.max(0, s.endSec - s.startSec), 0);
-    const speechCoverageRatio = durationSec > 0 ? coveredSpeechSec / durationSec : 1;
-
-    const shouldRunOcr =
-      config.localOcrMode === 'always' ||
-      (config.localOcrMode === 'auto_fallback' &&
-        (totalSpeechChars < 60 || (durationSec >= 8 && speechCoverageRatio < 0.28)));
-
-    let ocrCues: RawTimedCue[] = [];
-    let ocrDetectedBox: DetectedSubtitleBox | null = null;
-
-    if (shouldRunOcr) {
-      const pyInfo = await resolveLocalAiPython(false);
-      if (pyInfo.rapidOcrInstalled) {
-        onProgress?.(87, 'RapidOCR (ONNX) đang quét chữ cứng trên màn hình (OCR-Fallback)...');
-        const ocrRes = await extractHardsubWithLocalOcr({
-          videoPath: inputVideoPath,
-          durationSec,
-          workDir,
-          yOffsetPercent: Math.max(45, config.subBandTopPercent - 12),
-          heightPercent: Math.min(55, 100 - Math.max(45, config.subBandTopPercent - 12)),
-        });
-        ocrCues = ocrRes.segments;
-        ocrDetectedBox = ocrRes.detectedBox;
-      }
-    }
-
-    const mergedCues = mergeAudioAndOcrCues(audioCues, ocrCues);
+    const { mergedCues, detectedBox } = await extractLocalAudioAndOcrCues(params);
     if (mergedCues.length === 0) {
-      return { segments: [], detectedBox: ocrDetectedBox };
+      return { segments: [], detectedBox };
     }
 
     // Step 3: Chunked contextual translation via Ollama (qwen2.5:3b / 7b) with num_ctx RAM lock + keep_alive: 0
@@ -1479,9 +1788,71 @@ export async function runLocalAudioFirstOcrPipeline(params: {
 
     return {
       segments: translated,
-      detectedBox: ocrDetectedBox,
+      detectedBox,
     };
   });
+}
+
+export async function runMuseAudioFirstOcrPipeline(params: {
+  inputVideoPath: string;
+  durationSec: number;
+  hasAudio: boolean;
+  videoTitle: string;
+  config: BatchLocalizationConfig;
+  workDir: string;
+  onProgress?: (pct: number, label: string) => void;
+}): Promise<{
+  segments: LocalizedDialogueSegment[];
+  detectedBox: DetectedSubtitleBox | null;
+}> {
+  const { videoTitle, config, onProgress } = params;
+
+  // Fail fast before heavy Whisper/OCR if Muse2API is offline or has 0 Muse accounts
+  let museStatus = await getMuse2ApiStatus(false);
+  if (!museStatus.reachable) {
+    await autoStartLocalMuse2ApiOnServerBoot().catch(() => {});
+    museStatus = await getMuse2ApiStatus(false);
+  }
+  if (!museStatus.reachable) {
+    throw new Error(
+      `Không kết nối được tới Muse2API (${museStatus.baseUrl}). Hãy mở Muse2API trong Cài đặt > Muse2API trước khi chạy chế độ AI Muse.`
+    );
+  }
+  if (museStatus.status === 'auth_error') {
+    throw new Error(
+      museStatus.error || 'Muse2API từ chối xác thực (MUSE2API_KEY không khớp).'
+    );
+  }
+  if (!museStatus.ready && museStatus.accountsCount === 0) {
+    throw new Error(
+      'Muse2API đang chạy nhưng chưa có tài khoản AI Muse nào. Hãy thêm Cookie tài khoản Muse trong Cài đặt > Muse2API.'
+    );
+  }
+
+  // Only hold local CPU/RAM lock during Whisper + RapidOCR
+  const { mergedCues, detectedBox } = await withLocalAiLock(() =>
+    extractLocalAudioAndOcrCues(params)
+  );
+  if (mergedCues.length === 0) {
+    return { segments: [], detectedBox };
+  }
+
+  onProgress?.(
+    88,
+    `AI Muse (${museStatus.healthyAccounts || museStatus.accountsCount || 1} tài khoản) đang dịch ngữ cảnh (${mergedCues.length} câu)...`
+  );
+
+  const translated = await translateSegmentsWithMuseSpark({
+    cues: mergedCues,
+    videoTitle,
+    config,
+    onProgress: (msg) => onProgress?.(89, msg),
+  });
+
+  return {
+    segments: translated,
+    detectedBox,
+  };
 }
 
 export function isOllamaVisionModel(modelName: string): boolean {

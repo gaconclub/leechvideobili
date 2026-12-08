@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.47",
+    "date": "08/12/2026",
+    "title": "feat: add custom logo support for batch processing",
+    "changes": [
+      "feat: add custom logo support for batch processing"
+    ]
+  },
+  {
     "version": "1.0.46",
     "date": "08/12/2026",
     "title": "Create pull-from-leechvideobili.yml",

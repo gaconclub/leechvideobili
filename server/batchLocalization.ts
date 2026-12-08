@@ -20,6 +20,7 @@ import {
   detectSubtitleBoxOffline,
   normalizeOllamaUrl,
   runLocalAudioFirstOcrPipeline,
+  runMuseAudioFirstOcrPipeline,
 } from './localAi';
 import {
   CPU_ENCODE_THREADS,
@@ -206,7 +207,7 @@ export function normalizeBatchLocalizationConfig(
   const voiceEngine: BatchVoiceEngine =
     raw?.voiceEngine === 'vieneu' ? 'vieneu' : 'gemini';
 
-  const validBrainModes: BatchAiBrainMode[] = ['gemini', 'hybrid', 'local'];
+  const validBrainModes: BatchAiBrainMode[] = ['gemini', 'hybrid', 'local', 'muse'];
   const aiBrainMode: BatchAiBrainMode = validBrainModes.includes(
     raw?.aiBrainMode as BatchAiBrainMode
   )
@@ -1583,13 +1584,30 @@ export async function applyBatchLocalizationToVideo(params: {
   videoTitle: string;
   config: BatchLocalizationConfig;
   workDir: string;
+  customLogoFile?: string | null;
+  customLogo?: {
+    enabled?: boolean;
+    position?: 'top-right' | 'top-left' | 'bottom-right' | 'bottom-left' | 'center';
+    scalePercent?: number;
+    opacity?: number;
+    margin?: number;
+  };
   onProgress?: (progressPercent: number, stepLabel: string) => void;
 }): Promise<{
   segmentsCount: number;
   dubbedCount: number;
   removedSubtitle: boolean;
 }> {
-  const { inputVideoPath, outputVideoPath, format, videoTitle, workDir, onProgress } = params;
+  const {
+    inputVideoPath,
+    outputVideoPath,
+    format,
+    videoTitle,
+    workDir,
+    customLogoFile,
+    customLogo,
+    onProgress,
+  } = params;
   const config = normalizeBatchLocalizationConfig(params.config);
   const langMeta = LANGUAGE_META[config.targetLanguage];
 
@@ -1607,7 +1625,7 @@ export async function applyBatchLocalizationToVideo(params: {
   if (config.removeChineseSub && config.subRemoveMode !== 'none') {
     const compactFallbackH = 10;
     const detected =
-      config.aiBrainMode === 'local'
+      config.aiBrainMode === 'local' || config.aiBrainMode === 'muse'
         ? await (async () => {
             onProgress?.(84, 'RapidOCR (Offline) đang đo vị trí & chiều cao sub trên từng video...');
             return detectSubtitleBoxOffline({
@@ -1737,6 +1755,24 @@ export async function applyBatchLocalizationToVideo(params: {
       localResult.detectedBox?.hasHardsub
     ) {
       removedBox = localResult.detectedBox;
+    }
+  } else if (config.aiBrainMode === 'muse') {
+    const museResult = await runMuseAudioFirstOcrPipeline({
+      inputVideoPath,
+      durationSec: media.durationSec,
+      hasAudio: media.hasAudio,
+      videoTitle,
+      config,
+      workDir,
+      onProgress,
+    });
+    allSegments.push(...museResult.segments);
+    if (
+      config.removeChineseSub &&
+      config.subRemoveMode !== 'none' &&
+      museResult.detectedBox?.hasHardsub
+    ) {
+      removedBox = museResult.detectedBox;
     }
   } else if (config.aiBrainMode === 'hybrid') {
     try {
@@ -2226,9 +2262,16 @@ export async function applyBatchLocalizationToVideo(params: {
     currentVLabel = '[vframed]';
   }
 
+  const hasCustomLogo = Boolean(customLogoFile && fs.existsSync(customLogoFile));
+
   if (assPath) {
-    videoFilterParts.push(`${currentVLabel}ass='${escapeFilterPath(assPath)}',format=yuv420p[vout]`);
-  } else {
+    if (hasCustomLogo) {
+      videoFilterParts.push(`${currentVLabel}ass='${escapeFilterPath(assPath)}'[vprewm]`);
+      currentVLabel = '[vprewm]';
+    } else {
+      videoFilterParts.push(`${currentVLabel}ass='${escapeFilterPath(assPath)}',format=yuv420p[vout]`);
+    }
+  } else if (!hasCustomLogo) {
     videoFilterParts.push(`${currentVLabel}format=yuv420p[vout]`);
   }
 
@@ -2241,6 +2284,32 @@ export async function applyBatchLocalizationToVideo(params: {
     }
 
     const filterParts = [...videoFilterParts];
+    if (hasCustomLogo && customLogoFile) {
+      const logoInputIdx = inputs.length / 2;
+      inputs.push('-i', customLogoFile);
+      const targetLogoWidth = Math.max(
+        24,
+        Math.floor((outW * ((customLogo?.scalePercent || 15) / 100)) / 2) * 2
+      );
+      const margin = Math.max(0, Math.round(customLogo?.margin ?? 24));
+      let overlayPos = `W-w-${margin}:H-h-${margin}`;
+      if (customLogo?.position === 'top-right') overlayPos = `W-w-${margin}:${margin}`;
+      else if (customLogo?.position === 'top-left') overlayPos = `${margin}:${margin}`;
+      else if (customLogo?.position === 'bottom-left') overlayPos = `${margin}:H-h-${margin}`;
+      else if (customLogo?.position === 'center') overlayPos = `(W-w)/2:(H-h)/2`;
+
+      const logoOpacity = Math.min(
+        1,
+        Math.max(0.05, typeof customLogo?.opacity === 'number' ? customLogo.opacity : 0.85)
+      );
+      filterParts.push(
+        `[${logoInputIdx}:v]scale=${targetLogoWidth}:-2,format=rgba,colorchannelmixer=aa=${logoOpacity}[wm]`
+      );
+      filterParts.push(
+        `${currentVLabel}[wm]overlay=${overlayPos}:eof_action=repeat,format=yuv420p[vout]`
+      );
+    }
+
     const audioArgs: string[] = [];
     const codecArgs =
       format === 'webm'
