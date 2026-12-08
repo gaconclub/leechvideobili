@@ -5,8 +5,11 @@ import {
   X,
   Image as ImageIcon,
   Sliders,
+  Languages,
 } from 'lucide-react';
 import {
+  BATCH_DUB_LANGUAGES,
+  BatchLocalizationConfig,
   CustomLogoConfig,
   OUTPUT_FORMATS,
   OutputFormat,
@@ -28,11 +31,16 @@ interface GlobalConfigBarProps {
   hasItems: boolean;
   customLogo: CustomLogoConfig;
   videoTransform: VideoTransformConfig;
+  batchLocalization: BatchLocalizationConfig;
   onOpenLogoModal: () => void;
   onToggleCustomLogo: () => void;
   onOpenTransformModal: () => void;
   onResetTransform: () => void;
-  onApplyPreset?: (preset: 'default' | 'bilibili_series' | 'shorts_clean') => void;
+  onOpenLocalizationModal: () => void;
+  onToggleLocalization: () => void;
+  onApplyPreset?: (
+    preset: 'default' | 'bilibili_series' | 'shorts_clean' | 'cn_dub_vi'
+  ) => void;
   onChangeGlobalQn: (qn: number) => void;
   onChangeGlobalFormat: (fmt: OutputFormat) => void;
   onChangeGlobalWatermark: (wm: WatermarkMode) => void;
@@ -59,10 +67,13 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
   hasItems,
   customLogo,
   videoTransform,
+  batchLocalization,
   onOpenLogoModal,
   onToggleCustomLogo,
   onOpenTransformModal,
   onResetTransform,
+  onOpenLocalizationModal,
+  onToggleLocalization,
   onApplyPreset,
   onChangeGlobalQn,
   onChangeGlobalFormat,
@@ -74,7 +85,38 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
   onClearFolder,
   onApplyToAll,
 }) => {
-  const [presetKey, setPresetKey] = useState<'default' | 'bilibili_series' | 'shorts_clean'>('default');
+  const [presetKey, setPresetKey] = useState<
+    'default' | 'bilibili_series' | 'shorts_clean' | 'cn_dub_vi'
+  >('default');
+
+  const locLangMeta =
+    BATCH_DUB_LANGUAGES.find((l) => l.code === batchLocalization.targetLanguage) ||
+    BATCH_DUB_LANGUAGES[0];
+  const activeVoiceLabel =
+    batchLocalization.voiceEngine === 'vieneu'
+      ? `VieNeu${batchLocalization.vieneuVoiceId ? ` (${batchLocalization.vieneuVoiceId})` : ''}`
+      : batchLocalization.voiceName;
+  const brainBadge =
+    batchLocalization.aiBrainMode === 'local'
+      ? `Local (${batchLocalization.localOllamaModel || 'qwen2.5:3b'})`
+      : batchLocalization.aiBrainMode === 'hybrid'
+      ? 'Hybrid'
+      : '';
+  const locSummaryParts: string[] = [
+    ...(brainBadge ? [brainBadge] : []),
+    locLangMeta.short,
+    activeVoiceLabel,
+  ];
+  if (batchLocalization.aspectRatio && batchLocalization.aspectRatio !== 'original') {
+    locSummaryParts.push(batchLocalization.aspectRatio);
+  }
+  if (batchLocalization.removeChineseSub && batchLocalization.subRemoveMode !== 'none') {
+    locSummaryParts.push('Xóa sub Trung');
+  }
+  if (batchLocalization.burnNewSubtitles) {
+    locSummaryParts.push('Gắn sub mới');
+  }
+  const locSummaryText = locSummaryParts.join(' · ');
 
   const transformParts: string[] = [];
   if (Math.abs(videoTransform.speed - 1) > 0.01) transformParts.push(`${videoTransform.speed}x`);
@@ -84,7 +126,9 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
   const transformSummary = transformParts.length > 0 ? transformParts.join(' • ') : '1.0x • Không biến đổi';
   const isTransformActive = transformParts.length > 0;
 
-  const handlePresetChange = (next: 'default' | 'bilibili_series' | 'shorts_clean') => {
+  const handlePresetChange = (
+    next: 'default' | 'bilibili_series' | 'shorts_clean' | 'cn_dub_vi'
+  ) => {
     setPresetKey(next);
     if (onApplyPreset) {
       onApplyPreset(next);
@@ -97,7 +141,7 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
         onChangeGlobalQn(80);
         onChangeGlobalFormat('mp4');
         onChangeGlobalWatermark('auto');
-      } else if (next === 'shorts_clean') {
+      } else if (next === 'shorts_clean' || next === 'cn_dub_vi') {
         onChangeGlobalQn(0);
         onChangeGlobalFormat('mp4');
         onChangeGlobalWatermark('auto');
@@ -125,7 +169,9 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
           <select
             value={presetKey}
             onChange={(e) =>
-              handlePresetChange(e.target.value as 'default' | 'bilibili_series' | 'shorts_clean')
+              handlePresetChange(
+                e.target.value as 'default' | 'bilibili_series' | 'shorts_clean' | 'cn_dub_vi'
+              )
             }
             aria-label="Chọn cấu hình nhanh"
             className="rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 px-2.5 py-1.5 text-xs font-medium text-cyan-700 dark:text-cyan-300 focus:outline-none cursor-pointer"
@@ -133,6 +179,7 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
             <option value="default">Preset: Chuẩn Reup</option>
             <option value="bilibili_series">Preset: Bilibili Series 1080p</option>
             <option value="shorts_clean">Preset: Shorts 9:16 Xóa Logo</option>
+            <option value="cn_dub_vi">Preset: Xóa Sub Trung + Lồng Tiếng Việt</option>
           </select>
 
           <button
@@ -295,6 +342,60 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
                 Đổi
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Chinese Sub Removal + Contextual Translation & Multilingual AI Dubbing */}
+      <div
+        className={`rounded-xl border p-3.5 space-y-2.5 text-xs transition ${
+          batchLocalization.enabled
+            ? 'bg-emerald-500/[0.07] dark:bg-emerald-500/10 border-emerald-500/40'
+            : 'bg-slate-50 dark:bg-[#0c1021]/90 border-slate-200 dark:border-slate-400/20'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`p-1.5 rounded-lg shrink-0 ${
+                batchLocalization.enabled
+                  ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-violet-500/15 text-violet-600 dark:text-violet-300'
+              }`}
+            >
+              <Languages className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="font-bold text-slate-900 dark:text-white truncate">
+                Xóa sub Trung · Dịch &amp; Lồng tiếng AI
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {batchLocalization.enabled
+                  ? `Đang bật · ${locSummaryText}`
+                  : 'Nhận dạng thoại, dịch đúng ngữ cảnh, lồng tiếng khớp câu'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label
+              className="ios-switch"
+              title="Bật / Tắt xóa sub Trung và lồng tiếng AI khi tải hàng loạt"
+            >
+              <input
+                type="checkbox"
+                checked={batchLocalization.enabled}
+                onChange={onToggleLocalization}
+              />
+              <span className="ios-slider" />
+            </label>
+            <button
+              type="button"
+              onClick={onOpenLocalizationModal}
+              className="px-2.5 py-1 rounded-lg bg-white dark:bg-white/10 hover:bg-slate-100 dark:hover:bg-white/15 border border-slate-200 dark:border-white/10 text-cyan-700 dark:text-cyan-300 font-semibold transition cursor-pointer whitespace-nowrap"
+            >
+              Cấu hình
+            </button>
           </div>
         </div>
       </div>

@@ -8,7 +8,50 @@
   "envDefaultRequestsCount": 6,
   "envDefaultSuccessCount": 5,
   "envDefaultErrorCount": 1,
-  "accounts": [],
+  "accounts": [
+    {
+      "id": "gem_1795805699126_87c8",
+      "label": "Nongdan",
+      "apiKey": "",
+      "enabled": true,
+      "isChairman": false,
+      "preferredModel": "gemini-4-hydrogen",
+      "status": "untested",
+      "requestsCount": 0,
+      "successCount": 0,
+      "errorCount": 0,
+      "createdAt": 1795924375062,
+      "updatedAt": 1796060106955
+    },
+    {
+      "id": "gem_1795805713418_a353",
+      "label": "Ahihi",
+      "apiKey": "",
+      "enabled": true,
+      "isChairman": false,
+      "preferredModel": "gemini-4-hydrogen",
+      "status": "untested",
+      "requestsCount": 0,
+      "successCount": 0,
+      "errorCount": 0,
+      "createdAt": 1795924375062,
+      "updatedAt": 1796060106955
+    },
+    {
+      "id": "gem_1795805731660_3d7a",
+      "label": "Daithieugia",
+      "apiKey": "",
+      "enabled": true,
+      "isChairman": false,
+      "preferredModel": "gemini-4-hydrogen",
+      "status": "untested",
+      "requestsCount": 0,
+      "successCount": 0,
+      "errorCount": 0,
+      "createdAt": 1795924375062,
+      "updatedAt": 1796060106955
+    }
+  ],
   "envDefaultQuotaStatus": "Khả dụng",
   "envDefaultLastCheckedAt": 1795798682638,
   "envDefaultLastLatencyMs": 2405

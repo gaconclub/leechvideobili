@@ -25,6 +25,8 @@ import type {
 import {
   AI_MUSIC_STYLE_DIRECTIVES,
   buildVideoMusicPromptDirective,
+  extractOpeningKeyframeFocus,
+  extractOpeningTimelineBeat,
   generateSceneVideoWithOmniFlash,
   generateStudioImage,
   getStudioAsset,
@@ -1394,13 +1396,59 @@ function buildTasksForSession(params: {
 }): CoordinationTaskRow[] {
   const now = Date.now();
   const sourceLabel = SOURCE_LABELS[params.videoSource];
-  const allRefIds = params.references.map((r) => r.refId);
   const charRefIds = params.references.filter((r) => r.kind === 'character').map((r) => r.refId);
   const bibleRefIds = params.references.filter((r) => r.kind !== 'character').map((r) => r.refId);
 
   const tasks: CoordinationTaskRow[] = [];
 
-  // Step 1: Scene keyframe images (starts immediately — reference package is already saved on session creation, no cross-check gate)
+  // Google Flow Consolidated Story Mode:
+  // Gom toàn bộ kịch bản (tất cả phân cảnh) thành 1 prompt duy nhất + toàn bộ ảnh nhân vật tham chiếu,
+  // để Google Flow tự chia cảnh linh hoạt, giữ đồng nhất nhân vật và trả thẳng về khung Phim MP4 hoàn chỉnh.
+  if (params.videoSource === 'google_flow') {
+    const sortedScenes = [...params.scenes].sort((a, b) => a.sceneIndex - b.sceneIndex);
+    const sceneOutline = sortedScenes
+      .map((sc) => `[Cảnh ${sc.sceneIndex}: ${sc.title}] ${sc.actionDetail || sc.videoPrompt || ''}`.trim())
+      .join(' → ');
+
+    tasks.push({
+      taskCode: 'T01-VID-STORY',
+      sessionId: params.sessionId,
+      step: 1,
+      stepLabel: 'Gom toàn kịch bản gửi Google Flow',
+      title: `Tạo video toàn kịch bản (${sortedScenes.length} phân cảnh · Google Flow tự chia cảnh linh hoạt)`,
+      instructions: [sceneOutline, params.musicDirective || ''].filter(Boolean).join(' | '),
+      videoSourceLock: 'google_flow',
+      assignedAiLabel: 'Google Flow · Gom toàn kịch bản (1 Prompt)',
+      dependsOnTaskCodes: [],
+      inputRefIds: [...charRefIds, ...bibleRefIds],
+      inputDriveLinks: [],
+      status: 'CHO_NHAN',
+      retryCount: 0,
+      updatedAt: now,
+    });
+
+    tasks.push({
+      taskCode: 'T02-FINAL',
+      sessionId: params.sessionId,
+      step: 2,
+      stepLabel: 'Phim MP4 hoàn chỉnh',
+      title: `Xuất kết quả Google Flow (${sortedScenes.length} phân cảnh) ra Phim MP4 hoàn chỉnh`,
+      instructions:
+        'Tự động đưa video kết quả từ Google Flow (T01-VID-STORY) thẳng vào khung Phim MP4 hoàn chỉnh (hoặc trộn thuyết minh/nhạc nền nếu bật).',
+      videoSourceLock: 'google_flow',
+      assignedAiLabel: 'Phim MP4 Hoàn Chỉnh',
+      dependsOnTaskCodes: ['T01-VID-STORY'],
+      inputRefIds: ['REF-SCRIPT'],
+      inputDriveLinks: [],
+      status: 'CHO_NHAN',
+      retryCount: 0,
+      updatedAt: now,
+    });
+
+    return tasks;
+  }
+
+  // Standard 3-Step Pipeline (Gemini / Qwen / Muse): Scene Image -> Scene Video -> FFmpeg Final Assembly
   for (const sc of params.scenes) {
     const code = `T01-IMG-S${String(sc.sceneIndex).padStart(2, '0')}`;
     tasks.push({
@@ -1413,10 +1461,7 @@ function buildTasksForSession(params: {
       title: `Ảnh phân cảnh #${sc.sceneIndex}: ${sc.title}`,
       instructions: sc.imagePrompt || sc.actionDetail || sc.title,
       videoSourceLock: params.videoSource,
-      assignedAiLabel:
-        params.videoSource === 'google_flow'
-          ? 'Google Flow · Chuẩn bị khung hình'
-          : `${sourceLabel} · Ảnh`,
+      assignedAiLabel: `${sourceLabel} · Ảnh`,
       dependsOnTaskCodes: [],
       inputRefIds: [...charRefIds, ...bibleRefIds],
       inputDriveLinks: [],
@@ -1426,7 +1471,6 @@ function buildTasksForSession(params: {
     });
   }
 
-  // Step 2: Scene videos (each uses its own Step 1 scene image directly)
   const videoTaskCodes: string[] = [];
   for (const sc of params.scenes) {
     const imgCode = `T01-IMG-S${String(sc.sceneIndex).padStart(2, '0')}`;
@@ -1457,7 +1501,6 @@ function buildTasksForSession(params: {
     });
   }
 
-  // Step 3: Direct FFmpeg Final Film Assembly (no cross-check / QA loop)
   tasks.push({
     taskCode: 'T03-FINAL',
     sessionId: params.sessionId,
@@ -1476,6 +1519,91 @@ function buildTasksForSession(params: {
   });
 
   return tasks;
+}
+
+function getSessionMusicDirective(session: CoordinationSession): string {
+  if (!session.musicConfig || session.musicConfig.musicMode === 'none') return '';
+  return buildVideoMusicPromptDirective({
+    musicMode: session.musicConfig.musicMode,
+    musicStyle: session.musicConfig.musicStyle,
+    musicPrompt: session.musicConfig.musicPrompt,
+    musicVolume: session.musicConfig.musicVolume,
+    instrumentalOnly: session.musicConfig.instrumentalOnly,
+  });
+}
+
+function syncSessionTaskTopologyForSource(
+  session: CoordinationSession,
+  targetSource: IndependentVideoSource,
+  options?: { resetFailedTasks?: boolean }
+): { preservedDoneTasks: number; consolidatedToStory: boolean; expandedToPerScene: boolean } {
+  const sourceLabel = SOURCE_LABELS[targetSource];
+  const hasStoryTask = session.tasks.some((t) => t.taskCode.includes('-VID-STORY'));
+  const hasCompletedVideo = session.tasks.some(
+    (t) => t.taskCode.includes('-VID-') && t.status === 'HOAN_THANH'
+  );
+  const hasCompletedImage = session.tasks.some(
+    (t) => t.taskCode.includes('-IMG-') && t.status === 'HOAN_THANH'
+  );
+
+  // Switch to consolidated 1-prompt Google Flow Story mode whenever target is google_flow and no scene videos are completed yet
+  if (targetSource === 'google_flow' && !hasStoryTask && !hasCompletedVideo) {
+    session.tasks = buildTasksForSession({
+      sessionId: session.sessionId,
+      videoSource: 'google_flow',
+      scenes: session.scenes,
+      references: session.references,
+      musicDirective: getSessionMusicDirective(session),
+    });
+    session.finalVideoLocalUrl = undefined;
+    session.finalVideoDriveUrl = undefined;
+    session.lastError = undefined;
+    return { preservedDoneTasks: 0, consolidatedToStory: true, expandedToPerScene: false };
+  }
+
+  // Switch from consolidated Google Flow Story mode back to standard per-scene pipeline for Gemini / Qwen / Muse
+  if (targetSource !== 'google_flow' && hasStoryTask && !hasCompletedVideo) {
+    session.tasks = buildTasksForSession({
+      sessionId: session.sessionId,
+      videoSource: targetSource,
+      scenes: session.scenes,
+      references: session.references,
+      musicDirective: getSessionMusicDirective(session),
+    });
+    session.finalVideoLocalUrl = undefined;
+    session.finalVideoDriveUrl = undefined;
+    session.lastError = undefined;
+    return { preservedDoneTasks: 0, consolidatedToStory: false, expandedToPerScene: true };
+  }
+
+  let preservedDoneTasks = 0;
+  for (const t of session.tasks) {
+    if (t.status === 'HOAN_THANH') {
+      preservedDoneTasks += 1;
+      continue;
+    }
+    t.videoSourceLock = targetSource;
+    if (t.taskCode.includes('-VID-STORY')) {
+      t.assignedAiLabel = 'Google Flow · Gom toàn kịch bản (1 Prompt)';
+    } else if (t.taskCode.includes('-IMG-')) {
+      t.assignedAiLabel =
+        targetSource === 'google_flow' ? 'Google Flow · Chuẩn bị khung hình' : `${sourceLabel} · Ảnh`;
+    } else if (t.taskCode.includes('-VID-')) {
+      t.assignedAiLabel = sourceLabel;
+    }
+    if (options?.resetFailedTasks && t.status === 'LOI') {
+      t.status = 'CHO_NHAN';
+      t.errorReason = undefined;
+    }
+    t.updatedAt = Date.now();
+  }
+  if (options?.resetFailedTasks) {
+    session.lastError = undefined;
+  }
+
+  // Note if per-scene Flow tasks already have completed images, preserve those!
+  void hasCompletedImage;
+  return { preservedDoneTasks, consolidatedToStory: false, expandedToPerScene: false };
 }
 
 export async function createSessionFromStudio(
@@ -1547,7 +1675,7 @@ export async function createSessionFromStudio(
           durationSec: Math.max(
             3,
             Math.min(
-              videoSource === 'muse' || videoSource === 'qwen' ? 10 : 15,
+              videoSource === 'muse' || videoSource === 'qwen' ? 10 : videoSource === 'google_flow' ? 8 : 15,
               Math.round(Number(sc.durationSec || (videoSource === 'muse' ? 10 : 8)))
             )
           ),
@@ -1560,7 +1688,11 @@ export async function createSessionFromStudio(
           costume: String(sc.costume || '').trim(),
           cameraAngle: String(sc.cameraAngle || '').trim(),
           cameraMovement: String(sc.cameraMovement || '').trim(),
+          cameraEquipment: String(sc.cameraEquipment || '').trim(),
           lighting: String(sc.lighting || '').trim(),
+          shotStyle: String(sc.shotStyle || '').trim(),
+          continuityNote: String(sc.continuityNote || '').trim(),
+          sceneSummary: String(sc.sceneSummary || '').trim(),
           vfxNotes: String(sc.vfxNotes || '').trim(),
           videoTimeline: String(sc.videoTimeline || sc.visualPrompt || '').trim(),
           imagePrompt: String(sc.imagePrompt || sc.visualPrompt || sc.actionDetail || sc.narration || sc.title || '').trim(),
@@ -1831,20 +1963,8 @@ export function updateSessionVideoSource(
   }
   session.videoSource = videoSource;
   const sourceLabel = SOURCE_LABELS[videoSource];
-  for (const t of session.tasks) {
-    if (t.status !== 'HOAN_THANH') {
-      t.videoSourceLock = videoSource;
-      if (t.taskCode.includes('-IMG-')) {
-        t.assignedAiLabel =
-          videoSource === 'google_flow'
-            ? 'Google Flow · Chuẩn bị khung hình'
-            : `${sourceLabel} · Ảnh`;
-      } else if (t.taskCode.includes('-VID-')) {
-        t.assignedAiLabel = sourceLabel;
-      }
-      t.updatedAt = Date.now();
-    }
-  }
+  const syncRes = syncSessionTaskTopologyForSource(session, videoSource);
+  recomputeSessionStatus(session);
   session.updatedAt = Date.now();
   saveState(true);
 
@@ -1854,7 +1974,9 @@ export function updateSessionVideoSource(
     senderName: 'Trung Tâm Điều Phối AI',
     senderRole: 'Khóa nguồn độc lập',
     kind: 'report',
-    content: `Đã khóa nguồn sáng tạo video độc lập cho phiên ${sessionId} sang: ${sourceLabel}. Chỉ duy nhất nguồn này thực thi các tác vụ chưa hoàn thành — các ảnh Bước 1 đã hoàn thành được giữ nguyên làm mốc cố định.`,
+    content: syncRes.consolidatedToStory
+      ? `Đã chuyển phiên ${sessionId} sang chế độ Google Flow · Gom toàn kịch bản (${session.scenes.length} phân cảnh) thành 1 prompt duy nhất để Flow tự chia cảnh linh hoạt, giữ đồng nhất nhân vật và trả thẳng về Phim MP4 hoàn chỉnh.`
+      : `Đã khóa nguồn sáng tạo video độc lập cho phiên ${sessionId} sang: ${sourceLabel}. Chỉ duy nhất nguồn này thực thi các tác vụ chưa hoàn thành — các ảnh Bước 1 đã hoàn thành được giữ nguyên làm mốc cố định.`,
   });
 
   return session;
@@ -1884,29 +2006,10 @@ export function bulkUpdateSessionVideoSource(params: {
       continue;
     }
     session.videoSource = params.videoSource;
-    for (const t of session.tasks) {
-      if (t.status === 'HOAN_THANH') {
-        preservedDoneTasksTotal += 1;
-        continue;
-      }
-      t.videoSourceLock = params.videoSource;
-      if (t.taskCode.includes('-IMG-')) {
-        t.assignedAiLabel =
-          params.videoSource === 'google_flow'
-            ? 'Google Flow · Chuẩn bị khung hình'
-            : `${sourceLabel} · Ảnh`;
-      } else if (t.taskCode.includes('-VID-')) {
-        t.assignedAiLabel = sourceLabel;
-      }
-      if (params.resetFailedTasks && t.status === 'LOI') {
-        t.status = 'CHO_NHAN';
-        t.errorReason = undefined;
-      }
-      t.updatedAt = Date.now();
-    }
-    if (params.resetFailedTasks) {
-      session.lastError = undefined;
-    }
+    const syncRes = syncSessionTaskTopologyForSource(session, params.videoSource, {
+      resetFailedTasks: params.resetFailedTasks,
+    });
+    preservedDoneTasksTotal += syncRes.preservedDoneTasks;
     recomputeSessionStatus(session);
     session.updatedAt = Date.now();
     updatedSessionIds.push(sid);
@@ -1970,7 +2073,106 @@ function loadSessionCharacterRefs(session: CoordinationSession): StudioCharacter
   return out;
 }
 
-function buildGoogleFlowPrompt(session: CoordinationSession, scene: CoordinationSceneSpec, refSummary: string): string {
+function selectSceneCharacterRefsForCoordination(
+  session: CoordinationSession,
+  scene: CoordinationSceneSpec
+): CoordinationReferenceItem[] {
+  const allChars = session.references.filter((r) => r.kind === 'character');
+  if (allChars.length <= 1) return allChars;
+
+  if (Array.isArray(scene.selectedCharacterIds) && scene.selectedCharacterIds.length > 0) {
+    const idSet = new Set(scene.selectedCharacterIds.map((id) => String(id).trim()).filter(Boolean));
+    const byId = allChars.filter(
+      (r) => (r.characterId && idSet.has(String(r.characterId).trim())) || idSet.has(String(r.refId).trim())
+    );
+    if (byId.length > 0) return byId;
+  }
+
+  const normalizeMatch = (s: string) =>
+    String(s || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'D')
+      .toLowerCase();
+  const corpus = normalizeMatch(
+    [scene.charactersInScene, scene.dialogue, scene.actionDetail, scene.imagePrompt, scene.videoPrompt].join(' | ')
+  );
+  const byText = allChars.filter((r, idx) => {
+    const cleanName = normalizeMatch(r.name || '').trim();
+    if (cleanName && cleanName.length >= 2 && corpus.includes(cleanName)) return true;
+    const slotRe = new RegExp(`(?:^|\\b)(?:char|character|nhan\\s*vat|nv)[_\\s#-]*${idx + 1}(?:\\b|$)`, 'i');
+    return slotRe.test(corpus);
+  });
+  return byText.length > 0 ? byText : allChars;
+}
+
+function formatCoordinationCharacterLockSummary(
+  refs: CoordinationReferenceItem[],
+  allowFreeCostumeChange?: boolean
+): string {
+  if (refs.length === 0) return '';
+  return refs
+    .map((r, idx) => {
+      const sp = r.syncProfile;
+      const parts = [
+        sp?.face ? `face/hair: ${sp.face}` : '',
+        sp?.physique ? `body shape: ${sp.physique}` : '',
+        !allowFreeCostumeChange && sp?.costume ? `outfit: ${sp.costume}` : '',
+        sp?.distinguishingMarks ? `marks: ${sp.distinguishingMarks}` : '',
+        !sp?.face && r.detail ? r.detail : '',
+      ].filter(Boolean);
+      return `Ref #${idx + 1} "${r.name}"${parts.length > 0 ? ` (${parts.join('; ')})` : ''}`;
+    })
+    .join('; ');
+}
+
+function sanitizeGoogleFlowDurationAndTimeline(text: string, maxFlowSec = 8): string {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  const safeSec = Math.max(4, Math.min(8, Math.round(maxFlowSec || 8)));
+
+  // Find explicit timeline timestamps like "0.0s", "9.5s", "10s", "10.0s"
+  const secMatches = Array.from(raw.matchAll(/(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds|giây)\b/gi));
+  let maxTimestamp = 0;
+  for (const m of secMatches) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val) && val > maxTimestamp && val <= 30) {
+      maxTimestamp = val;
+    }
+  }
+
+  let out = raw;
+  if (maxTimestamp > safeSec) {
+    const scale = safeSec / maxTimestamp;
+    out = out.replace(/(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds|giây)\b/gi, (full, numStr, unit) => {
+      const val = Number(numStr);
+      if (!Number.isFinite(val) || val <= 0 || val > 30) return full;
+      const scaled = Math.min(safeSec, Number((val * scale).toFixed(1)));
+      const formatted = Number.isInteger(scaled) && !numStr.includes('.') ? String(scaled) : scaled.toFixed(1);
+      return `${formatted}${unit === 's' ? 's' : ` ${unit}`}`;
+    });
+  }
+
+  // Also replace any remaining standalone 9s-15s mentions (e.g. "0:10" or "9-10s")
+  out = out.replace(/\b0:(?:09|1[0-5])\b/g, `0:0${safeSec}`);
+  return out;
+}
+
+function buildGoogleFlowPrompt(
+  session: CoordinationSession,
+  scene: CoordinationSceneSpec,
+  sceneCharRefs: CoordinationReferenceItem[]
+): string {
+  const allowFreeCostumeChange = session.allowFreeCostumeChange === true;
+  const refSummary = formatCoordinationCharacterLockSummary(sceneCharRefs, allowFreeCostumeChange);
+  // Google Flow's default Veo 3.1 - Lite supports max 8s per clip
+  const safeFlowDurationSec = Math.max(4, Math.min(8, Math.round(Number(scene.durationSec || 8))));
+  const cleanAction = sanitizeGoogleFlowDurationAndTimeline(
+    scene.videoPrompt || scene.actionDetail || '',
+    safeFlowDurationSec
+  );
+  const cleanTimeline = sanitizeGoogleFlowDurationAndTimeline(scene.videoTimeline || '', safeFlowDurationSec);
   const musicLine = session.musicConfig
     ? buildVideoMusicPromptDirective({
         musicMode: session.musicConfig.musicMode,
@@ -1980,25 +2182,95 @@ function buildGoogleFlowPrompt(session: CoordinationSession, scene: Coordination
         instrumentalOnly: session.musicConfig.instrumentalOnly,
       })
     : '';
+  const identityLead =
+    sceneCharRefs.length > 0
+      ? allowFreeCostumeChange
+        ? `STRICT CHARACTER FACE & BODY SHAPE LOCK (HIGHEST PRIORITY): Animate directly from the attached starting keyframe while keeping 100% IDENTICAL facial geometry (eyes, nose, lips, jawline, skin tone, age), hairstyle, and exact body shape/proportions of the attached reference character(s): ${refSummary}. ZERO face morphing or stranger swap across camera angles and head turns.`
+        : `STRICT CHARACTER FACE, BODY SHAPE & OUTFIT LOCK (HIGHEST PRIORITY): Animate directly from the attached starting keyframe while keeping 100% IDENTICAL facial geometry (eyes, nose, lips, jawline, skin tone, age), exact hairstyle, exact body shape/proportions/silhouette, AND exact original outfit & colors of the attached reference character(s): ${refSummary}. ZERO face morphing, ZERO stranger swap, ZERO unauthorized clothing change across every frame.`
+      : '';
   return [
-    `[PHIÊN ${session.sessionId} · CẢNH ${scene.sceneIndex}/${session.scenes.length} · ${scene.durationSec}s · ${session.aspectRatio}]`,
-    `Tiêu đề cảnh: ${scene.title}`,
-    scene.charactersInScene ? `Nhân vật: ${scene.charactersInScene}` : '',
-    refSummary ? `Tham chiếu nhân vật & bối cảnh: ${refSummary}` : '',
-    scene.settingDetail ? `Bối cảnh: ${scene.settingDetail}` : '',
-    scene.costume ? `Trang phục khóa: ${scene.costume}` : '',
-    scene.actionDetail ? `Diễn biến hành động: ${scene.actionDetail}` : '',
-    scene.videoTimeline ? `Timeline từng giây:\n${scene.videoTimeline}` : '',
-    scene.dialogue ? `Lời thoại: ${scene.dialogue}` : '',
-    musicLine,
+    identityLead,
+    cleanAction ? `Action & Motion: ${cleanAction}` : '',
+    cleanTimeline ? `Timeline (${safeFlowDurationSec}s):\n${cleanTimeline}` : '',
+    scene.dialogue ? `Spoken Dialogue (lip-sync): ${scene.dialogue}` : '',
+    scene.settingDetail ? `Setting: ${scene.settingDetail}` : '',
+    !allowFreeCostumeChange && scene.costume ? `Locked Outfit: ${scene.costume}` : '',
     scene.cameraAngle || scene.cameraMovement
-      ? `Góc máy & chuyển động: ${[scene.cameraAngle, scene.cameraMovement].filter(Boolean).join(' · ')}`
+      ? `Camera: ${[scene.cameraAngle, scene.cameraMovement].filter(Boolean).join(' · ')}`
       : '',
-    scene.lighting ? `Ánh sáng: ${scene.lighting}` : '',
-    'Không chèn chữ hiển thị trên màn hình (Strictly NO on-screen text, no captions, no titles).',
+    scene.lighting ? `Lighting: ${scene.lighting}` : '',
+    musicLine,
+    `Aspect ratio ${session.aspectRatio}, duration ${safeFlowDurationSec}s. Strictly NO on-screen text, NO subtitles, NO captions, NO watermarks.`,
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+function stripRawClipDurationConstraints(text: string): string {
+  return String(text || '')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:-\s*\d+(?:\.\d+)?\s*)?(?:s|sec|secs|seconds|giây)\b\s*[:\-–]?/gi, '')
+    .replace(/\b(?:duration|thời lượng)\s*[:=]?\s*\d+\s*(?:s|sec|seconds|giây)?\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function buildConsolidatedGoogleFlowPrompt(session: CoordinationSession): string {
+  const allowFreeCostumeChange = session.allowFreeCostumeChange === true;
+  const charRefs = session.references.filter((r) => r.kind === 'character');
+  const refSummary = formatCoordinationCharacterLockSummary(charRefs, allowFreeCostumeChange);
+  const sortedScenes = [...session.scenes].sort((a, b) => a.sceneIndex - b.sceneIndex);
+  const musicLine = getSessionMusicDirective(session);
+
+  const identityLock =
+    charRefs.length > 0
+      ? allowFreeCostumeChange
+        ? `CHARACTER CONSISTENCY LOCK (HIGHEST PRIORITY): Use the attached character reference image(s) (${refSummary}) as the EXACT persistent cast across EVERY scene and cut. Keep 100% identical face geometry, eyes, nose, lips, jawline, skin tone, hairstyle, and body proportions throughout the entire video — zero character drift or stranger replacement.`
+        : `CHARACTER CONSISTENCY & OUTFIT LOCK (HIGHEST PRIORITY): Use the attached character reference image(s) (${refSummary}) as the EXACT persistent cast across EVERY scene and cut. Keep 100% identical face geometry, eyes, nose, lips, jawline, skin tone, hairstyle, body proportions, AND exact original outfit & colors across every shot — zero character drift or stranger swap.`
+      : '';
+
+  const directionLead = [
+    `MULTI-SCENE UNIFIED FILM (${sortedScenes.length} SCENES — FLEXIBLE SCENE SPLITTING & DYNAMIC PACING):`,
+    'Create one cohesive story video covering all scenes below in exact narrative order. Flexibly pace, cut, and frame transitions between scenes using the active Google Flow engine.',
+    'MOTION SPEED & FLUIDITY: Characters MUST move at crisp, natural, energetic real-world speed with agile, expressive acting, fluid gestures, and dynamic camera movement (avoid slow-motion, sluggish movement, or frozen poses).',
+  ].join('\n');
+
+  const bibleLines = [
+    session.visualBible ? `Visual Style: ${session.visualBible}` : '',
+    session.settingBible ? `Overall Setting: ${session.settingBible}` : '',
+    !allowFreeCostumeChange && session.costumeBible ? `Costume Continuity: ${session.costumeBible}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const sceneBlocks = sortedScenes
+    .map((sc) => {
+      const actionRaw = sc.videoPrompt || sc.actionDetail || sc.sceneSummary || sc.title;
+      const cleanAction = stripRawClipDurationConstraints(actionRaw);
+      const camLine = [sc.cameraAngle, sc.cameraMovement].filter(Boolean).join(' · ');
+      return [
+        `[Scene ${sc.sceneIndex}: ${sc.title}]`,
+        sc.settingDetail ? `- Setting: ${sc.settingDetail}` : '',
+        cleanAction ? `- Action & Dynamic Motion: ${cleanAction}` : '',
+        !allowFreeCostumeChange && sc.costume ? `- Outfit: ${sc.costume}` : '',
+        sc.dialogue ? `- Spoken Dialogue / Audio: ${sc.dialogue}` : '',
+        camLine ? `- Camera: ${camLine}` : '',
+        sc.lighting ? `- Lighting: ${sc.lighting}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    })
+    .join('\n\n');
+
+  return [
+    identityLock,
+    directionLead,
+    bibleLines,
+    sceneBlocks,
+    musicLine,
+    `Aspect ratio ${session.aspectRatio}. Keep consistent character identity and brisk natural motion across all scene transitions. Strictly NO on-screen text, NO subtitles, NO captions, NO watermarks.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 async function resolveSessionBgmPath(
@@ -2115,9 +2387,17 @@ async function assembleFinalFilmWithFfmpeg(
   let voicedScenesCount = 0;
 
   if (voiceEnabled) {
+    const isConsolidatedStoryFilm =
+      clipEntries.length === 1 && session.tasks.some((t) => t.taskCode.includes('-VID-STORY'));
     for (let i = 0; i < clipEntries.length; i += 1) {
       const entry = clipEntries[i];
-      const spokenText = extractSpokenTextForCoordinationScene(entry.scene, productionFormat);
+      const spokenText = isConsolidatedStoryFilm
+        ? [...session.scenes]
+            .sort((a, b) => a.sceneIndex - b.sceneIndex)
+            .map((sc) => extractSpokenTextForCoordinationScene(sc, productionFormat))
+            .filter(Boolean)
+            .join('. ')
+        : extractSpokenTextForCoordinationScene(entry.scene, productionFormat);
       if (!spokenText) continue;
       spokenScenesTotal += 1;
       const voiceWavPath = path.resolve(
@@ -2460,18 +2740,27 @@ export async function runSingleCoordinationTask(params: {
       const charRefs = loadSessionCharacterRefs(session);
 
       if (task.videoSourceLock === 'google_flow') {
-        const refSummary = session.references
-          .filter((r) => r.kind === 'character')
-          .map((r) => `${r.name}: ${r.detail}`)
-          .join('; ');
+        const sceneCharRefs = selectSceneCharacterRefsForCoordination(session, scene);
+        const allowFreeCostumeChange = session.allowFreeCostumeChange === true;
+        const charNames = sceneCharRefs.map((r, idx) => `#${idx + 1} "${r.name}"`).join(', ');
+        const identityLockLead =
+          sceneCharRefs.length > 0
+            ? allowFreeCostumeChange
+              ? `Character Ref (${charNames}): keep 100% exact face, hairstyle & body proportions from the attached reference photo(s), and place naturally into the brand-new environment & action pose below (completely replace the reference photo's plain backdrop and standing pose).`
+              : `Character Ref (${charNames}): keep 100% exact face, hairstyle, body proportions & original outfit from the attached reference photo(s), and place naturally into the brand-new environment & action pose below (completely replace the reference photo's plain backdrop and standing pose).`
+            : '';
+        const settingText = (scene.settingDetail || session.settingBible || '').trim();
+        const openingBeat = extractOpeningTimelineBeat(scene.videoTimeline);
+        const openingVisual = extractOpeningKeyframeFocus(scene.imagePrompt || scene.actionDetail || scene.title).openingText;
         const flowImgPrompt = [
-          `[CREATE SCENE KEYFRAME IMAGE · ${session.aspectRatio}]`,
-          `Scene #${scene.sceneIndex}: ${scene.title}`,
-          scene.imagePrompt || scene.actionDetail || scene.title,
-          refSummary ? `Character visual lock: ${refSummary}` : '',
-          scene.settingDetail ? `Setting: ${scene.settingDetail}` : '',
-          scene.cameraAngle ? `Camera framing: ${scene.cameraAngle}` : '',
-          'Photorealistic cinematic still frame, no on-screen text, no watermark.',
+          identityLockLead,
+          'OPENING STARTING KEYFRAME (t=0.0s — EXACT BEGINNING OF SHOT): Capture ONLY the exact initial starting location, starting position, and starting pose right when the shot begins at 0.0s, BEFORE any subsequent jump, mid-air movement, transition, or ending pose happens.',
+          settingText ? `Environment & Background (render in rich cinematic detail): ${settingText}` : '',
+          openingBeat ? `Starting Moment at t=0.0s (depict this exact initial position & pose): ${openingBeat}` : '',
+          scene.cameraAngle ? `Opening Camera Framing: ${scene.cameraAngle}` : '',
+          scene.lighting ? `Lighting: ${scene.lighting}` : '',
+          openingVisual,
+          `Aspect ratio ${session.aspectRatio}. Single clean full-bleed photorealistic cinematic opening still frame at t=0.0s with rich environmental lighting and depth. No overlaid text, titles, labels, subtitles, or watermarks.`,
         ]
           .filter(Boolean)
           .join('\n');
@@ -2543,9 +2832,15 @@ export async function runSingleCoordinationTask(params: {
             settingDetail: scene.settingDetail,
             actionDetail: scene.actionDetail,
             dialogue: scene.dialogue,
-            sceneSummary: scene.narration || scene.actionDetail,
+            sceneSummary: scene.sceneSummary || scene.narration || '',
             costume: scene.costume,
             cameraAngle: scene.cameraAngle,
+            cameraMovement: scene.cameraMovement,
+            cameraEquipment: scene.cameraEquipment,
+            lighting: scene.lighting,
+            shotStyle: scene.shotStyle,
+            continuityNote: scene.continuityNote,
+            videoTimeline: scene.videoTimeline,
             vfxNotes: scene.vfxNotes,
             selectedCharacterIds: scene.selectedCharacterIds,
             characterRefs: charRefs,
@@ -2581,29 +2876,36 @@ export async function runSingleCoordinationTask(params: {
       }
     }
 
-    // ── STEP 2: Generate Scene Video (Strict Single-Source Isolation) ──
+    // ── STEP 2: Generate Scene Video or Consolidated Google Flow Story Video ──
     else if (isVidTask) {
-      const scene = session.scenes.find((s) => s.sceneId === task.sceneId || s.sceneIndex === task.sceneIndex);
-      if (!scene) {
-        throw new Error(`Không tìm thấy thông tin phân cảnh #${task.sceneIndex} trong hồ sơ phiên ${session.sessionId}.`);
-      }
-      const imgTask = session.tasks.find(
-        (t) => t.taskCode.includes('-IMG-') && (t.sceneId === scene.sceneId || t.sceneIndex === scene.sceneIndex)
-      );
-      const charRefs = loadSessionCharacterRefs(session);
-
-      if (task.videoSourceLock === 'google_flow') {
-        const refSummary = session.references
-          .filter((r) => r.kind === 'character')
-          .map((r) => `${r.name}: ${r.detail}`)
-          .join('; ');
-        task.flowPrompt = buildGoogleFlowPrompt(session, scene, refSummary);
+      const isConsolidatedFlowStory = task.taskCode.includes('-VID-STORY');
+      if (isConsolidatedFlowStory && task.videoSourceLock === 'google_flow') {
+        const charRefs = loadSessionCharacterRefs(session);
+        task.flowPrompt = buildConsolidatedGoogleFlowPrompt(session);
         task.status = 'CHO_NHAP_FLOW';
         task.resultSummary = isFlowBridgeOnline()
-          ? `Đã đưa Video Cảnh #${scene.sceneIndex} vào hàng đợi Flow Auto-Bridge — Chrome Extension sẽ tự động tạo video Veo và gửi MP4 về App.`
-          : `Đã sẵn sàng prompt Google Flow cho Cảnh #${scene.sceneIndex}. Bật Chrome Extension Flow Auto-Bridge để tự chạy hoặc tải tệp MP4 lên ngay tại dòng này.`;
+          ? `Đã gom toàn bộ ${session.scenes.length} phân cảnh thành 1 prompt duy nhất vào hàng đợi Flow Auto-Bridge (${charRefs.length} ảnh nhân vật) — Google Flow sẽ tự chia cảnh linh hoạt & trả về Phim MP4 hoàn chỉnh.`
+          : `Đã gom ${session.scenes.length} phân cảnh thành 1 prompt Google Flow (${charRefs.length} ảnh nhân vật). Bật Chrome Extension Flow Auto-Bridge để tự chạy hoặc tải MP4 lên ngay tại dòng này.`;
         task.updatedAt = Date.now();
       } else {
+        const scene = session.scenes.find((s) => s.sceneId === task.sceneId || s.sceneIndex === task.sceneIndex);
+        if (!scene) {
+          throw new Error(`Không tìm thấy thông tin phân cảnh #${task.sceneIndex} trong hồ sơ phiên ${session.sessionId}.`);
+        }
+        const imgTask = session.tasks.find(
+          (t) => t.taskCode.includes('-IMG-') && (t.sceneId === scene.sceneId || t.sceneIndex === scene.sceneIndex)
+        );
+        const charRefs = loadSessionCharacterRefs(session);
+
+        if (task.videoSourceLock === 'google_flow') {
+          const sceneCharRefs = selectSceneCharacterRefsForCoordination(session, scene);
+          task.flowPrompt = buildGoogleFlowPrompt(session, scene, sceneCharRefs);
+          task.status = 'CHO_NHAP_FLOW';
+          task.resultSummary = isFlowBridgeOnline()
+            ? `Đã đưa Video Cảnh #${scene.sceneIndex} vào hàng đợi Flow Auto-Bridge — Chrome Extension sẽ tự động tạo video Veo và gửi MP4 về App.`
+            : `Đã sẵn sàng prompt Google Flow cho Cảnh #${scene.sceneIndex}. Bật Chrome Extension Flow Auto-Bridge để tự chạy hoặc tải tệp MP4 lên ngay tại dòng này.`;
+          task.updatedAt = Date.now();
+        } else {
         const keyframeDataUrl = readLocalFileAsDataUrl(session.sessionId, imgTask?.localOutputFileName);
         if (!keyframeDataUrl) {
           throw new Error(
@@ -2676,7 +2978,8 @@ export async function runSingleCoordinationTask(params: {
             museAccountId,
             geminiApiKey: geminiWorker?.apiKey,
             allowFreeCostumeChange: session.allowFreeCostumeChange,
-            strictSingleFrameLock: true,
+            // Keep both Scene Keyframe (#1) AND close-up Character Reference anchor (#2) on first pass for exact face preservation during motion/head turns; fall back to pure single-frame only if Muse2API retries.
+            strictSingleFrameLock: lockedEngine === 'muse2api' && (task.retryCount || 0) > 0,
             musicMode: session.musicConfig?.musicMode,
             musicStyle: session.musicConfig?.musicStyle,
             musicPrompt: session.musicConfig?.musicPrompt,
@@ -2713,6 +3016,7 @@ export async function runSingleCoordinationTask(params: {
         task.status = 'HOAN_THANH';
         task.completedAt = Date.now();
         task.updatedAt = Date.now();
+        }
       }
     }
 
@@ -2845,6 +3149,11 @@ export async function startSessionSequentialRun(params: {
     }
   }
 
+  // Auto-upgrade legacy unstarted/failed multi-scene google_flow sessions into Consolidated 1-Prompt Story mode
+  if (session.videoSource === 'google_flow') {
+    syncSessionTaskTopologyForSource(session, 'google_flow', { resetFailedTasks: params.retryErrors });
+  }
+
   const hasRunnableOrQueued = session.tasks.some((t) => t.status === 'CHO_NHAN');
   if (!hasRunnableOrQueued) {
     recomputeSessionStatus(session);
@@ -2852,6 +3161,9 @@ export async function startSessionSequentialRun(params: {
     return session;
   }
 
+  const consolidatedStoryTask = session.tasks.find(
+    (t) => t.taskCode.includes('-VID-STORY') && t.status === 'CHO_NHAN'
+  );
   const readyWorkers = await resolveReadyWorkersForSource(session.videoSource);
   const sortedScenes = [...session.scenes].sort((a, b) => a.sceneIndex - b.sceneIndex);
 
@@ -2863,26 +3175,28 @@ export async function startSessionSequentialRun(params: {
   }
 
   const pendingPipelines: ScenePipelineJob[] = [];
-  for (const sc of sortedScenes) {
-    const imgTask = session.tasks.find(
-      (t) => t.taskCode.includes('-IMG-') && (t.sceneId === sc.sceneId || t.sceneIndex === sc.sceneIndex)
-    );
-    const vidTask = session.tasks.find(
-      (t) => t.taskCode.includes('-VID-') && (t.sceneId === sc.sceneId || t.sceneIndex === sc.sceneIndex)
-    );
-    const needImg = Boolean(imgTask && imgTask.status === 'CHO_NHAN');
-    const needVidNow = Boolean(
-      vidTask &&
-        vidTask.status === 'CHO_NHAN' &&
-        (!imgTask || imgTask.status === 'HOAN_THANH' || imgTask.status === 'CHO_NHAN')
-    );
-    if (needImg || needVidNow) {
-      pendingPipelines.push({
-        sceneIndex: sc.sceneIndex,
-        imgTask,
-        vidTask,
-        source: (needImg ? imgTask?.videoSourceLock : vidTask?.videoSourceLock) || session.videoSource,
-      });
+  if (!consolidatedStoryTask) {
+    for (const sc of sortedScenes) {
+      const imgTask = session.tasks.find(
+        (t) => t.taskCode.includes('-IMG-') && (t.sceneId === sc.sceneId || t.sceneIndex === sc.sceneIndex)
+      );
+      const vidTask = session.tasks.find(
+        (t) => t.taskCode.includes('-VID-') && (t.sceneId === sc.sceneId || t.sceneIndex === sc.sceneIndex)
+      );
+      const needImg = Boolean(imgTask && imgTask.status === 'CHO_NHAN');
+      const needVidNow = Boolean(
+        vidTask &&
+          vidTask.status === 'CHO_NHAN' &&
+          (!imgTask || imgTask.status === 'HOAN_THANH' || imgTask.status === 'CHO_NHAN')
+      );
+      if (needImg || needVidNow) {
+        pendingPipelines.push({
+          sceneIndex: sc.sceneIndex,
+          imgTask,
+          vidTask,
+          source: (needImg ? imgTask?.videoSourceLock : vidTask?.videoSourceLock) || session.videoSource,
+        });
+      }
     }
   }
 
@@ -2891,8 +3205,9 @@ export async function startSessionSequentialRun(params: {
     .slice(0, 6)
     .map((w) => w.accountLabel)
     .join(', ');
-  session.parallelDispatchSummary =
-    pendingPipelines.length > 0
+  session.parallelDispatchSummary = consolidatedStoryTask
+    ? `Google Flow · Gom ${sortedScenes.length} cảnh thành 1 prompt (tự chia cảnh linh hoạt)`
+    : pendingPipelines.length > 0
       ? workerCount > 1
         ? `Điều phối đa tài khoản (${workerCount}/${readyWorkers.length} TK sẵn sàng) · Ảnh → Video ngay`
         : `Luồng trực tiếp (${readyWorkers[0]?.accountLabel || SOURCE_LABELS[session.videoSource]}) · Ảnh → Video ngay`
@@ -2908,10 +3223,15 @@ export async function startSessionSequentialRun(params: {
     sessionId: session.sessionId,
     senderId: 'coordinator',
     senderName: 'Trung Tâm Điều Phối AI',
-    senderRole: workerCount > 1 ? `Điều phối đa tài khoản (${workerCount} luồng)` : 'Khởi động luồng sản xuất',
+    senderRole: consolidatedStoryTask
+      ? 'Gom toàn kịch bản gửi Google Flow'
+      : workerCount > 1
+        ? `Điều phối đa tài khoản (${workerCount} luồng)`
+        : 'Khởi động luồng sản xuất',
     kind: 'report',
-    content:
-      workerCount > 1
+    content: consolidatedStoryTask
+      ? `Bắt đầu phiên ${session.sessionId} ("${session.title}") theo chế độ Google Flow · Gom ${sortedScenes.length} phân cảnh thành 1 prompt thống nhất + ảnh nhân vật tham chiếu để Flow tự chia cảnh linh hoạt, chuyển động tự nhiên và trả thẳng về Phim MP4 hoàn chỉnh.`
+      : workerCount > 1
         ? `Bắt đầu phiên ${session.sessionId} ("${session.title}") trên nguồn ${SOURCE_LABELS[session.videoSource]}. Phát hiện ${readyWorkers.length} tài khoản sẵn sàng (${workerLabelsPreview}) → mở ${workerCount} luồng SONG SONG cho ${pendingPipelines.length} phân cảnh: mỗi tài khoản tạo Ảnh xong sẽ chuyển sang tạo Video ngay lập tức (không chờ các cảnh khác).`
         : `Bắt đầu chạy luồng phiên ${session.sessionId} ("${session.title}") trên nguồn ${SOURCE_LABELS[session.videoSource]} (${workerLabelsPreview || '1 tài khoản'}): từng phân cảnh sẽ tạo Ảnh rồi chuyển sang tạo Video ngay lập tức.`,
   });
@@ -3458,37 +3778,17 @@ export async function autoDistributeAndRunSessions(params?: {
 
   targets.forEach((sess, idx) => {
     const chosenSource = weightedRing[idx % weightedRing.length];
-    const sourceLabel = SOURCE_LABELS[chosenSource];
-    let preservedDoneTasks = 0;
     sess.videoSource = chosenSource;
-    for (const t of sess.tasks) {
-      if (t.status === 'HOAN_THANH') {
-        preservedDoneTasks += 1;
-        continue;
-      }
-      t.videoSourceLock = chosenSource;
-      if (t.taskCode.includes('-IMG-')) {
-        t.assignedAiLabel =
-          chosenSource === 'google_flow' ? 'Google Flow · Chuẩn bị khung hình' : `${sourceLabel} · Ảnh`;
-      } else if (t.taskCode.includes('-VID-')) {
-        t.assignedAiLabel = sourceLabel;
-      }
-      if (params?.includeErrorSessions && t.status === 'LOI') {
-        t.status = 'CHO_NHAN';
-        t.errorReason = undefined;
-      }
-      t.updatedAt = Date.now();
-    }
-    if (params?.includeErrorSessions) {
-      sess.lastError = undefined;
-    }
+    const syncRes = syncSessionTaskTopologyForSource(sess, chosenSource, {
+      resetFailedTasks: params?.includeErrorSessions,
+    });
     recomputeSessionStatus(sess);
     sess.updatedAt = Date.now();
     assignments.push({
       sessionId: sess.sessionId,
       title: sess.title,
       videoSource: chosenSource,
-      preservedDoneTasks,
+      preservedDoneTasks: syncRes.preservedDoneTasks,
     });
   });
 
@@ -3588,6 +3888,7 @@ export async function uploadFlowClipForTask(params: {
   if (!task) throw new Error(`Không tìm thấy tác vụ ${params.taskCode}.`);
 
   const isImgTask = task.taskCode.includes('-IMG-');
+  const isConsolidatedStory = task.taskCode.includes('-VID-STORY');
   const mime = String(params.mimeType || '').toLowerCase();
   const ext = path.extname(params.fileName || '').toLowerCase();
 
@@ -3612,7 +3913,36 @@ export async function uploadFlowClipForTask(params: {
   const sizeMb = (params.buffer.byteLength / (1024 * 1024)).toFixed(2);
   task.resultSummary = isImgTask
     ? `Đã tiếp nhận ảnh phân cảnh từ ${params.fromBridge ? 'Google Flow Auto-Bridge' : 'Google Flow'} (${sizeMb} MB) cho ${task.taskCode}.`
+    : isConsolidatedStory
+    ? `Đã tiếp nhận video toàn kịch bản từ ${params.fromBridge ? 'Google Flow Auto-Bridge' : 'Google Flow'} (${sizeMb} MB).`
     : `Đã tiếp nhận video từ ${params.fromBridge ? 'Google Flow Auto-Bridge' : 'Google Flow'} (${sizeMb} MB) cho ${task.taskCode}.`;
+
+  // For Consolidated Google Flow Story mode, check if we should publish directly to PHIM MP4 HOAN CHINH immediately
+  const finalTask = session.tasks.find((t) => t.taskCode.endsWith('-FINAL'));
+  const needsNarrationOrBgmMix = Boolean(
+    isConsolidatedStory &&
+      ((session.voiceConfig?.enableVoiceover &&
+        session.voiceConfig?.voiceMode !== 'none' &&
+        session.voiceConfig?.productionFormat === 'narration_story') ||
+        session.musicConfig?.musicMode === 'uploaded' ||
+        session.musicConfig?.musicMode === 'public_free')
+  );
+
+  if (isConsolidatedStory && finalTask) {
+    const finalFileName = `final_${sanitizeIdSegment(session.sessionId, 'film')}${safeExt === '.mp4' ? '.mp4' : safeExt}`;
+    const finalSaved = saveBufferArtifact(session.sessionId, finalFileName, params.buffer);
+    session.finalVideoLocalUrl = finalSaved.localUrl;
+    finalTask.localOutputFileName = finalSaved.fileName;
+    finalTask.localOutputUrl = finalSaved.localUrl;
+    if (!needsNarrationOrBgmMix) {
+      finalTask.status = 'HOAN_THANH';
+      finalTask.errorReason = undefined;
+      finalTask.completedAt = Date.now();
+      finalTask.updatedAt = Date.now();
+      finalTask.resultSummary = `Đã nhận video toàn kịch bản từ Google Flow (${sizeMb} MB) và đưa thẳng vào khung Phim MP4 hoàn chỉnh.`;
+    }
+  }
+
   recomputeSessionStatus(session);
   session.updatedAt = Date.now();
   saveState(true);
@@ -3633,14 +3963,54 @@ export async function uploadFlowClipForTask(params: {
     sessionId: session.sessionId,
     senderId: 'google_flow',
     senderName: params.fromBridge ? 'Google Flow Auto-Bridge' : 'Google Flow · Veo (Độc lập)',
-    senderRole: isImgTask ? 'Bước 1 · Nhận ảnh Flow hoàn tất' : 'Bước 2 · Nhận clip Flow hoàn tất',
+    senderRole: isImgTask
+      ? 'Bước 1 · Nhận ảnh Flow hoàn tất'
+      : isConsolidatedStory
+      ? 'Hoàn tất video toàn kịch bản Google Flow'
+      : 'Bước 2 · Nhận clip Flow hoàn tất',
     kind: 'completed',
     taskCode: task.taskCode,
     content: `[${task.taskCode}] ${task.resultSummary}`,
     referenceLink: task.driveOutputUrl || task.localOutputUrl,
   });
 
-  // Automatically advance session to Step 2 Video (if Step 1 Image just completed) or Step 3 Final MP4 Assembly!
+  // Synchronously promote the matching Step 2 Google Flow Video task to CHO_NHAP_FLOW immediately
+  // after Step 1 Image finishes so Chrome Extension claims Video right away with zero race condition!
+  if (isImgTask && params.autoContinue !== false) {
+    const matchingVidTask = session.tasks.find(
+      (t) =>
+        t.taskCode.includes('-VID-') &&
+        !t.taskCode.includes('-VID-STORY') &&
+        t.videoSourceLock === 'google_flow' &&
+        (t.sceneId === task.sceneId || t.sceneIndex === task.sceneIndex) &&
+        (t.status === 'CHO_NHAN' || t.status === 'LOI')
+    );
+    if (matchingVidTask) {
+      const depsReady = matchingVidTask.dependsOnTaskCodes.every((depCode) => {
+        const dep = session.tasks.find((x) => x.taskCode === depCode);
+        return dep?.status === 'HOAN_THANH';
+      });
+      if (depsReady) {
+        const sc = session.scenes.find(
+          (s) => s.sceneId === matchingVidTask.sceneId || s.sceneIndex === matchingVidTask.sceneIndex
+        );
+        if (sc) {
+          const sceneCharRefs = selectSceneCharacterRefsForCoordination(session, sc);
+          matchingVidTask.flowPrompt = buildGoogleFlowPrompt(session, sc, sceneCharRefs);
+        }
+        matchingVidTask.status = 'CHO_NHAP_FLOW';
+        matchingVidTask.errorReason = undefined;
+        matchingVidTask.resultSummary =
+          `Ảnh bước 1 đã xong — đã tự động đẩy Video Cảnh #${matchingVidTask.sceneIndex || 1} vào hàng đợi Flow Auto-Bridge để tạo video Veo ngay lập tức.`;
+        matchingVidTask.updatedAt = Date.now();
+        recomputeSessionStatus(session);
+        session.updatedAt = Date.now();
+        saveState(true);
+      }
+    }
+  }
+
+  // Automatically advance session to remaining non-Flow runnable steps or Step 3 Final MP4 Assembly!
   if (params.autoContinue !== false) {
     const hasNextRunnable = session.tasks.some((t) => {
       if (t.status !== 'CHO_NHAN') return false;
@@ -3661,11 +4031,16 @@ export async function uploadFlowClipForTask(params: {
   return task;
 }
 
-export function claimNextFlowJobFromCenter(workerId?: string): FlowBridgeClaimedJob | null {
+export function claimNextFlowJobFromCenter(
+  workerId?: string,
+  options?: { preferKind?: 'image' | 'video'; allowRecoverError?: boolean }
+): FlowBridgeClaimedJob | null {
   const st = loadState();
   return claimNextFlowBridgeJob({
     state: st,
     workerId,
+    preferKind: options?.preferKind,
+    allowRecoverError: options?.allowRecoverError,
     loadArtifactDataUrl: (sessionId, fileName) => readLocalFileAsDataUrl(sessionId, fileName) || undefined,
   });
 }
@@ -4135,7 +4510,7 @@ export async function postMeetingRoomMessage(params: {
         .filter(Boolean)
         .join('\n');
 
-      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+      const candidateModels = ['gemini-3.1-flash-lite'];
 
       const { result: chatResult, account: usedAccount, switchedFromLabel } =
         await executeWithGeminiKeyFailover(

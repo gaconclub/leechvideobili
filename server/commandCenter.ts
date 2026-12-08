@@ -1725,7 +1725,7 @@ async function generateQuickDirectorDialogPair(params: {
         : '';
       const resp = await Promise.race([
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-3.1-flash-lite',
           contents: `Sự cố ${params.inc.code} [${params.inc.categoryLabel}] tại ${scLabel} (mốc ${params.inc.timestampRange || '0s'}).
 Mô tả lỗi từ Muse AI 05 / hệ thống: ${params.inc.errorDescription}${cmContext}
 Dữ liệu tham chiếu: ${params.inc.referenceDataSummary}
@@ -3160,7 +3160,7 @@ async function runAgentTextInference(params: {
     }
     parts.push({ text: `${params.systemPrompt}\n\n${params.userPrompt}` });
 
-    const candidates = prioritizeGeminiCandidateModels(['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    const candidates = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
     let lastErr: any;
     for (const model of candidates) {
       const t0 = Date.now();
@@ -3337,7 +3337,7 @@ async function runAgentJsonInference(params: {
         if (m) parts.push({ inlineData: { mimeType: m[1], data: m[2] } });
       }
       parts.push({ text: `${repairSystem}\n\n${repairUser}` });
-      const candidates = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+      const candidates = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
       for (const model of candidates) {
         try {
           const gRes = await retryWithGeminiBackoff(
@@ -3416,7 +3416,7 @@ Thông số dự án:
     const resp = await retryWithGeminiBackoff(
       () =>
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-3.1-flash-lite',
           contents: user,
           config: {
             systemInstruction: sys,
@@ -8269,14 +8269,16 @@ ${recentChannelHistory ? `\nHỘI THOẠI GẦN ĐÂY TRONG KÊNH:\n${recentChan
 TIN NHẮN CỦA NGƯỜI DÙNG:
 ${text}`;
 
-    const allowedChatModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-4-neon'];
+    const allowedChatModels = ['gemini-3.1-flash-lite', 'gemini-4-neon'];
+    const rawPreferred =
+      workerPublic?.preferredModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : workerPublic?.preferredModel;
     const preferredFromAcc =
-      workerPublic?.preferredModel && allowedChatModels.includes(workerPublic.preferredModel)
-        ? workerPublic.preferredModel
+      rawPreferred && allowedChatModels.includes(rawPreferred)
+        ? rawPreferred
         : null;
     const baseModels = preferredFromAcc
-      ? [preferredFromAcc, ...['gemini-4-hydrogen', 'gemini-3.1-flash-lite'].filter((m) => m !== preferredFromAcc)]
-      : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+      ? [preferredFromAcc, ...['gemini-3.1-flash-lite'].filter((m) => m !== preferredFromAcc)]
+      : ['gemini-3.1-flash-lite'];
     const candidateModels = prioritizeGeminiCandidateModels(baseModels);
 
     let resp: any = null;
@@ -8284,7 +8286,7 @@ ${text}`;
     const startedAt = Date.now();
     for (const modelName of candidateModels) {
       try {
-        const isThinkingModel = modelName === 'gemini-4-hydrogen' || modelName === 'gemini-4-neon';
+        const isThinkingModel = modelName === 'gemini-4-neon';
         resp = await retryWithGeminiBackoff(
           () =>
             ai.models.generateContent({
@@ -8507,13 +8509,13 @@ Nguyên tắc điều hành:
 3. Khi cần giao việc, hỏi tiến độ, chất vấn lỗi, yêu cầu sửa prompt/ảnh/video hoặc chỉ đạo kiểm định lại: thêm danh sách "museDirectives" (tối đa 3 lệnh). Hệ thống sẽ gửi thật chỉ thị xuống kênh riêng của từng Muse, tự tạo Task nếu có "enqueueTaskType", và gọi Muse trả lời bất đồng bộ (live stream vào phòng chat) nếu "askMuseToReply": true.
 4. Không giả lập kết quả nếu chưa chạy. Trả về JSON đúng schema.`;
 
-    const candidateModels = prioritizeGeminiCandidateModels(['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    const candidateModels = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
     let resp: any = null;
     let lastErr: any = null;
     for (const modelName of candidateModels) {
       const reqStarted = Date.now();
       try {
-        const isThinkingModel = modelName === 'gemini-4-hydrogen';
+        const isThinkingModel = false;
         resp = await retryWithGeminiBackoff(
           () =>
             ai.models.generateContent({
@@ -9413,7 +9415,7 @@ Nhiệm vụ của bạn:
     const resp = await retryWithGeminiBackoff(
       () =>
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-3.1-flash-lite',
           contents: userPrompt,
           config: {
             systemInstruction,

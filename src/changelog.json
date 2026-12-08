@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.44",
-    "date": "29/11/2026",
-    "title": "feat(extension): update Flow Bridge to v1.4.0",
+    "version": "1.0.45",
+    "date": "08/12/2026",
+    "title": "Remove API keys from gemini_accounts.json",
     "changes": [
-      "feat(extension): update Flow Bridge to v1.4.0"
+      "Remove API keys from gemini_accounts.json"
     ]
   },
   {

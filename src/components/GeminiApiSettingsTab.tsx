@@ -27,6 +27,7 @@ import {
   saveGeminiPoolSettingsToCloud,
   updateGeminiAccountInCloud,
 } from '../lib/geminiAccountCloudSync';
+import { fetchWithNetworkRetry, formatFriendlyFetchError } from '../utils/networkFetch';
 
 interface GeminiPoolSummary {
   total: number;
@@ -88,13 +89,16 @@ export const GeminiApiSettingsTab: React.FC = () => {
   const fetchAccounts = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/gemini-accounts');
+      const res = await fetchWithNetworkRetry('/api/gemini-accounts', undefined, {
+        retries: 2,
+        baseDelayMs: 800,
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || 'Không thể tải danh sách Gemini API.');
       setAccounts(Array.isArray(data.accounts) ? data.accounts : []);
       setSummary(data.summary || null);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Lỗi tải cấu hình Gemini API.');
+      setErrorMsg(formatFriendlyFetchError(err, 'Lỗi tải cấu hình Gemini API.'));
     } finally {
       setLoading(false);
     }
@@ -217,7 +221,10 @@ export const GeminiApiSettingsTab: React.FC = () => {
           enabled: createdAcc.enabled,
           isChairman: createdAcc.isChairman,
           note: trimmedNote,
-          preferredModel: createdAcc.preferredModel || 'gemini-4-hydrogen',
+          preferredModel:
+            !createdAcc.preferredModel || createdAcc.preferredModel === 'gemini-4-hydrogen'
+              ? 'gemini-3.1-flash-lite'
+              : createdAcc.preferredModel,
         };
         if (cloudUser?.emailVerified) {
           try {
@@ -266,9 +273,13 @@ export const GeminiApiSettingsTab: React.FC = () => {
     setErrorMsg('');
     setBusyAction(`test:${acc.id}`);
     try {
-      const res = await fetch(`/api/gemini-accounts/${encodeURIComponent(acc.id)}/test`, {
-        method: 'POST',
-      });
+      const res = await fetchWithNetworkRetry(
+        `/api/gemini-accounts/${encodeURIComponent(acc.id)}/test`,
+        {
+          method: 'POST',
+        },
+        { retries: 1, baseDelayMs: 900 }
+      );
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || 'Kiểm tra kết nối thất bại.');
       setAccounts(data.accounts || []);
@@ -279,7 +290,7 @@ export const GeminiApiSettingsTab: React.FC = () => {
         setErrorMsg(`${acc.label}: ${data.message}`);
       }
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Lỗi kiểm tra kết nối.');
+      setErrorMsg(formatFriendlyFetchError(err, 'Lỗi kiểm tra kết nối.'));
     } finally {
       setBusyAction('');
     }

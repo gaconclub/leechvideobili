@@ -269,6 +269,7 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
     maskedToken: string;
     lastHeartbeatAt: number | null;
     extensionVersion: string;
+    latestVersion?: string;
     activeTabUrl: string;
     flowTabReady: boolean;
     activeLease: { taskCode: string; sessionId: string; kind: 'image' | 'video' } | null;
@@ -276,8 +277,13 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
     stats: { completedImages: number; completedVideos: number; failedJobs: number };
     recentLogs: Array<{ id: string; at: number; level: string; message: string }>;
   } | null>(null);
-  const [showFlowBridgePanel, setShowFlowBridgePanel] = useState(false);
+  const [flowBridgePanelOverride, setFlowBridgePanelOverride] = useState<boolean | null>(null);
   const [copiedBridgeToken, setCopiedBridgeToken] = useState(false);
+
+  const isFlowBridgePanelVisible =
+    flowBridgePanelOverride !== null
+      ? flowBridgePanelOverride
+      : Boolean(flowBridge?.connected || (flowBridge?.pendingJobsCount || 0) > 0);
 
   const refreshFlowBridge = useCallback(async () => {
     try {
@@ -371,9 +377,33 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
     }
   }, []);
 
+  const prevBridgeCompletedRef = useRef<number | null>(null);
+
   useEffect(() => {
     void refreshState(false);
   }, [refreshState]);
+
+  useEffect(() => {
+    if (!flowBridge?.stats) return;
+    const totalDone = (flowBridge.stats.completedImages || 0) + (flowBridge.stats.completedVideos || 0);
+    const prev = prevBridgeCompletedRef.current;
+    prevBridgeCompletedRef.current = totalDone;
+    if (prev !== null && totalDone > prev) {
+      void refreshState(false);
+    }
+  }, [flowBridge?.stats?.completedImages, flowBridge?.stats?.completedVideos, refreshState]);
+
+  useEffect(() => {
+    if (!isActiveTab) return;
+    const hasPendingFlow = (state?.sessions || []).some((s) =>
+      (s.tasks || []).some((t) => t.status === 'CHO_NHAP_FLOW')
+    );
+    if (!hasPendingFlow && !(flowBridge?.pendingJobsCount && flowBridge.pendingJobsCount > 0)) return;
+    const timer = window.setInterval(() => {
+      void refreshState(false);
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [isActiveTab, state?.sessions, flowBridge?.pendingJobsCount, refreshState]);
 
   // Real-time SSE connection
   useEffect(() => {
@@ -1342,7 +1372,7 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                         </a>
                         <button
                           type="button"
-                          onClick={() => setShowFlowBridgePanel((v) => !v)}
+                          onClick={() => setFlowBridgePanelOverride(!isFlowBridgePanelVisible)}
                           className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
                             flowBridge?.connected
                               ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35'
@@ -1360,7 +1390,7 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
             </div>
 
             {/* GOOGLE FLOW AUTO-BRIDGE (CHROME EXTENSION) PANEL */}
-            {(showFlowBridgePanel || flowBridge?.connected || (flowBridge?.pendingJobsCount || 0) > 0) && (
+            {isFlowBridgePanelVisible && (
               <div className="rounded-xl border border-cyan-500/35 bg-cyan-500/[0.04] dark:bg-cyan-950/20 p-3.5 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-2.5">
                   <div className="space-y-0.5">
@@ -1403,11 +1433,11 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <a
                       href={flowBridgeZipHref}
-                      download="google-flow-auto-bridge-extension-v1.4.0.zip"
+                      download={`google-flow-auto-bridge-extension-v${flowBridge?.latestVersion || '2.2.3'}.zip`}
                       className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-bold bg-gradient-to-r from-cyan-600 to-indigo-600 text-white hover:brightness-110"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Tải Extension Flow Bridge v1.4 (.zip)</span>
+                      <span>Tải Extension Flow Bridge v{flowBridge?.latestVersion || '2.2.3'} (.zip)</span>
                     </a>
                     <a
                       href="https://labs.google/fx/tools/flow"
@@ -1420,9 +1450,10 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                     </a>
                     <button
                       type="button"
-                      onClick={() => setShowFlowBridgePanel(false)}
+                      onClick={() => setFlowBridgePanelOverride(false)}
                       className="h-8 px-2 rounded-lg text-xs text-slate-500 hover:bg-slate-200/60 dark:hover:bg-white/10 cursor-pointer"
                       aria-label="Ẩn bảng Flow Bridge"
+                      title="Ẩn bảng Flow Bridge"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
@@ -1431,23 +1462,23 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
 
                 {flowBridge?.connected &&
                   flowBridge.extensionVersion &&
-                  flowBridge.extensionVersion !== '1.4.0' && (
+                  flowBridge.extensionVersion !== (flowBridge.latestVersion || '2.2.3') && (
                     <div className="rounded-lg bg-amber-500/15 border border-amber-500/40 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200">
-                      <strong>Phát hiện Extension bản cũ (v{flowBridge.extensionVersion}):</strong> Hãy bấm{' '}
-                      <strong>Tải Extension Flow Bridge v1.4 (.zip)</strong>, giải nén đè lên thư mục cũ rồi bấm <strong>Tải lại (Reload)</strong> trên{' '}
-                      <code className="font-mono">chrome://extensions</code> để tự động kích hoạt tab Flow, tự bấm nút Gửi (có kiểm chứng 4 tầng) và chạy liên hoàn không cần bấm tay.
+                      <strong>Phát hiện Extension bản cũ (v{flowBridge.extensionVersion}):</strong> Bản <strong>v{flowBridge.latestVersion || '2.2.3'}</strong> hỗ trợ gom toàn bộ kịch bản thành 1 prompt gửi Google Flow (tự chia cảnh linh hoạt, giữ đồng nhất nhân vật) và tự chọn Ingredients to Video. Hãy bấm{' '}
+                      <strong>Tải Extension Flow Bridge v{flowBridge.latestVersion || '2.2.3'} (.zip)</strong>, giải nén đè thư mục cũ rồi bấm <strong>Tải lại (Reload)</strong> trên{' '}
+                      <code className="font-mono">chrome://extensions</code>.
                     </div>
                   )}
 
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-[11px]">
                   <div className="lg:col-span-7 rounded-lg bg-white/80 dark:bg-[#0d1328]/90 border border-slate-200 dark:border-slate-400/20 p-2.5 space-y-1">
                     <div className="font-bold text-slate-800 dark:text-slate-100">
-                      Cài đặt / Cập nhật v1.4 trong 30 giây (đã nhúng sẵn App URL &amp; Bridge Token):
+                      Cài đặt / Cập nhật v{flowBridge?.latestVersion || '2.2.3'} Chạy Ngầm trong 30 giây (đã nhúng sẵn App URL &amp; Bridge Token):
                     </div>
                     <ol className="list-decimal list-inside space-y-0.5 text-slate-600 dark:text-slate-300">
-                      <li>Bấm <strong>Tải Extension Flow Bridge v1.4 (.zip)</strong> và giải nén thành 1 thư mục (hoặc giải nén đè thư mục cũ).</li>
-                      <li>Mở Chrome → vào <code className="font-mono font-semibold">chrome://extensions</code> → bật <strong>Developer mode</strong> → bấm <strong>Load unpacked</strong> (hoặc bấm <strong>Tải lại ↻</strong> nếu giải nén đè).</li>
-                      <li>Mở tab <code className="font-mono font-semibold">https://labs.google/fx/tools/flow</code> → vào 1 <strong>New project (Dự án mới)</strong>, sau đó quay lại App bấm Chạy — tiện ích sẽ tự điền prompt, tự bấm Gửi và trả kết quả về App liên hoàn!</li>
+                      <li>Bấm <strong>Tải Extension Flow Bridge v{flowBridge?.latestVersion || '2.2.3'} (.zip)</strong> và giải nén đè lên thư mục tiện ích cũ (hoặc tạo thư mục mới).</li>
+                      <li>Mở Chrome → vào <code className="font-mono font-semibold">chrome://extensions</code> → bật <strong>Developer mode</strong> → bấm <strong>Tải lại ↻</strong> (hoặc <strong>Load unpacked</strong> nếu cài mới).</li>
+                      <li>Mở tab <code className="font-mono font-semibold">https://labs.google/fx/tools/flow</code> → vào 1 <strong>New project</strong> → bấm nút <strong>Tách &amp; thu nhỏ cửa sổ Flow chạy ngầm</strong> (trên khung nổi hoặc trong popup Extension) rồi làm việc bình thường không bị nhảy tab!</li>
                     </ol>
                   </div>
 
@@ -2252,9 +2283,17 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                             )}
 
                             {sceneGroups.map(({ scene, tasks }) => {
-                              const sceneAllDone = tasks.length > 0 && tasks.every((t) => t.status === 'HOAN_THANH');
-                              const sceneHasErr = tasks.some((t) => t.status === 'LOI');
-                              const sceneRunning = tasks.some((t) => t.status === 'DANG_LAM');
+                              const storyTask = sess.tasks.find((t) => t.taskCode.includes('-VID-STORY'));
+                              const isConsolidatedStoryScene = Boolean(storyTask && tasks.length === 0);
+                              const sceneAllDone = isConsolidatedStoryScene
+                                ? storyTask?.status === 'HOAN_THANH'
+                                : tasks.length > 0 && tasks.every((t) => t.status === 'HOAN_THANH');
+                              const sceneHasErr = isConsolidatedStoryScene
+                                ? storyTask?.status === 'LOI'
+                                : tasks.some((t) => t.status === 'LOI');
+                              const sceneRunning = isConsolidatedStoryScene
+                                ? storyTask?.status === 'DANG_LAM'
+                                : tasks.some((t) => t.status === 'DANG_LAM');
                               return (
                                 <div
                                   key={`${sess.sessionId}_${scene.sceneId}_${scene.sceneIndex}`}
@@ -2302,7 +2341,17 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                                         </button>
                                       )}
                                       <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                                        {sceneAllDone
+                                        {isConsolidatedStoryScene
+                                          ? storyTask?.status === 'HOAN_THANH'
+                                            ? '✓ Đã tạo trong video Flow'
+                                            : storyTask?.status === 'DANG_LAM'
+                                            ? 'Đang tạo chung trên Flow...'
+                                            : storyTask?.status === 'CHO_NHAP_FLOW'
+                                            ? 'Đã gom 1 prompt trên Flow'
+                                            : storyTask?.status === 'LOI'
+                                            ? 'Lỗi khi tạo trên Flow'
+                                            : 'Gom vào 1 prompt Flow'
+                                          : sceneAllDone
                                           ? '✓ Hoàn thành phân cảnh'
                                           : sceneRunning
                                           ? 'Đang sản xuất phân cảnh...'
@@ -2320,9 +2369,11 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                                     </p>
                                   )}
 
-                                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
-                                    {tasks.map((t) => renderTaskTile(t))}
-                                  </div>
+                                  {tasks.length > 0 && (
+                                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
+                                      {tasks.map((t) => renderTaskTile(t))}
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })}

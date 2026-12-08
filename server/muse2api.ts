@@ -831,9 +831,36 @@ export async function chatWithMuse2ApiSpark(
   return text;
 }
 
+const MUSE_VIDEO_REGION_BLOCK_TTL_MS = 15 * 60 * 1000;
+const museVideoRegionBlockedUntil = new Map<string, number>();
+
+export function isMuseVideoRegionOrAccountBlockedError(err: any): boolean {
+  const raw = String(err?.message || err || '').toLowerCase();
+  return (
+    raw.includes('trả 403') ||
+    raw.includes('http 403') ||
+    raw.includes('403') && (raw.includes('video') || raw.includes('khu vực') || raw.includes('region') || raw.includes('地区') || raw.includes('forbidden')) ||
+    raw.includes('khu vực này không hỗ trợ') ||
+    raw.includes('không hỗ trợ tạo video') ||
+    raw.includes('giới hạn lâu dài') ||
+    raw.includes('region not supported') ||
+    raw.includes('not supported in your region') ||
+    raw.includes('not available in your region') ||
+    raw.includes('not available in your country') ||
+    raw.includes('地区不支持') ||
+    raw.includes('当前地区不支持') ||
+    raw.includes('不支持生成视频') ||
+    raw.includes('账号额度不足') ||
+    raw.includes('insufficient quota')
+  );
+}
+
 function formatMuseTaskError(rawErr: string, fallback: string): string {
   const msg = String(rawErr || '').trim();
   if (!msg) return fallback;
+  if (isMuseVideoRegionOrAccountBlockedError(msg)) {
+    return `${msg} (Tài khoản/IP khu vực của máy chủ Muse2API đang bị Muse.ai chặn 403 chức năng tạo video — không phải lỗi prompt; hệ thống sẽ tự xoay tài khoản Muse khác hoặc chuyển nguồn dự phòng, hoặc hãy đổi proxy vùng US/SG/JP cho Muse2API / chuyển bước Video sang Gemini, Qwen hoặc Google Flow)`;
+  }
   if (msg.includes('参考图上传未确认')) {
     return `${msg} (Ảnh tham chiếu chưa xác nhận tải lên khung nhập Muse.ai — hãy cập nhật & khởi động lại Muse2API bản mới hoặc thử lại)`;
   }
@@ -843,7 +870,73 @@ function formatMuseTaskError(rawErr: string, fallback: string): string {
   if (msg.includes('任务总等待时限已到') || msg.includes('等待超时')) {
     return `${msg} (Hàng đợi máy chủ Muse.ai quá thời gian chờ — bạn có thể bấm đổi nguồn Video sang Gemini / Qwen / Google Flow ngay trên bước Video mà vẫn giữ nguyên Ảnh Bước 1)`;
   }
+  if (msg.includes('模型未生成媒体') || msg.includes('仅返回文本')) {
+    return `${msg} (Muse.ai phản hồi chữ thay vì xuất ảnh/video — thường do prompt chứa mệnh đề phủ định hoặc lựa chọn gây hiểu nhầm hội thoại; hãy bấm Thử lại hoặc rút gọn mô tả cảnh)`;
+  }
   return msg;
+}
+
+function isMuseTextOnlyMediaError(err: any): boolean {
+  if (isMuseVideoRegionOrAccountBlockedError(err)) return false;
+  const raw = String(err?.message || err || '').toLowerCase();
+  return (
+    raw.includes('模型未生成媒体') ||
+    raw.includes('仅返回文本') ||
+    raw.includes('only returned text') ||
+    raw.includes('returned text') ||
+    raw.includes('no media generated')
+  );
+}
+
+/**
+ * Muse.ai (muse-image / muse-video) runs through a conversational media agent.
+ * Heavy rule-book banners, negations ("DO NOT / NEVER / KHÔNG"), or conditional phrasing
+ * can trick the agent into chatting back in Chinese instead of invoking its image/video tool.
+ */
+function buildMuseCleanDirectPrompt(
+  rawPrompt: string,
+  mediaType: 'image' | 'video',
+  ultraCleanRetry = false
+): string {
+  let out = String(rawPrompt || '')
+    .replace(/\[(?:SC|SHOT|SCENE|PHIÊN)[-_:\s]*\d*[^\]]*\]/gi, ' ')
+    .replace(/Sequential\s+Storyboard\s+Frame\s*:[^.\n]*\.?/gi, ' ')
+    .replace(/(?:Scene(?:\s+\d+(?:\/\d+)?)?\s+Title|Tên\s+phân\s+cảnh|Tiêu\s+đề\s+cảnh)\s*[:：][^\n.;]*[.;]?/gi, ' ')
+    .replace(/(?:^|(?<=[.\n;]\s*))(?:Phân\s*cảnh|Cảnh|Scene)\s*#?\s*\d{1,3}(?:\s*\/\s*\d{1,3})?\s*[:：\-–—]\s*/gi, '')
+    // Neutralize rigid rule-book banners that trigger Muse.ai conversational agent conflict refusals
+    .replace(/FIRST[- ]FRAME\s+LOCK(?:\s*\([^)]*\))?\s*:?/gi, 'Visual continuation from Image #1:')
+    .replace(/STRICT(?:LY)?\s+(?:PURE\s+IMAGE-TO-VIDEO|COSTUME\s+LOCK|IDENTITY\s*&\s*(?:COSTUME|OUTFIT)\s+LOCK)(?:\s*\([^)]*\))?\s*:?/gi, 'Character continuity:')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (ultraCleanRetry) {
+    // Strip ALL rigid lock/negative/prohibitive clauses that make Muse.ai debate conflicts in Chinese
+    // instead of calling its image/video tool, while keeping environment, action, and identity intact.
+    out = out
+      .replace(/\[[^\]]{3,160}\]\s*:?/g, ' ')
+      .replace(/\((?:HIGHEST PRIORITY|CRITICAL|STRICT[^)]*|NOT AN ENDING FRAME[^)]*|ZERO[^)]*|NEVER[^)]*|KHÔNG[^)]*|t=0\.0s[^)]*)\)/gi, ' ')
+      .replace(/(?:Visual\s+continuation\s+from\s+Image\s*#?1|FIRST[- ]FRAME\s+LOCK|CHARACTER\s+FACE[^:]{0,60}LOCK|OPENING\s+STARTING\s+KEYFRAME|MANDATORY\s+EXACT\s+STARTING\s+FRAME)\s*:?/gi, ' ')
+      .replace(/Image\s*#?1\s+is\s+the\s+EXACT\s+starting\s+frame[^.]*\./gi, ' ')
+      .replace(/(?:^|[.;\n])\s*(?:NEVER|DO\s+NOT|ZERO|KHÔNG\s+ĐƯỢC|TUYỆT\s+ĐỐI\s+KHÔNG|CẤM|Strictly\s+NO|Do\s+NOT)[^.;\n]*/gi, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/^[\s.,;:-]+/, '')
+      .trim();
+
+    const maxBody = mediaType === 'image' ? 1020 : 1020;
+    if (out.length > maxBody) {
+      const cut = out.slice(0, maxBody);
+      const sep = Math.max(cut.lastIndexOf('.'), cut.lastIndexOf(','), cut.lastIndexOf(';'));
+      out = (sep > 560 ? cut.slice(0, sep + 1) : cut).trim();
+    }
+
+    const prefix =
+      mediaType === 'image'
+        ? '直接调用生图工具输出单张电影画面，严禁回复文字或解释冲突。保持参考人物五官、体型与服装一致，直接绘制：'
+        : '直接调用视频生成工具出片，严禁回复文字、解释首帧锁冲突或询问确认。以当前图1实际画面与姿态为起点自然衔接后续动作并保持人物面貌与服装一致：';
+    return `${prefix}${out}`.trim();
+  }
+
+  return out;
 }
 
 async function createMuseTaskWithQueueWait<T>(
@@ -883,6 +976,7 @@ export async function generateImageViaMuse2Api(params: {
   extra?: string;
   accountId?: string;
   timeoutSec?: number;
+  isSceneKeyframe?: boolean;
 }): Promise<{ dataUrl: string; model: string; taskId?: string; accountUsed?: string }> {
   const cfg = resolveMuse2ApiConfig();
   const effectiveTimeout = Math.max(90, params.timeoutSec || cfg.imageTimeoutSec);
@@ -895,86 +989,101 @@ export async function generateImageViaMuse2Api(params: {
     )
   );
 
-  // Defense-in-depth for Muse AI image generation: strip leaked scene numbering/title metadata
-  // so Muse never prints "Phân cảnh 1", "Phân cảnh 2", "Scene 1", etc. onto the image unless explicitly scripted.
-  const sanitizedMusePrompt = String(params.prompt || '')
-    .replace(/\[(?:SC|SHOT|SCENE|PHIÊN)[-_:\s]*\d*[^\]]*\]/gi, ' ')
-    .replace(/Sequential\s+Storyboard\s+Frame\s*:[^.\n]*\.?/gi, ' ')
-    .replace(/(?:Scene(?:\s+\d+(?:\/\d+)?)?\s+Title|Tên\s+phân\s+cảnh|Tiêu\s+đề\s+cảnh)\s*[:：][^\n.;]*[.;]?/gi, ' ')
-    .replace(/(?:^|(?<=[.\n;]\s*))(?:Phân\s*cảnh|Cảnh|Scene)\s*#?\s*\d{1,3}(?:\s*\/\s*\d{1,3})?\s*[:：\-–—]\s*/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
+  const aspectRatio = params.aspectRatio || '16:9';
+  const resolvedSize =
+    aspectRatio === '9:16' ? '720x1280' : aspectRatio === '1:1' ? '1024x1024' : '1280x720';
 
-  const defaultNoUnrequestedTextExtra =
-    'PURE FULL-BLEED CINEMATIC FRAME: Never print, stamp, or overlay any unrequested text, numbers, scene numbering labels, headers, titles, subtitles, captions, panel borders, or watermarks anywhere on the image. Only depict natural in-scene text if explicitly instructed in the prompt.';
+  const defaultNoUnrequestedTextExtra = params.isSceneKeyframe
+    ? 'Render the exact OPENING STARTING FRAME (t=0.0s — initial starting location and starting pose at the very start of the scene before subsequent motion or ending unfolds). Single full-bleed cinematic image with rich scene background, preserve exact reference face, body shape and outfit, zero overlaid text or watermarks.'
+    : 'Generate a single full-bleed cinematic image directly with no overlaid text, scene numbers, captions, or watermarks.';
   const effectiveExtra = params.extra?.trim()
     ? params.extra.trim()
     : defaultNoUnrequestedTextExtra;
 
-  const created = await createMuseTaskWithQueueWait<{ id: string; status: string }>(
-    '/v1/images/tasks',
-    {
+  const runImageAttempt = async (ultraCleanRetry: boolean) => {
+    const promptForMuse = buildMuseCleanDirectPrompt(params.prompt, 'image', ultraCleanRetry);
+    const extraForMuse = ultraCleanRetry
+      ? params.isSceneKeyframe
+        ? '直接出图，不要回复文字。Render the exact opening starting frame at t=0.0s (initial location and starting pose at the beginning of the scene before movement unfolds). Full-bleed cinematic frame with rich scene background, preserve exact reference face, body shape and outfit, zero text overlay.'
+        : '直接出图，不要回复文字。Full-bleed cinematic frame, preserve exact reference face, body shape and outfit, zero text overlay.'
+      : effectiveExtra;
+
+    const created = await createMuseTaskWithQueueWait<{ id: string; status: string }>(
+      '/v1/images/tasks',
+      {
+        model: 'muse-image',
+        prompt: promptForMuse || params.prompt,
+        aspect_ratio: aspectRatio,
+        size: resolvedSize,
+        response_format: 'url',
+        timeout: effectiveTimeout,
+        ...(cleanAcc ? { account_id: cleanAcc } : {}),
+        extra: extraForMuse,
+        ...(combinedRefs[0] ? { reference_image: combinedRefs[0] } : {}),
+        ...(combinedRefs.length > 0 ? { reference_images: combinedRefs } : {}),
+      }
+    );
+    if (!created?.id) {
+      throw new Error('Muse2API không trả về mã tác vụ tạo ảnh.');
+    }
+
+    const deadline = Date.now() + (effectiveTimeout + 30) * 1000;
+    let taskResult: any = created;
+    let pollErrorCount = 0;
+
+    while (Date.now() < deadline) {
+      if (taskResult.status === 'completed') break;
+      if (taskResult.status === 'failed') {
+        throw new Error(formatMuseTaskError(taskResult.error, 'Muse2API tạo ảnh thất bại.'));
+      }
+      await new Promise((r) => setTimeout(r, 2500));
+      try {
+        const pollRes = await museFetch(`/v1/images/tasks/${encodeURIComponent(created.id)}`, {}, 15_000);
+        taskResult = await parseMuseResponseJson(pollRes);
+        pollErrorCount = 0;
+      } catch (pollErr: any) {
+        pollErrorCount += 1;
+        if (pollErrorCount > 3) throw pollErr;
+      }
+    }
+
+    if (taskResult.status !== 'completed') {
+      throw new Error('Quá thời gian chờ Muse2API tạo ảnh (muse-image).');
+    }
+
+    const item = Array.isArray(taskResult.data) ? taskResult.data[0] : null;
+    if (item?.b64_json) {
+      return { dataUrl: `data:image/png;base64,${item.b64_json}`, model: 'muse-image' };
+    }
+
+    const mediaUrl = resolveMuseMediaAbsoluteUrl(item?.url || taskResult.url || '');
+    if (!mediaUrl) {
+      throw new Error('Muse2API không trả về đường dẫn ảnh hoàn chỉnh.');
+    }
+
+    const dl = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
+    if (!dl.ok) {
+      throw new Error(`Không tải được ảnh từ Muse2API (${mediaUrl}): HTTP ${dl.status}`);
+    }
+    const mime = dl.headers.get('content-type') || 'image/webp';
+    const buf = Buffer.from(await dl.arrayBuffer());
+    return {
+      dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
       model: 'muse-image',
-      prompt: sanitizedMusePrompt || params.prompt,
-      aspect_ratio: params.aspectRatio || '16:9',
-      response_format: 'url',
-      timeout: effectiveTimeout,
-      ...(cleanAcc ? { account_id: cleanAcc } : {}),
-      extra: effectiveExtra,
-      ...(combinedRefs[0] ? { reference_image: combinedRefs[0] } : {}),
-      ...(combinedRefs.length > 0 ? { reference_images: combinedRefs } : {}),
-    }
-  );
-  if (!created?.id) {
-    throw new Error('Muse2API không trả về mã tác vụ tạo ảnh.');
-  }
-
-  const deadline = Date.now() + (effectiveTimeout + 30) * 1000;
-  let taskResult: any = created;
-  let pollErrorCount = 0;
-
-  while (Date.now() < deadline) {
-    if (taskResult.status === 'completed') break;
-    if (taskResult.status === 'failed') {
-      throw new Error(formatMuseTaskError(taskResult.error, 'Muse2API tạo ảnh thất bại.'));
-    }
-    await new Promise((r) => setTimeout(r, 2500));
-    try {
-      const pollRes = await museFetch(`/v1/images/tasks/${encodeURIComponent(created.id)}`, {}, 15_000);
-      taskResult = await parseMuseResponseJson(pollRes);
-      pollErrorCount = 0;
-    } catch (pollErr: any) {
-      pollErrorCount += 1;
-      if (pollErrorCount > 3) throw pollErr;
-    }
-  }
-
-  if (taskResult.status !== 'completed') {
-    throw new Error('Quá thời gian chờ Muse2API tạo ảnh (muse-image).');
-  }
-
-  const item = Array.isArray(taskResult.data) ? taskResult.data[0] : null;
-  if (item?.b64_json) {
-    return { dataUrl: `data:image/png;base64,${item.b64_json}`, model: 'muse-image' };
-  }
-
-  const mediaUrl = resolveMuseMediaAbsoluteUrl(item?.url || taskResult.url || '');
-  if (!mediaUrl) {
-    throw new Error('Muse2API không trả về đường dẫn ảnh hoàn chỉnh.');
-  }
-
-  const dl = await fetch(mediaUrl, { signal: AbortSignal.timeout(30_000) });
-  if (!dl.ok) {
-    throw new Error(`Không tải được ảnh từ Muse2API (${mediaUrl}): HTTP ${dl.status}`);
-  }
-  const mime = dl.headers.get('content-type') || 'image/webp';
-  const buf = Buffer.from(await dl.arrayBuffer());
-  return {
-    dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
-    model: 'muse-image',
-    taskId: created.id,
-    accountUsed: taskResult?.account || cleanAcc || undefined,
+      taskId: created.id,
+      accountUsed: taskResult?.account || cleanAcc || undefined,
+    };
   };
+
+  try {
+    return await runImageAttempt(false);
+  } catch (err: any) {
+    if (isMuseTextOnlyMediaError(err)) {
+      console.warn('[Muse2API] Image agent returned text instead of media — auto-retrying with ultra-clean direct visual prompt...');
+      return await runImageAttempt(true);
+    }
+    throw err;
+  }
 }
 
 export async function generateVideoBufferViaMuse2Api(params: {
@@ -999,74 +1108,149 @@ export async function generateVideoBufferViaMuse2Api(params: {
     )
   );
 
-  const created = await createMuseTaskWithQueueWait<{ id: string; status: string }>(
-    '/v1/videos',
-    {
-      model: 'muse-video',
-      prompt: params.prompt,
-      duration: clampedDur,
-      aspect_ratio: params.aspectRatio,
-      size: params.aspectRatio,
-      timeout: effectiveTimeout,
-      ...(cleanAcc ? { account_id: cleanAcc } : {}),
-      ...(params.extra?.trim() ? { extra: params.extra.trim() } : {}),
-      ...(combinedRefs[0] ? { reference_image: combinedRefs[0] } : {}),
-      ...(combinedRefs.length > 0 ? { reference_images: combinedRefs } : {}),
+  const runVideoAttempt = async (ultraCleanRetry: boolean, overrideAccountId?: string) => {
+    const promptForMuse = buildMuseCleanDirectPrompt(params.prompt, 'video', ultraCleanRetry);
+    // On ultraCleanRetry, attach ONLY Image #1 (single keyframe) so Muse.ai never stops to compare two reference images.
+    const attemptRefs =
+      ultraCleanRetry && combinedRefs.length > 1 ? [combinedRefs[0]] : combinedRefs;
+    const extraForMuse = ultraCleanRetry
+      ? '直接生成视频，严禁回复文字或讨论首帧差异。自然衔接图1当前实际姿态继续后续动作，保持人物五官、体型与服装一致，画面纯净无文字。'
+      : params.extra?.trim() || undefined;
+    const targetAcc = overrideAccountId !== undefined ? overrideAccountId : cleanAcc;
+
+    const created = await createMuseTaskWithQueueWait<{ id: string; status: string }>(
+      '/v1/videos',
+      {
+        model: 'muse-video',
+        prompt: promptForMuse || params.prompt,
+        duration: clampedDur,
+        aspect_ratio: params.aspectRatio,
+        size: params.aspectRatio,
+        timeout: effectiveTimeout,
+        ...(targetAcc ? { account_id: targetAcc } : {}),
+        ...(extraForMuse ? { extra: extraForMuse } : {}),
+        ...(attemptRefs[0] ? { reference_image: attemptRefs[0] } : {}),
+        ...(attemptRefs.length > 0 ? { reference_images: attemptRefs } : {}),
+      }
+    );
+    if (!created?.id) {
+      throw new Error('Muse2API không trả về mã tác vụ tạo video.');
     }
-  );
-  if (!created?.id) {
-    throw new Error('Muse2API không trả về mã tác vụ tạo video.');
-  }
 
-  const deadline = Date.now() + (effectiveTimeout + 45) * 1000;
-  let taskState: any = created;
-  let pollErrorCount = 0;
+    const deadline = Date.now() + (effectiveTimeout + 45) * 1000;
+    let taskState: any = created;
+    let pollErrorCount = 0;
 
-  while (Date.now() < deadline) {
-    if (taskState.status === 'completed' || taskState.status === 'succeeded') break;
-    if (taskState.status === 'failed') {
-      throw new Error(formatMuseTaskError(taskState.error, 'Muse2API tạo video thất bại.'));
+    while (Date.now() < deadline) {
+      if (taskState.status === 'completed' || taskState.status === 'succeeded') break;
+      if (taskState.status === 'failed') {
+        const failedAcc = String(taskState?.account || targetAcc || '').trim();
+        const errObj = new Error(formatMuseTaskError(taskState.error, 'Muse2API tạo video thất bại.')) as Error & {
+          museAccountUsed?: string;
+        };
+        if (failedAcc) errObj.museAccountUsed = failedAcc;
+        throw errObj;
+      }
+      await new Promise((r) => setTimeout(r, 3500));
+      try {
+        const pollRes = await museFetch(`/v1/videos/${encodeURIComponent(created.id)}`, {}, 15_000);
+        taskState = await parseMuseResponseJson(pollRes);
+        pollErrorCount = 0;
+      } catch (pollErr: any) {
+        pollErrorCount += 1;
+        if (pollErrorCount > 3) throw pollErr;
+      }
     }
-    await new Promise((r) => setTimeout(r, 3500));
-    try {
-      const pollRes = await museFetch(`/v1/videos/${encodeURIComponent(created.id)}`, {}, 15_000);
-      taskState = await parseMuseResponseJson(pollRes);
-      pollErrorCount = 0;
-    } catch (pollErr: any) {
-      pollErrorCount += 1;
-      if (pollErrorCount > 3) throw pollErr;
+
+    if (taskState.status !== 'completed' && taskState.status !== 'succeeded') {
+      throw new Error('Quá thời gian chờ Muse2API tạo video (muse-video).');
     }
-  }
 
-  if (taskState.status !== 'completed' && taskState.status !== 'succeeded') {
-    throw new Error('Quá thời gian chờ Muse2API tạo video (muse-video).');
-  }
+    const rawVideoUrl =
+      taskState?.result?.url ||
+      taskState?.video?.url ||
+      taskState?.url ||
+      '';
+    const mediaUrl = resolveMuseMediaAbsoluteUrl(rawVideoUrl);
+    if (!mediaUrl) {
+      throw new Error('Muse2API hoàn tất nhưng không trả về URL video.');
+    }
 
-  const rawVideoUrl =
-    taskState?.result?.url ||
-    taskState?.video?.url ||
-    taskState?.url ||
-    '';
-  const mediaUrl = resolveMuseMediaAbsoluteUrl(rawVideoUrl);
-  if (!mediaUrl) {
-    throw new Error('Muse2API hoàn tất nhưng không trả về URL video.');
-  }
-
-  const dl = await fetch(mediaUrl, { signal: AbortSignal.timeout(90_000) });
-  if (!dl.ok) {
-    throw new Error(`Không tải được video từ Muse2API (${mediaUrl}): HTTP ${dl.status}`);
-  }
-  const mimeType = dl.headers.get('content-type') || 'video/mp4';
-  const buffer = Buffer.from(await dl.arrayBuffer());
-  if (buffer.byteLength < 5000) {
-    throw new Error('Dữ liệu video trả về từ Muse2API không hợp lệ hoặc quá nhỏ.');
-  }
-  const ext = mimeType.includes('webm') ? '.webm' : '.mp4';
-  return {
-    buffer,
-    mimeType,
-    ext,
-    taskId: created.id,
-    accountUsed: taskState?.account || cleanAcc || undefined,
+    const dl = await fetch(mediaUrl, { signal: AbortSignal.timeout(90_000) });
+    if (!dl.ok) {
+      throw new Error(`Không tải được video từ Muse2API (${mediaUrl}): HTTP ${dl.status}`);
+    }
+    const mimeType = dl.headers.get('content-type') || 'video/mp4';
+    const buffer = Buffer.from(await dl.arrayBuffer());
+    if (buffer.byteLength < 5000) {
+      throw new Error('Dữ liệu video trả về từ Muse2API không hợp lệ hoặc quá nhỏ.');
+    }
+    const ext = mimeType.includes('webm') ? '.webm' : '.mp4';
+    return {
+      buffer,
+      mimeType,
+      ext,
+      taskId: created.id,
+      accountUsed: taskState?.account || targetAcc || undefined,
+    };
   };
+
+  // Pick a non-blocked account up front if the requested/auto account is in cooldown
+  const now = Date.now();
+  let initialAccountId = cleanAcc;
+  const triedAccountIds = new Set<string>();
+  if (initialAccountId) {
+    const blockedUntil = museVideoRegionBlockedUntil.get(initialAccountId) || 0;
+    if (blockedUntil > now) {
+      const pool = await listHealthyMuse2ApiAccounts().catch(() => []);
+      const freshAlt = pool.find((a) => (museVideoRegionBlockedUntil.get(a.id) || 0) <= now);
+      if (freshAlt) {
+        console.log(`[Muse2API] Bỏ qua tài khoản đang bị chặn vùng video 403 (${initialAccountId}), xoay sang ${freshAlt.label} (${freshAlt.id}).`);
+        initialAccountId = freshAlt.id;
+      }
+    }
+  }
+
+  try {
+    return await runVideoAttempt(false, initialAccountId);
+  } catch (err: any) {
+    const failedAccId = String(err?.museAccountUsed || initialAccountId || '').trim();
+    if (isMuseVideoRegionOrAccountBlockedError(err)) {
+      if (failedAccId) {
+        triedAccountIds.add(failedAccId);
+        museVideoRegionBlockedUntil.set(failedAccId, Date.now() + MUSE_VIDEO_REGION_BLOCK_TTL_MS);
+      }
+      const pool = await listHealthyMuse2ApiAccounts().catch(() => []);
+      const alternates = pool
+        .filter((a) => !triedAccountIds.has(a.id) && (museVideoRegionBlockedUntil.get(a.id) || 0) <= Date.now())
+        .slice(0, 2);
+      let lastBlockedErr = err;
+      for (const alt of alternates) {
+        console.warn(
+          `[Muse2API] Tài khoản ${failedAccId || 'mặc định'} bị chặn 403 tạo video theo khu vực — tự động thử tài khoản khác: ${alt.label} (${alt.id})...`
+        );
+        triedAccountIds.add(alt.id);
+        try {
+          return await runVideoAttempt(false, alt.id);
+        } catch (altErr: any) {
+          lastBlockedErr = altErr;
+          if (isMuseVideoRegionOrAccountBlockedError(altErr)) {
+            museVideoRegionBlockedUntil.set(alt.id, Date.now() + MUSE_VIDEO_REGION_BLOCK_TTL_MS);
+            continue;
+          }
+          if (isMuseTextOnlyMediaError(altErr)) {
+            return await runVideoAttempt(true, alt.id);
+          }
+          throw altErr;
+        }
+      }
+      throw lastBlockedErr;
+    }
+
+    if (isMuseTextOnlyMediaError(err)) {
+      console.warn('[Muse2API] Video agent returned text instead of media — auto-retrying with ultra-clean direct visual prompt...');
+      return await runVideoAttempt(true, initialAccountId);
+    }
+    throw err;
+  }
 }

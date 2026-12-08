@@ -1,7 +1,7 @@
 const STORAGE_KEY = 'flow_bridge_settings_v1';
 const STATE_KEY = 'flow_bridge_runtime_v1';
 const PINNED_TAB_KEY = 'flow_bridge_pinned_tab_v1';
-const EXPECTED_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '1.3.0';
+const EXPECTED_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '2.2.3';
 
 async function loadPopup() {
   const saved = (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] || {};
@@ -9,7 +9,16 @@ async function loadPopup() {
   document.getElementById('appUrl').value = saved.appUrl || defaults.appUrl || '';
   document.getElementById('token').value = saved.token || defaults.token || '';
   document.getElementById('autoRun').checked = saved.autoRun !== undefined ? Boolean(saved.autoRun) : true;
+  document.getElementById('silentMode').checked = saved.silentMode !== undefined ? Boolean(saved.silentMode) : true;
   refreshStatus();
+}
+
+async function persistSettingsFromUi() {
+  const appUrl = document.getElementById('appUrl').value.trim().replace(/\/+$/, '');
+  const token = document.getElementById('token').value.trim();
+  const autoRun = document.getElementById('autoRun').checked;
+  const silentMode = document.getElementById('silentMode').checked;
+  await chrome.storage.local.set({ [STORAGE_KEY]: { appUrl, token, autoRun, silentMode } });
 }
 
 function shortUrl(u) {
@@ -76,13 +85,23 @@ async function refreshStatus() {
     badge.textContent = 'Trực tuyến';
     badge.className = 'badge on';
     const rt = res.runtime || {};
+    const silentOn = document.getElementById('silentMode').checked;
     const tabLine = rt.flowTabReady
       ? 'Tab Google Flow: ĐÃ MỞ & SẴN SÀNG' + (rt.flowTabUrl ? ' (' + shortUrl(rt.flowTabUrl) + ')' : '')
-      : 'Tab Google Flow: Chưa thấy tab Flow — bấm "Mở Google Flow" hoặc chuyển sang tab Flow rồi bấm "Gắn tab hiện tại làm Flow"';
+      : 'Tab Google Flow: Chưa thấy tab Flow — bấm "Mở / Tách cửa sổ Flow riêng (thu nhỏ)" hoặc "Mở Google Flow"';
+    const activeLine = rt.activeJob
+      ? 'Đang xử lý: ' +
+        rt.activeJob.taskCode +
+        ' (' +
+        (rt.activeJob.kind === 'image' ? 'Ảnh' : 'Video') +
+        ')' +
+        (rt.activeJob.startedAt ? ' · ' + Math.max(0, Math.round((Date.now() - rt.activeJob.startedAt) / 1000)) + 's' : '')
+      : '';
     const lines = [
       tabLine,
+      'Chế độ chạy ngầm: ' + (silentOn ? 'BẬT (không nhảy tab)' : 'TẮT (tự chuyển tab khi gửi)'),
       'Tác vụ Flow đang chờ: ' + (rt.pendingJobsCount ?? 0),
-      rt.activeJob ? 'Đang xử lý: ' + rt.activeJob.taskCode + ' (' + rt.activeJob.kind + ')' : '',
+      activeLine,
       rt.lastStatusText ? 'Trạng thái: ' + rt.lastStatusText : '',
     ].filter(Boolean);
     box.textContent = lines.join('\n');
@@ -100,39 +119,54 @@ document.getElementById('reloadExtBtn').addEventListener('click', () => {
   chrome.runtime.reload();
 });
 
+document.getElementById('autoRun').addEventListener('change', async () => {
+  await persistSettingsFromUi();
+  refreshStatus();
+});
+
+document.getElementById('silentMode').addEventListener('change', async () => {
+  await persistSettingsFromUi();
+  refreshStatus();
+});
+
 document.getElementById('saveBtn').addEventListener('click', async () => {
-  const appUrl = document.getElementById('appUrl').value.trim().replace(/\/+$/, '');
-  const token = document.getElementById('token').value.trim();
-  const autoRun = document.getElementById('autoRun').checked;
-  await chrome.storage.local.set({ [STORAGE_KEY]: { appUrl, token, autoRun } });
+  await persistSettingsFromUi();
   await sendBgMessage({ type: 'POPUP_POLL_NOW' });
   refreshStatus();
 });
 
-// Direct chrome.tabs call from popup so "Mở Google Flow" ALWAYS works immediately
 document.getElementById('openFlowBtn').addEventListener('click', async () => {
   const box = document.getElementById('statusBox');
   try {
-    const allTabs = await chrome.tabs.query({}).catch(() => []);
-    const existing = allTabs.find((t) => t && t.id && isFlowUrl(t.url || t.pendingUrl));
-    if (existing && existing.id) {
-      await chrome.tabs.update(existing.id, { active: true });
-      if (existing.windowId) {
-        await chrome.windows.update(existing.windowId, { focused: true }).catch(() => {});
-      }
-      box.textContent = 'Đã chuyển sang tab Google Flow (' + shortUrl(existing.url || existing.pendingUrl) + ')';
-    } else {
-      await chrome.tabs.create({ url: 'https://labs.google/fx/tools/flow', active: true });
-      box.textContent = 'Đã mở tab Google Flow mới — hãy đăng nhập và mở 1 Dự án mới (New project).';
-    }
-    void sendBgMessage({ type: 'POPUP_POLL_NOW' });
-    setTimeout(refreshStatus, 800);
+    const res = await sendBgMessage({ type: 'POPUP_OPEN_OR_FOCUS_FLOW' });
+    box.textContent = res?.ok
+      ? res.created
+        ? 'Đã mở tab Google Flow mới — hãy vào 1 Dự án mới (New project), sau đó bấm "Tách cửa sổ Flow riêng (thu nhỏ)".'
+        : 'Đã mở/hiển thị cửa sổ Google Flow.'
+      : 'Lỗi mở Google Flow: ' + (res?.error || res?._runtimeError || 'Không xác định');
+    setTimeout(refreshStatus, 700);
   } catch (e) {
     box.textContent = 'Lỗi mở Google Flow: ' + String(e?.message || e);
   }
 });
 
-// Direct pin + script injection from popup ONLY for real Google Flow tabs (never localhost / App tab!)
+document.getElementById('silentWinBtn').addEventListener('click', async () => {
+  const box = document.getElementById('statusBox');
+  box.textContent = 'Đang tách/mở cửa sổ Google Flow riêng ở chế độ thu nhỏ chạy ngầm...';
+  const res = await sendBgMessage({ type: 'POPUP_OPEN_SILENT_FLOW_WINDOW', minimize: true });
+  if (res && res.ok) {
+    box.textContent =
+      res.action === 'detached'
+        ? 'Đã tách tab Flow sang cửa sổ Chrome riêng và thu nhỏ xuống taskbar! Bạn làm việc bình thường — tiện ích tự chạy ngầm không nhảy tab.'
+        : res.action === 'minimized'
+        ? 'Đã thu nhỏ cửa sổ Google Flow riêng xuống taskbar — đang chạy ngầm!'
+        : 'Đã mở cửa sổ Google Flow riêng thu nhỏ! (Nếu lần đầu chưa vào dự án, bấm "Mở Google Flow" để chọn 1 New project rồi bấm thu nhỏ lại).';
+  } else {
+    box.textContent = 'Không mở được cửa sổ Flow ngầm: ' + (res?.error || res?._runtimeError || 'Vui lòng thử lại.');
+  }
+  setTimeout(refreshStatus, 800);
+});
+
 document.getElementById('pinTabBtn').addEventListener('click', async () => {
   const box = document.getElementById('statusBox');
   try {
@@ -147,6 +181,7 @@ document.getElementById('pinTabBtn').addEventListener('click', async () => {
       return;
     }
     await chrome.storage.local.set({ [PINNED_TAB_KEY]: { tabId: activeTab.id, url: tabUrl } });
+    await chrome.tabs.update(activeTab.id, { autoDiscardable: false }).catch(() => {});
     try {
       await chrome.scripting.executeScript({ target: { tabId: activeTab.id }, files: ['content.js'] });
     } catch {
@@ -166,9 +201,16 @@ document.getElementById('pinTabBtn').addEventListener('click', async () => {
 
 document.getElementById('runNowBtn').addEventListener('click', async () => {
   const box = document.getElementById('statusBox');
-  box.textContent = 'Đang quét & đẩy tác vụ Flow đang chờ...';
+  box.textContent = 'Đang quét & đẩy tác vụ Flow đang chờ (chạy ngầm)...';
   await sendBgMessage({ type: 'POPUP_POLL_NOW' });
   setTimeout(refreshStatus, 700);
+});
+
+document.getElementById('resetJobBtn').addEventListener('click', async () => {
+  const box = document.getElementById('statusBox');
+  box.textContent = 'Đang xóa tác vụ kẹt & mở khóa hàng đợi Flow...';
+  await sendBgMessage({ type: 'POPUP_RESET_STUCK_JOB' });
+  setTimeout(refreshStatus, 900);
 });
 
 loadPopup();

@@ -33,6 +33,140 @@ export interface VideoTransformConfig {
   zoomPercent: number; // 50 to 150 (100 = normal)
 }
 
+export type BatchDubLanguage = 'vi' | 'en' | 'id' | 'th' | 'ja' | 'ko' | 'es' | 'fr';
+
+export type BatchSubRemoveMode =
+  | 'auto_detect'
+  | 'blur_band'
+  | 'delogo_band'
+  | 'black_bar'
+  | 'none';
+
+export type BatchTranslationStyle =
+  | 'natural_drama'
+  | 'energetic_review'
+  | 'documentary'
+  | 'literal';
+
+export type BatchSubtitleStyle =
+  | 'classic'
+  | 'cinema'
+  | 'box'
+  | 'tiktok'
+  | 'karaoke'
+  | 'pop';
+
+export type BatchAspectRatio = 'original' | '9:16' | '16:9' | '1:1';
+
+export type BatchAspectFitMode = 'blur_pad' | 'cover';
+
+export type BatchVoiceEngine = 'gemini' | 'vieneu';
+
+export type BatchAiBrainMode = 'gemini' | 'hybrid' | 'local';
+
+export type LocalWhisperModel = 'small' | 'base' | 'medium';
+
+export type LocalOcrMode = 'auto_fallback' | 'always' | 'off';
+
+export interface LocalAiStatusInfo {
+  pythonAvailable: boolean;
+  pythonCmd?: string;
+  pythonVersion?: string;
+  fasterWhisperInstalled: boolean;
+  rapidOcrInstalled: boolean;
+  ollamaUrl: string;
+  ollamaReachable: boolean;
+  ollamaModels: string[];
+  hasQwen3b: boolean;
+  hasQwen7b: boolean;
+  readyForOffline: boolean;
+  error?: string;
+}
+
+export const BATCH_SUBTITLE_FONTS: { id: string; label: string; cssFamily: string }[] = [
+  { id: 'Arial', label: 'Arial (Gọn, phổ biến)', cssFamily: 'Arial, "Noto Sans", sans-serif' },
+  { id: 'Noto Sans', label: 'Noto Sans (Chuẩn tiếng Việt & Đa ngữ)', cssFamily: '"Noto Sans", sans-serif' },
+  { id: 'DejaVu Sans', label: 'DejaVu Sans (Đậm, sắc nét)', cssFamily: '"DejaVu Sans", sans-serif' },
+  { id: 'Liberation Sans', label: 'Liberation Sans (Hiện đại)', cssFamily: '"Liberation Sans", Arial, sans-serif' },
+  { id: 'Liberation Serif', label: 'Serif Điện Ảnh (Có chân)', cssFamily: '"Liberation Serif", Georgia, serif' },
+  { id: 'JetBrains Mono', label: 'JetBrains Mono (Công nghệ)', cssFamily: '"JetBrains Mono", monospace' },
+];
+
+export interface BatchLocalizationConfig {
+  enabled: boolean;
+  aiBrainMode: BatchAiBrainMode;
+  localOllamaUrl: string;
+  localOllamaModel: string;
+  localWhisperModel: LocalWhisperModel;
+  localOcrMode: LocalOcrMode;
+  localNumCtx: number;
+  removeChineseSub: boolean;
+  subRemoveMode: BatchSubRemoveMode;
+  subBandTopPercent: number; // 40..92
+  subBandHeightPercent: number; // 6..35
+  aspectRatio: BatchAspectRatio;
+  aspectFitMode: BatchAspectFitMode;
+  targetLanguage: BatchDubLanguage;
+  translationStyle: BatchTranslationStyle;
+  voiceEngine: BatchVoiceEngine;
+  voiceName: GeminiTtsVoiceId;
+  vieneuVoiceId: string;
+  voiceStylePrompt?: string;
+  preserveOriginalBgm: boolean;
+  originalAudioVolume: number; // 0..0.5
+  burnNewSubtitles: boolean;
+  subtitleFontSize: 'small' | 'medium' | 'large';
+  subtitleStyle: BatchSubtitleStyle;
+  subtitleFontFamily: string;
+  subtitleFontSizePercent: number; // 2.5..9.0
+  subtitleTextColor: string; // #RRGGBB
+  subtitleHighlightColor: string; // #RRGGBB
+  subtitleOutlineColor: string; // #RRGGBB
+}
+
+export const BATCH_DUB_LANGUAGES: { code: BatchDubLanguage; label: string; short: string }[] = [
+  { code: 'vi', label: 'Tiếng Việt (Vietnam)', short: 'VI' },
+  { code: 'en', label: 'Tiếng Anh (English)', short: 'EN' },
+  { code: 'id', label: 'Tiếng Indonesia (Bahasa)', short: 'ID' },
+  { code: 'th', label: 'Tiếng Thái (ภาษาไทย)', short: 'TH' },
+  { code: 'ja', label: 'Tiếng Nhật (日本語)', short: 'JA' },
+  { code: 'ko', label: 'Tiếng Hàn (한국어)', short: 'KO' },
+  { code: 'es', label: 'Tiếng Tây Ban Nha (Español)', short: 'ES' },
+  { code: 'fr', label: 'Tiếng Pháp (Français)', short: 'FR' },
+];
+
+export const DEFAULT_BATCH_LOCALIZATION: BatchLocalizationConfig = {
+  enabled: false,
+  aiBrainMode: 'gemini',
+  localOllamaUrl: 'http://127.0.0.1:11434',
+  localOllamaModel: 'qwen2.5:3b',
+  localWhisperModel: 'small',
+  localOcrMode: 'auto_fallback',
+  localNumCtx: 2048,
+  removeChineseSub: true,
+  subRemoveMode: 'auto_detect',
+  subBandTopPercent: 78,
+  subBandHeightPercent: 10,
+  aspectRatio: 'original',
+  aspectFitMode: 'blur_pad',
+  targetLanguage: 'vi',
+  translationStyle: 'natural_drama',
+  voiceEngine: 'gemini',
+  voiceName: 'Kore',
+  vieneuVoiceId: '',
+  voiceStylePrompt: '',
+  preserveOriginalBgm: true,
+  originalAudioVolume: 0.14,
+  burnNewSubtitles: true,
+  subtitleFontSize: 'medium',
+  subtitleStyle: 'classic',
+  subtitleFontFamily: 'Arial',
+  subtitleFontSizePercent: 5.0,
+  subtitleTextColor: '#FFFFFF',
+  subtitleHighlightColor: '#FFE500',
+  subtitleOutlineColor: '#000000',
+};
+
 export interface QualityOption {
   qn: number;
   label: string;
@@ -208,6 +342,7 @@ export interface QueueVideoItem {
   totalBytes?: number;
   fileSize?: number;
   fileName?: string;
+  stepLabel?: string;
   savedToDisk?: boolean;
   saveError?: string;
   error?: string;
@@ -324,7 +459,16 @@ export type AiMusicStyleId =
 export type DerivativeAspectRatio = '9:16' | '16:9' | '1:1';
 export type DerivativeOutputLanguage = 'vi' | 'en' | 'zh' | 'vi_en';
 
-export type AiProviderId = 'gemini' | 'openai' | 'meta' | 'muse2api' | 'xingchi' | 'alibaba';
+export type AiProviderId =
+  | 'local_offline'
+  | 'gemini'
+  | 'openai'
+  | 'meta'
+  | 'muse2api'
+  | 'xingchi'
+  | 'alibaba';
+export type ReferenceVideoAnalysisMode = 'detailed_description' | 'motion_copy';
+export type MotionPreservationMode = 'preserve_100' | 'creative_80_20';
 export type BrollSourceId = 'wikimedia' | 'auto' | 'pexels' | 'pixabay' | 'none';
 
 export type CookieSiteId =
@@ -468,6 +612,14 @@ export interface LearnedVideoStyle {
 
 export interface ServerCapabilitiesStatus {
   aiProviders: {
+    local_offline?: {
+      configured: boolean;
+      reachable: boolean;
+      model: string;
+      models: string[];
+      baseUrl: string;
+      source: 'ollama' | 'none';
+    };
     gemini: {
       configured: boolean;
       model: string;
@@ -644,6 +796,48 @@ export interface ReferenceVideoAnalysis {
   dialogueAndAudio: string;
 }
 
+export interface ReferenceMotionCharacter {
+  charId: string; // Persistent ID across all scenes, e.g. CHAR_1
+  name: string;
+  role: string;
+  appearanceCue: string;
+}
+
+export interface ReferenceMotionCharacterAction {
+  charId: string;
+  characterName: string;
+  positionAndTrajectory: string;
+  actionGesturePosture: string;
+  expression: string;
+  directionSpeedTiming: string;
+  interactions: string;
+}
+
+export interface ReferenceMotionScene {
+  sceneIndex: number;
+  startSec: number;
+  endSec: number;
+  timeRange: string; // e.g. "00:00 - 00:05"
+  setting: string;
+  propsAndLayout: string;
+  lightingAndEnvChange: string;
+  cameraMovement: string;
+  characterActions: ReferenceMotionCharacterAction[];
+  continuityFromPrev: string;
+  endStateForNext: string;
+  recreationPrompt: string;
+}
+
+export interface ReferenceMotionTimeline {
+  analysisMode: 'motion_copy';
+  totalDurationSec: number;
+  chunkCount?: number;
+  characters: ReferenceMotionCharacter[];
+  scenes: ReferenceMotionScene[];
+  overallSettingSummary: string;
+  signatureMovements: string[];
+}
+
 export interface StudioQcIssue {
   id: string;
   rule:
@@ -739,6 +933,9 @@ export interface DerivativeBlueprint {
   qcReport?: StudioQcReport;
   enableVoiceover?: boolean;
   referenceAnalysis?: ReferenceVideoAnalysis;
+  referenceAnalysisMode?: ReferenceVideoAnalysisMode;
+  motionPreservationMode?: MotionPreservationMode;
+  motionTimeline?: ReferenceMotionTimeline;
   learnedSummary: string;
   keyTakeaways: string[];
   hookFormula: string;

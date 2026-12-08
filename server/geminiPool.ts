@@ -47,6 +47,51 @@ const DATA_DIR = path.join(process.cwd(), 'data');
 const STORE_FILE = path.join(DATA_DIR, 'gemini_accounts.json');
 
 let roundRobinCursor = 0;
+let failoverRoundRobinCursor = 0;
+const quotaCooldownUntil = new Map<string, number>();
+
+function resolve429CooldownMs(rawErr: string): number {
+  const lower = rawErr.toLowerCase();
+  const retryMatch = rawErr.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i);
+  if (retryMatch) {
+    const sec = parseFloat(retryMatch[1]);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.min(300_000, Math.max(45_000, Math.ceil(sec * 1000) + 5_000));
+    }
+  }
+  if (
+    lower.includes('perday') ||
+    lower.includes('per_day') ||
+    lower.includes('requestsperday') ||
+    lower.includes('daily')
+  ) {
+    return 15 * 60_000;
+  }
+  return 75_000;
+}
+
+function resolveEffectiveAccountHealth(
+  accountId: string,
+  storedStatus: GeminiAccountStatus,
+  lastCheckedAt?: number
+): { status: GeminiAccountStatus; coolingDown: boolean } {
+  const now = Date.now();
+  const until = quotaCooldownUntil.get(accountId) || 0;
+  if (until > now) {
+    return { status: 'quota_exceeded', coolingDown: true };
+  }
+  if (until > 0 && now >= until) {
+    quotaCooldownUntil.delete(accountId);
+    if (storedStatus === 'quota_exceeded') {
+      return { status: 'healthy', coolingDown: false };
+    }
+  }
+  // Auto-recover old quota_exceeded flags saved on disk after 10 minutes
+  if (storedStatus === 'quota_exceeded' && (!lastCheckedAt || now - lastCheckedAt > 10 * 60_000)) {
+    return { status: 'untested', coolingDown: false };
+  }
+  return { status: storedStatus, coolingDown: false };
+}
 
 function createDefaultStore(): GeminiPoolStoreFile {
   return {
@@ -115,7 +160,15 @@ function loadPoolStore(): GeminiPoolStoreFile {
       merged = {
         ...merged,
         ...parsed,
-        accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
+        accounts: Array.isArray(parsed.accounts)
+          ? parsed.accounts.map((acc) => ({
+              ...acc,
+              preferredModel:
+                !acc?.preferredModel || acc.preferredModel === 'gemini-4-hydrogen'
+                  ? 'gemini-3.1-flash-lite'
+                  : acc.preferredModel,
+            }))
+          : [],
       };
     }
   } catch {
@@ -137,7 +190,7 @@ function loadPoolStore(): GeminiPoolStoreFile {
         enabled: true,
         isChairman: false,
         note: 'Nạp tự động từ GEMINI_API_KEYS trên máy chủ',
-        preferredModel: 'gemini-4-hydrogen',
+        preferredModel: 'gemini-3.1-flash-lite',
         status: 'untested',
         requestsCount: 0,
         successCount: 0,
@@ -206,7 +259,7 @@ export function listGeminiAccountsPublic(): GeminiAccountPublic[] {
       enabled: poolStore.envDefaultEnabled,
       isChairman: chairmanId === ENV_DEFAULT_GEMINI_ACCOUNT_ID,
       note: poolStore.envDefaultNote,
-      preferredModel: 'gemini-4-hydrogen',
+      preferredModel: 'gemini-3.1-flash-lite',
       status: poolStore.envDefaultStatus || 'untested',
       lastCheckedAt: poolStore.envDefaultLastCheckedAt,
       lastLatencyMs: poolStore.envDefaultLastLatencyMs,
@@ -229,7 +282,10 @@ export function listGeminiAccountsPublic(): GeminiAccountPublic[] {
       enabled: acc.enabled,
       isChairman: chairmanId === acc.id,
       note: acc.note,
-      preferredModel: acc.preferredModel || 'gemini-4-hydrogen',
+      preferredModel:
+        !acc.preferredModel || acc.preferredModel === 'gemini-4-hydrogen'
+          ? 'gemini-3.1-flash-lite'
+          : acc.preferredModel,
       status: acc.status,
       lastCheckedAt: acc.lastCheckedAt,
       lastLatencyMs: acc.lastLatencyMs,
@@ -292,8 +348,67 @@ export function isGeminiKeyExhaustedOrAuthError(err: any): boolean {
   );
 }
 
+export function isGeminiTransientOverloadError(err: any): boolean {
+  const status = Number(err?.status ?? err?.code ?? err?.error?.code ?? 0);
+  const raw = String(err?.message || err || '').toLowerCase();
+  if (status === 503 || status === 500 || status === 502 || status === 504) return true;
+  return (
+    raw.includes('503') ||
+    raw.includes('"code":503') ||
+    raw.includes('unavailable') ||
+    raw.includes('high demand') ||
+    raw.includes('overloaded') ||
+    raw.includes('temporarily unavailable') ||
+    raw.includes('deadline_exceeded') ||
+    raw.includes('service unavailable') ||
+    raw.includes('internal error') ||
+    raw.includes('"status":"internal"') ||
+    raw.includes('econnreset') ||
+    raw.includes('etimedout') ||
+    raw.includes('socket hang up') ||
+    raw.includes('fetch failed')
+  );
+}
+
+export function formatFriendlyGeminiError(err: any): string {
+  const raw = String(err?.message || err || '').trim();
+  if (!raw) return 'Lỗi không xác định từ máy chủ Gemini AI.';
+
+  // Try extracting structured message from Gemini SDK JSON error payload
+  let parsedCode: number | undefined;
+  let parsedStatus = '';
+  let parsedMsg = raw;
+  const jsonStart = raw.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart));
+      const inner = parsed?.error || parsed;
+      if (typeof inner?.code === 'number') parsedCode = inner.code;
+      if (typeof inner?.status === 'string') parsedStatus = inner.status;
+      if (typeof inner?.message === 'string' && inner.message.trim()) {
+        parsedMsg = inner.message.trim();
+      }
+    } catch {
+      // keep raw string
+    }
+  }
+
+  if (isGeminiTransientOverloadError(err) || parsedCode === 503 || parsedStatus === 'UNAVAILABLE') {
+    return 'Máy chủ Gemini AI đang quá tải tạm thời (503 UNAVAILABLE). Hệ thống đã tự thử lại & chuyển model dự phòng nhưng vẫn nghẽn — hãy đợi vài giây rồi bấm "Thử lại".';
+  }
+  if (isGeminiKeyExhaustedOrAuthError(err)) {
+    const lower = raw.toLowerCase();
+    if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+      return 'Tài khoản Gemini API đang chạm hạn mức lượt gọi (429). Hãy đợi ít phút hoặc thêm API Key dự phòng trong Cài đặt > Kết nối API Gemini.';
+    }
+    return 'API Key Gemini không hợp lệ hoặc không có quyền truy cập (401/403). Vui lòng kiểm tra lại trong Cài đặt > Kết nối API Gemini.';
+  }
+  return parsedMsg;
+}
+
 export function listOrderedGeminiAccountsForFailover(opts?: {
   preferredAccountId?: string;
+  distributeKeys?: boolean;
 }): {
   id: string;
   label: string;
@@ -301,6 +416,7 @@ export function listOrderedGeminiAccountsForFailover(opts?: {
   isChairman: boolean;
   status: GeminiAccountStatus;
   errorCount: number;
+  coolingDown: boolean;
 }[] {
   const chairmanId = resolveEffectiveChairmanId();
   const rawCandidates: {
@@ -310,27 +426,36 @@ export function listOrderedGeminiAccountsForFailover(opts?: {
     isChairman: boolean;
     status: GeminiAccountStatus;
     errorCount: number;
+    coolingDown: boolean;
   }[] = [];
 
   if (hasEnvDefaultKey() && poolStore.envDefaultEnabled) {
+    const eff = resolveEffectiveAccountHealth(
+      ENV_DEFAULT_GEMINI_ACCOUNT_ID,
+      poolStore.envDefaultStatus || 'untested',
+      poolStore.envDefaultLastCheckedAt
+    );
     rawCandidates.push({
       id: ENV_DEFAULT_GEMINI_ACCOUNT_ID,
       label: poolStore.envDefaultLabel || 'Gemini Hệ thống (Mặc định)',
       apiKey: process.env.GEMINI_API_KEY!.trim(),
       isChairman: chairmanId === ENV_DEFAULT_GEMINI_ACCOUNT_ID,
-      status: poolStore.envDefaultStatus || 'untested',
+      status: eff.status,
       errorCount: poolStore.envDefaultErrorCount || 0,
+      coolingDown: eff.coolingDown,
     });
   }
   for (const acc of poolStore.accounts) {
     if (acc.enabled && acc.apiKey.trim()) {
+      const eff = resolveEffectiveAccountHealth(acc.id, acc.status || 'untested', acc.lastCheckedAt);
       rawCandidates.push({
         id: acc.id,
         label: acc.label,
         apiKey: acc.apiKey.trim(),
         isChairman: chairmanId === acc.id,
-        status: acc.status || 'untested',
+        status: eff.status,
         errorCount: acc.errorCount || 0,
+        coolingDown: eff.coolingDown,
       });
     }
   }
@@ -347,8 +472,9 @@ export function listOrderedGeminiAccountsForFailover(opts?: {
   const priorityId = opts?.preferredAccountId || chairmanId;
 
   const rank = (c: (typeof unique)[number]): number => {
+    if (c.coolingDown) return 4;
     const isHealthy = c.status === 'healthy' || c.status === 'untested';
-    if (c.id === priorityId && isHealthy) return 0;
+    if (!opts?.distributeKeys && c.id === priorityId && isHealthy) return 0;
     if (c.status === 'healthy') return 1;
     if (c.status === 'untested') return 2;
     if (c.status === 'error') return 3;
@@ -360,11 +486,35 @@ export function listOrderedGeminiAccountsForFailover(opts?: {
     const ra = rank(a);
     const rb = rank(b);
     if (ra !== rb) return ra - rb;
-    if (a.isChairman !== b.isChairman) return a.isChairman ? -1 : 1;
+    if (!opts?.distributeKeys && a.isChairman !== b.isChairman) return a.isChairman ? -1 : 1;
     return a.errorCount - b.errorCount;
   });
 
+  if (opts?.distributeKeys) {
+    const healthyNonCooling = unique.filter(
+      (c) => !c.coolingDown && (c.status === 'healthy' || c.status === 'untested')
+    );
+    if (healthyNonCooling.length > 1) {
+      const offset = failoverRoundRobinCursor % healthyNonCooling.length;
+      failoverRoundRobinCursor = (failoverRoundRobinCursor + 1) % 1_000_000;
+      const rotatedHealthy = [
+        ...healthyNonCooling.slice(offset),
+        ...healthyNonCooling.slice(0, offset),
+      ];
+      const others = unique.filter((c) => !healthyNonCooling.includes(c));
+      return [...rotatedHealthy, ...others];
+    }
+  }
+
   return unique;
+}
+
+export function getHealthyGeminiAccountCount(): number {
+  const ordered = listOrderedGeminiAccountsForFailover();
+  const ready = ordered.filter(
+    (c) => !c.coolingDown && c.status !== 'auth_error' && c.status !== 'quota_exceeded'
+  );
+  return Math.max(ordered.length > 0 ? 1 : 0, ready.length);
 }
 
 export async function executeWithGeminiKeyFailover<T>(
@@ -377,7 +527,9 @@ export async function executeWithGeminiKeyFailover<T>(
     preferredAccountId?: string;
     apiKeyOverride?: string;
     autoPromoteOnFailover?: boolean;
+    distributeKeys?: boolean;
     label?: string;
+    transientRetries?: number;
   }
 ): Promise<{
   result: T;
@@ -385,6 +537,32 @@ export async function executeWithGeminiKeyFailover<T>(
   switchedFromLabel?: string;
   attemptsCount: number;
 }> {
+  const transientRetries = Math.max(0, Math.min(3, opts?.transientRetries ?? 1));
+
+  const runWithTransientRetry = async (
+    ai: GoogleGenAI,
+    account: { id: string; label: string; apiKey: string }
+  ): Promise<T> => {
+    let lastErr: any;
+    for (let attempt = 0; attempt <= transientRetries; attempt += 1) {
+      try {
+        return await runner({ ai, account });
+      } catch (err: any) {
+        lastErr = err;
+        if (isGeminiTransientOverloadError(err) && attempt < transientRetries) {
+          const waitMs = Math.round(1400 * Math.pow(1.8, attempt) + Math.random() * 500);
+          console.warn(
+            `[Gemini Transient 503] ${opts?.label || 'request'} quá tải tạm thời (lần ${attempt + 1}/${transientRetries + 1}), tự thử lại sau ${waitMs}ms...`
+          );
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  };
+
   const overrideKey = opts?.apiKeyOverride?.trim();
   if (overrideKey) {
     const ai = new GoogleGenAI({
@@ -392,19 +570,18 @@ export async function executeWithGeminiKeyFailover<T>(
       ...(opts?.apiVersion ? { apiVersion: opts.apiVersion } : {}),
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
-    const result = await runner({
-      ai,
-      account: { id: 'override', label: 'API Key tùy chỉnh', apiKey: overrideKey },
-    });
+    const account = { id: 'override', label: 'API Key tùy chỉnh', apiKey: overrideKey };
+    const result = await runWithTransientRetry(ai, account);
     return {
       result,
-      account: { id: 'override', label: 'API Key tùy chỉnh', apiKey: overrideKey },
+      account,
       attemptsCount: 1,
     };
   }
 
   const candidates = listOrderedGeminiAccountsForFailover({
     preferredAccountId: opts?.preferredAccountId,
+    distributeKeys: opts?.distributeKeys,
   });
   if (candidates.length === 0) {
     throw new Error(
@@ -424,17 +601,15 @@ export async function executeWithGeminiKeyFailover<T>(
     });
     const startedAt = Date.now();
     try {
-      const result = await runner({
-        ai,
-        account: { id: acc.id, label: acc.label, apiKey: acc.apiKey },
-      });
+      const account = { id: acc.id, label: acc.label, apiKey: acc.apiKey };
+      const result = await runWithTransientRetry(ai, account);
       const latencyMs = Date.now() - startedAt;
       recordGeminiAccountUsage(acc.id, true, { latencyMs });
 
       let switchedFromLabel: string | undefined;
       if (failedAccounts.length > 0) {
         switchedFromLabel = failedAccounts[0].label;
-        if (opts?.autoPromoteOnFailover !== false) {
+        if (opts?.autoPromoteOnFailover !== false && !opts?.distributeKeys) {
           try {
             setChairmanGeminiAccount(acc.id);
           } catch {
@@ -448,7 +623,7 @@ export async function executeWithGeminiKeyFailover<T>(
 
       return {
         result,
-        account: { id: acc.id, label: acc.label, apiKey: acc.apiKey },
+        account,
         switchedFromLabel,
         attemptsCount: i + 1,
       };
@@ -576,26 +751,35 @@ export function listHealthyGeminiWorkerAccounts(params?: {
   allowedAccountIds?: string[];
   excludeAccountIds?: string[];
   includeChairman?: boolean;
+  rotate?: boolean;
 }): { id: string; label: string; apiKey: string }[] {
   const excluded = new Set(params?.excludeAccountIds || []);
   const chairmanId = resolveEffectiveChairmanId();
-  const candidates: { id: string; label: string; apiKey: string; status: GeminiAccountStatus }[] = [];
+  const candidates: { id: string; label: string; apiKey: string; status: GeminiAccountStatus; coolingDown: boolean }[] = [];
 
   if (hasEnvDefaultKey() && poolStore.envDefaultEnabled) {
+    const eff = resolveEffectiveAccountHealth(
+      ENV_DEFAULT_GEMINI_ACCOUNT_ID,
+      poolStore.envDefaultStatus,
+      poolStore.envDefaultLastCheckedAt
+    );
     candidates.push({
       id: ENV_DEFAULT_GEMINI_ACCOUNT_ID,
       label: poolStore.envDefaultLabel || 'Gemini Hệ thống (Mặc định)',
       apiKey: process.env.GEMINI_API_KEY!.trim(),
-      status: poolStore.envDefaultStatus,
+      status: eff.status,
+      coolingDown: eff.coolingDown,
     });
   }
   for (const acc of poolStore.accounts) {
     if (acc.enabled && acc.apiKey.trim()) {
+      const eff = resolveEffectiveAccountHealth(acc.id, acc.status, acc.lastCheckedAt);
       candidates.push({
         id: acc.id,
         label: acc.label,
         apiKey: acc.apiKey.trim(),
-        status: acc.status,
+        status: eff.status,
+        coolingDown: eff.coolingDown,
       });
     }
   }
@@ -607,16 +791,22 @@ export function listHealthyGeminiWorkerAccounts(params?: {
     if (matched.length > 0) filtered = matched;
   }
 
-  const healthy = filtered.filter((c) => c.status !== 'auth_error' && c.status !== 'quota_exceeded');
+  const healthy = filtered.filter((c) => !c.coolingDown && c.status !== 'auth_error' && c.status !== 'quota_exceeded');
   const activePool = healthy.length > 0 ? healthy : filtered;
 
   // Put dedicated worker accounts first, and place chairman at the end (or omit if explicitly excluded and others exist)
   const nonChairman = activePool.filter((c) => c.id !== chairmanId);
   const chairmanList = activePool.filter((c) => c.id === chairmanId);
-  const ordered =
+  let ordered =
     params?.includeChairman === false && nonChairman.length > 0
       ? nonChairman
       : [...nonChairman, ...chairmanList];
+
+  if (params?.rotate && ordered.length > 1) {
+    const offset = roundRobinCursor % ordered.length;
+    roundRobinCursor = (roundRobinCursor + 1) % 1_000_000;
+    ordered = [...ordered.slice(offset), ...ordered.slice(0, offset)];
+  }
 
   return ordered.map((c) => ({ id: c.id, label: c.label, apiKey: c.apiKey }));
 }
@@ -630,13 +820,22 @@ export function recordGeminiAccountUsage(
   const now = Date.now();
   const rawErr = String(opts?.errorMsg || '');
   const lowerErr = rawErr.toLowerCase();
+  const isTransient503 = !ok && isGeminiTransientOverloadError(rawErr) && !isGeminiKeyExhaustedOrAuthError(rawErr);
+  const isQuota429 =
+    !ok && (lowerErr.includes('429') || lowerErr.includes('resource_exhausted') || lowerErr.includes('quota'));
   const classifiedStatus: GeminiAccountStatus = ok
     ? 'healthy'
-    : lowerErr.includes('429') || lowerErr.includes('resource_exhausted') || lowerErr.includes('quota')
+    : isQuota429
     ? 'quota_exceeded'
     : lowerErr.includes('api_key_invalid') || lowerErr.includes('401') || lowerErr.includes('403') || lowerErr.includes('permission_denied')
     ? 'auth_error'
     : 'error';
+
+  if (ok) {
+    quotaCooldownUntil.delete(accountId);
+  } else if (isQuota429) {
+    quotaCooldownUntil.set(accountId, now + resolve429CooldownMs(rawErr));
+  }
 
   if (accountId === ENV_DEFAULT_GEMINI_ACCOUNT_ID) {
     poolStore.envDefaultRequestsCount = (poolStore.envDefaultRequestsCount || 0) + 1;
@@ -645,12 +844,16 @@ export function recordGeminiAccountUsage(
       poolStore.envDefaultStatus = 'healthy';
       poolStore.envDefaultLastError = undefined;
       poolStore.envDefaultQuotaStatus = 'Khả dụng';
+    } else if (isTransient503) {
+      // Transient 503 is Google server load, not a broken API key — preserve healthy/untested status
+      poolStore.envDefaultLastError = rawErr.slice(0, 260);
     } else {
       poolStore.envDefaultErrorCount = (poolStore.envDefaultErrorCount || 0) + 1;
       poolStore.envDefaultStatus = classifiedStatus;
       poolStore.envDefaultLastError = rawErr.slice(0, 260);
       if (classifiedStatus === 'quota_exceeded') {
-        poolStore.envDefaultQuotaStatus = 'Chạm hạn mức (429)';
+        const waitSec = Math.round(((quotaCooldownUntil.get(accountId) || now + 75_000) - now) / 1000);
+        poolStore.envDefaultQuotaStatus = `Tạm nghỉ ${waitSec}s (429)`;
       }
     }
     if (opts?.latencyMs !== undefined) poolStore.envDefaultLastLatencyMs = opts.latencyMs;
@@ -667,12 +870,16 @@ export function recordGeminiAccountUsage(
     acc.status = 'healthy';
     acc.lastError = undefined;
     acc.quotaStatus = 'Khả dụng';
+  } else if (isTransient503) {
+    // Do not mark a valid key as 'error' just because Gemini returned a temporary 503 spike
+    acc.lastError = rawErr.slice(0, 260);
   } else {
     acc.errorCount = (acc.errorCount || 0) + 1;
     acc.status = classifiedStatus;
     acc.lastError = rawErr.slice(0, 260);
     if (classifiedStatus === 'quota_exceeded') {
-      acc.quotaStatus = 'Chạm hạn mức (429)';
+      const waitSec = Math.round(((quotaCooldownUntil.get(accountId) || now + 75_000) - now) / 1000);
+      acc.quotaStatus = `Tạm nghỉ ${waitSec}s (429)`;
     }
   }
   if (opts?.latencyMs !== undefined) acc.lastLatencyMs = opts.latencyMs;
@@ -711,7 +918,10 @@ export function addGeminiAccount(input: {
     enabled: true,
     isChairman: shouldBeChairman,
     note: input.note?.trim() || undefined,
-    preferredModel: input.preferredModel?.trim() || 'gemini-4-hydrogen',
+    preferredModel:
+      !input.preferredModel?.trim() || input.preferredModel.trim() === 'gemini-4-hydrogen'
+        ? 'gemini-3.1-flash-lite'
+        : input.preferredModel.trim(),
     status: 'untested',
     requestsCount: 0,
     successCount: 0,
@@ -781,7 +991,8 @@ export function updateGeminiAccount(
     acc.note = patch.note.trim() || undefined;
   }
   if (typeof patch.preferredModel === 'string' && patch.preferredModel.trim()) {
-    acc.preferredModel = patch.preferredModel.trim();
+    const cleanPatchModel = patch.preferredModel.trim();
+    acc.preferredModel = cleanPatchModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : cleanPatchModel;
   }
   acc.updatedAt = Date.now();
   resolveEffectiveChairmanId();
@@ -845,7 +1056,7 @@ export async function testGeminiAccountConnection(id: string): Promise<{
   }
 
   const startedAt = Date.now();
-  const testModel = 'gemini-3.1-flash-lite';
+  const testModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -855,45 +1066,82 @@ export async function testGeminiAccountConnection(id: string): Promise<{
     },
   });
 
-  try {
-    const res = await ai.models.generateContent({
-      model: testModel,
-      contents: 'Reply with OK only.',
-    });
-    const latencyMs = Date.now() - startedAt;
-    const reply = String(res.text || '').trim();
-    if (!reply) {
-      throw new Error('API phản hồi rỗng.');
+  let lastErr: any = null;
+  let lastModel = testModels[0];
+
+  for (let mIdx = 0; mIdx < testModels.length; mIdx += 1) {
+    const testModel = testModels[mIdx];
+    lastModel = testModel;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await ai.models.generateContent({
+          model: testModel,
+          contents: 'Reply with OK only.',
+        });
+        const latencyMs = Date.now() - startedAt;
+        const reply = String(res.text || '').trim();
+        if (!reply) {
+          throw new Error('API phản hồi rỗng.');
+        }
+        recordGeminiAccountUsage(id, true, { latencyMs });
+        const updated = listGeminiAccountsPublic().find((a) => a.id === id)!;
+        return {
+          ok: true,
+          account: updated,
+          latencyMs,
+          model: testModel,
+          message: `Kết nối thành công tới ${testModel} (${latencyMs}ms) · Hạn mức khả dụng.`,
+        };
+      } catch (err: any) {
+        lastErr = err;
+        const errLower = String(err?.message || err || '').toLowerCase();
+        const isModelUnavailableErr =
+          errLower.includes('404') ||
+          errLower.includes('not found') ||
+          errLower.includes('not supported') ||
+          errLower.includes('no longer available') ||
+          errLower.includes('không còn có sẵn') ||
+          errLower.includes('new users');
+
+        if (isGeminiTransientOverloadError(err)) {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 1100));
+            continue;
+          }
+          // Try next backup model on 503 spike
+          break;
+        }
+        if (isModelUnavailableErr) {
+          break;
+        }
+        // Auth / Quota / Fatal errors: stop immediately
+        mIdx = testModels.length;
+        break;
+      }
     }
-    recordGeminiAccountUsage(id, true, { latencyMs });
-    const updated = listGeminiAccountsPublic().find((a) => a.id === id)!;
-    return {
-      ok: true,
-      account: updated,
-      latencyMs,
-      model: testModel,
-      message: `Kết nối thành công tới ${testModel} (${latencyMs}ms) · Hạn mức khả dụng.`,
-    };
-  } catch (err: any) {
-    const latencyMs = Date.now() - startedAt;
-    const raw = String(err?.message || err || 'Lỗi kết nối Gemini API');
-    const lower = raw.toLowerCase();
-    let friendly = raw;
-    if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
-      friendly = 'Chạm hạn mức hoặc hết quota (HTTP 429 RESOURCE_EXHAUSTED). Hãy đổi key khác hoặc kiểm tra billing.';
-    } else if (lower.includes('api_key_invalid') || lower.includes('401') || lower.includes('403') || lower.includes('permission_denied')) {
-      friendly = 'API Key không hợp lệ hoặc không có quyền truy cập (401/403).';
-    }
-    recordGeminiAccountUsage(id, false, { latencyMs, errorMsg: friendly });
-    const updated = listGeminiAccountsPublic().find((a) => a.id === id)!;
-    return {
-      ok: false,
-      account: updated,
-      latencyMs,
-      model: testModel,
-      message: friendly,
-    };
   }
+
+  const latencyMs = Date.now() - startedAt;
+  const raw = String(lastErr?.message || lastErr || 'Lỗi kết nối Gemini API');
+  const lower = raw.toLowerCase();
+  let friendly = formatFriendlyGeminiError(lastErr);
+  if (isGeminiTransientOverloadError(lastErr)) {
+    friendly =
+      'Máy chủ Google Gemini đang quá tải tạm thời (503 UNAVAILABLE) trên cả model chính và dự phòng. API Key vẫn hợp lệ — vui lòng đợi vài giây rồi thử kiểm tra lại.';
+  } else if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    friendly = 'Chạm hạn mức hoặc hết quota (HTTP 429 RESOURCE_EXHAUSTED). Hãy đổi key khác hoặc kiểm tra billing.';
+  } else if (lower.includes('api_key_invalid') || lower.includes('401') || lower.includes('403') || lower.includes('permission_denied')) {
+    friendly = 'API Key không hợp lệ hoặc không có quyền truy cập (401/403).';
+  }
+  recordGeminiAccountUsage(id, false, { latencyMs, errorMsg: friendly });
+  const updated = listGeminiAccountsPublic().find((a) => a.id === id)!;
+  return {
+    ok: false,
+    account: updated,
+    latencyMs,
+    model: lastModel,
+    message: friendly,
+  };
 }
 
 export interface CloudSyncGeminiAccountInput {
@@ -930,7 +1178,9 @@ export function syncGeminiAccountsFromCloud(payload: {
     const apiKey = String(item.apiKey || '').trim();
     if (!label || apiKey.length < 16 || apiKey.length > 256) continue;
 
-    const preferredModel = String(item.preferredModel || 'gemini-4-hydrogen').trim().slice(0, 80) || 'gemini-4-hydrogen';
+    const rawPreferred = String(item.preferredModel || 'gemini-3.1-flash-lite').trim().slice(0, 80);
+    const preferredModel =
+      !rawPreferred || rawPreferred === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : rawPreferred;
     const note = typeof item.note === 'string' && item.note.trim() ? item.note.trim().slice(0, 300) : undefined;
     const enabled = typeof item.enabled === 'boolean' ? item.enabled : true;
     const cleanId =

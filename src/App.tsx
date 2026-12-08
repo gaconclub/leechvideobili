@@ -1,7 +1,10 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
+  BATCH_DUB_LANGUAGES,
+  BatchLocalizationConfig,
   CookieSiteId,
   CustomLogoConfig,
+  DEFAULT_BATCH_LOCALIZATION,
   InspectError,
   OutputFormat,
   PerSiteCookies,
@@ -23,6 +26,7 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { UpdatePanel } from './components/UpdatePanel';
 import { CustomLogoModal } from './components/CustomLogoModal';
 import { VideoTransformModal } from './components/VideoTransformModal';
+import { BatchLocalizationModal } from './components/BatchLocalizationModal';
 import { UpdateModal, UpdateStatusInfo } from './components/UpdateModal';
 import { StudioPanel } from './components/StudioPanel';
 import { CommandCenterPanel } from './components/CommandCenterPanel';
@@ -37,6 +41,11 @@ import {
   migrateLegacyCookies,
 } from './utils/cookies';
 import { formatSpeed } from './utils/formatters';
+import {
+  fetchWithNetworkRetry,
+  formatFriendlyFetchError,
+  isTransientNetworkError,
+} from './utils/networkFetch';
 import { APP_VERSION } from './version';
 import { onFirebaseUserChanged } from './lib/firebaseFirestore';
 import { hydrateServerGeminiPoolFromCloud } from './lib/geminiAccountCloudSync';
@@ -97,6 +106,7 @@ export default function App() {
   const [inspectErrors, setInspectErrors] = useState<InspectError[]>([]);
   const [isLogoModalOpen, setIsLogoModalOpen] = useState(false);
   const [isTransformModalOpen, setIsTransformModalOpen] = useState(false);
+  const [isLocalizationModalOpen, setIsLocalizationModalOpen] = useState(false);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusInfo | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
@@ -193,6 +203,33 @@ export default function App() {
     }
   };
 
+  const [batchLocalization, setBatchLocalization] = useState<BatchLocalizationConfig>(() => {
+    try {
+      const raw = localStorage.getItem('bilibatch_localization_config');
+      if (!raw) return DEFAULT_BATCH_LOCALIZATION;
+      return { ...DEFAULT_BATCH_LOCALIZATION, ...JSON.parse(raw) };
+    } catch {
+      return DEFAULT_BATCH_LOCALIZATION;
+    }
+  });
+
+  const batchLocalizationRef = useRef(batchLocalization);
+  batchLocalizationRef.current = batchLocalization;
+
+  const handleSaveBatchLocalization = (cfg: BatchLocalizationConfig) => {
+    setBatchLocalization(cfg);
+    try {
+      localStorage.setItem('bilibatch_localization_config', JSON.stringify(cfg));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleBatchLocalization = () => {
+    const next = { ...batchLocalizationRef.current, enabled: !batchLocalizationRef.current.enabled };
+    handleSaveBatchLocalization(next);
+  };
+
   const dirHandleRef = useRef<any>(null);
   const autoSaveRef = useRef(autoSave);
   autoSaveRef.current = autoSave;
@@ -265,11 +302,13 @@ export default function App() {
             : parsed.targetDuration === 'medium'
             ? 45
             : DEFAULT_STUDIO_CONFIG.targetDurationSec;
-        const migratedAiProvider =
-          (parsed.aiProvider as string) === 'muse'
-            ? 'gemini'
-            : parsed.aiProvider || DEFAULT_STUDIO_CONFIG.aiProvider;
         const isLegacySchema = !parsed.schemaVersion || parsed.schemaVersion < 2;
+        const isPreGeminiDefaultSchema = !parsed.schemaVersion || parsed.schemaVersion < 5;
+        const migratedAiProvider: StudioDefaultConfig['aiProvider'] = isPreGeminiDefaultSchema
+          ? 'gemini'
+          : (parsed.aiProvider as string) === 'muse'
+          ? 'gemini'
+          : parsed.aiProvider || DEFAULT_STUDIO_CONFIG.aiProvider;
         const migratedVisualMode = isLegacySchema
           ? 'muse2api_video'
           : (parsed.visualMode as string) === 'muse_edison'
@@ -282,10 +321,10 @@ export default function App() {
           visualMode: migratedVisualMode,
           targetDurationSec: migratedSec,
         };
-        if (isLegacySchema) {
+        if (isLegacySchema || isPreGeminiDefaultSchema) {
           localStorage.setItem(
             'bilibatch_studio_defaults',
-            JSON.stringify({ ...nextConfig, schemaVersion: 2 })
+            JSON.stringify({ ...nextConfig, schemaVersion: 5 })
           );
         }
         return nextConfig;
@@ -319,7 +358,10 @@ export default function App() {
 
   const fetchCapabilities = useCallback(async () => {
     try {
-      const res = await fetch('/api/config/capabilities');
+      const res = await fetchWithNetworkRetry('/api/config/capabilities', undefined, {
+        retries: 2,
+        baseDelayMs: 800,
+      });
       if (!res.ok) return;
       const data = await parseJsonSafe<ServerCapabilitiesStatus>(res);
       setCapabilities(data);
@@ -359,11 +401,14 @@ export default function App() {
     setIsCheckingUpdate(true);
     setUpdateError('');
     try {
-      const res = await fetch('/api/system/update-status');
+      const res = await fetchWithNetworkRetry('/api/system/update-status', undefined, {
+        retries: 2,
+        baseDelayMs: 900,
+      });
       const data = await parseJsonSafe<UpdateStatusInfo>(res);
       setUpdateStatus(data);
     } catch (err: any) {
-      setUpdateError(err?.message || 'Không thể kiểm tra cập nhật từ máy chủ');
+      setUpdateError(formatFriendlyFetchError(err, 'Không thể kiểm tra cập nhật từ máy chủ'));
     } finally {
       setIsCheckingUpdate(false);
     }
@@ -436,7 +481,7 @@ export default function App() {
       }
     } catch (err: any) {
       setIsApplyingUpdate(false);
-      setUpdateError(err?.message || 'Lỗi khi cập nhật từ GitHub');
+      setUpdateError(formatFriendlyFetchError(err, 'Lỗi khi cập nhật từ GitHub'));
     }
   };
 
@@ -493,7 +538,7 @@ export default function App() {
 
   const handleUpdateStudioDefaults = useCallback((next: StudioDefaultConfig) => {
     setStudioDefaults(next);
-    localStorage.setItem('bilibatch_studio_defaults', JSON.stringify({ ...next, schemaVersion: 2 }));
+    localStorage.setItem('bilibatch_studio_defaults', JSON.stringify({ ...next, schemaVersion: 5 }));
   }, []);
 
   const fetchChunkWithRetry = async (url: string): Promise<ArrayBuffer> => {
@@ -563,7 +608,10 @@ export default function App() {
   };
 
   const fetchJobFileInfo = async (jobId: string) => {
-    const infoRes = await fetch(`/api/bilibili/jobs/${jobId}/file-info`);
+    const infoRes = await fetchWithNetworkRetry(`/api/bilibili/jobs/${jobId}/file-info`, undefined, {
+      retries: 2,
+      baseDelayMs: 900,
+    });
     if (!infoRes.ok) {
       let msg = `Không thể kiểm tra tệp (HTTP ${infoRes.status})`;
       try {
@@ -645,7 +693,7 @@ export default function App() {
         setItems((prev) =>
           prev.map((it) =>
             it.id === item.id
-              ? { ...it, status: 'downloading', progress: 0, error: undefined }
+              ? { ...it, status: 'downloading', progress: 0, stepLabel: undefined, error: undefined }
               : it
           )
         );
@@ -653,28 +701,38 @@ export default function App() {
         let res: Response | null = null;
         const activeLogo = customLogoRef.current;
         const activeTransform = videoTransformRef.current;
+        const activeLocalization = batchLocalizationRef.current;
         for (let attempt = 1; attempt <= 3; attempt += 1) {
-          res = await fetch('/api/bilibili/download', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              platform: item.platform || 'bilibili',
-              sourceUrl: item.sourceUrl,
-              bvid: item.bvid,
-              cid: item.cid,
-              title: item.title,
-              partTitle: item.partTitle,
-              qn: item.selectedQn,
-              format: item.selectedFormat,
-              watermark: item.selectedWatermark,
-              sessdata,
-              ytCookies,
-              customLogo: activeLogo.enabled && activeLogo.dataUrl ? activeLogo : undefined,
-              videoTransform: activeTransform,
-            }),
-          });
-          if (res.status !== 429 || attempt === 3) break;
-          await new Promise((r) => setTimeout(r, 2500 * attempt));
+          try {
+            res = await fetch('/api/bilibili/download', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                platform: item.platform || 'bilibili',
+                sourceUrl: item.sourceUrl,
+                bvid: item.bvid,
+                cid: item.cid,
+                title: item.title,
+                partTitle: item.partTitle,
+                qn: item.selectedQn,
+                format: item.selectedFormat,
+                watermark: item.selectedWatermark,
+                sessdata,
+                ytCookies,
+                customLogo: activeLogo.enabled && activeLogo.dataUrl ? activeLogo : undefined,
+                videoTransform: activeTransform,
+                localization: activeLocalization.enabled ? activeLocalization : undefined,
+              }),
+            });
+            if ((res.status !== 429 && res.status !== 502 && res.status !== 503 && res.status !== 504) || attempt === 3) {
+              break;
+            }
+          } catch (fetchErr) {
+            if (!isTransientNetworkError(fetchErr) || attempt === 3) {
+              throw fetchErr;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 2000 * attempt));
         }
 
         const data = await parseJsonSafe(res!);
@@ -734,6 +792,7 @@ export default function App() {
                     totalBytes: jobData.totalBytes,
                     fileSize: jobData.fileSize,
                     fileName: jobData.fileName || it.fileName,
+                    stepLabel: jobData.stepLabel,
                     error: jobData.error,
                   }
                 : it
@@ -818,7 +877,7 @@ export default function App() {
               ? {
                   ...it,
                   status: 'error',
-                  error: err?.message || 'Lỗi tải xuống',
+                  error: formatFriendlyFetchError(err, 'Lỗi tải xuống'),
                 }
               : it
           )
@@ -1101,33 +1160,46 @@ export default function App() {
 
     if (completedJobIds.length === 0) return;
 
-    const prepRes = await fetch('/api/bilibili/batch-zip/prepare', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jobIds: completedJobIds,
-        folderName: subfolderName.trim() || 'BiliBatch_Downloads',
-      }),
-    });
+    try {
+      const prepRes = await fetchWithNetworkRetry(
+        '/api/bilibili/batch-zip/prepare',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jobIds: completedJobIds,
+            folderName: subfolderName.trim() || 'BiliBatch_Downloads',
+          }),
+        },
+        { retries: 2, baseDelayMs: 1000 }
+      );
 
-    if (!prepRes.ok) return;
-    const prepData = await parseJsonSafe<{ zipId: string; zipName: string; zipSize: number }>(prepRes);
-    const blob = await downloadBlobInChunks(
-      `/api/bilibili/batch-zip/${prepData.zipId}`,
-      prepData.zipSize,
-      'application/zip'
-    );
-    if (!blob) return;
+      if (!prepRes.ok) return;
+      const prepData = await parseJsonSafe<{ zipId: string; zipName: string; zipSize: number }>(prepRes);
+      const blob = await downloadBlobInChunks(
+        `/api/bilibili/batch-zip/${prepData.zipId}`,
+        prepData.zipSize,
+        'application/zip'
+      );
+      if (!blob) return;
 
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = prepData.zipName || `${(subfolderName.trim() || 'BiliBatch_Downloads').replace(/[<>:"/\\|?*]/g, '_')}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    fetch(`/api/bilibili/batch-zip/${prepData.zipId}/cleanup`, { method: 'POST' }).catch(() => {});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = prepData.zipName || `${(subfolderName.trim() || 'BiliBatch_Downloads').replace(/[<>:"/\\|?*]/g, '_')}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      fetch(`/api/bilibili/batch-zip/${prepData.zipId}/cleanup`, { method: 'POST' }).catch(() => {});
+    } catch (err: any) {
+      setInspectErrors([
+        {
+          url: 'ZIP',
+          message: formatFriendlyFetchError(err, 'Không thể nén và tải tệp ZIP lúc này.'),
+        },
+      ]);
+    }
   };
 
   const queuedSourceUrls = useMemo(() => new Set(items.map((it) => it.sourceUrl)), [items]);
@@ -1232,7 +1304,7 @@ export default function App() {
   );
 
   const handleApplyPreset = useCallback(
-    (preset: 'default' | 'bilibili_series' | 'shorts_clean') => {
+    (preset: 'default' | 'bilibili_series' | 'shorts_clean' | 'cn_dub_vi') => {
       if (preset === 'default') {
         setGlobalQn(0);
         setGlobalFormat('mp4');
@@ -1246,6 +1318,18 @@ export default function App() {
         setGlobalFormat('mp4');
         setGlobalWatermark('auto');
         handleSaveVideoTransform({ speed: 1.05, mirror: 'horizontal', zoomPercent: 108 });
+      } else if (preset === 'cn_dub_vi') {
+        setGlobalQn(0);
+        setGlobalFormat('mp4');
+        setGlobalWatermark('auto');
+        handleSaveBatchLocalization({
+          ...batchLocalizationRef.current,
+          enabled: true,
+          removeChineseSub: true,
+          subRemoveMode: 'auto_detect',
+          targetLanguage: 'vi',
+          burnNewSubtitles: true,
+        });
       }
     },
     []
@@ -1452,17 +1536,31 @@ export default function App() {
               <div className="glass-card rounded-2xl p-4 flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                    Xử lý FFmpeg &amp; Logo
+                    Xử lý FFmpeg &amp; Lồng tiếng
                   </div>
-                  <div className="text-xl sm:text-2xl font-extrabold font-display text-slate-900 dark:text-white mt-1">
-                    {customLogo.enabled && customLogo.dataUrl
+                  <div className="text-xl sm:text-2xl font-extrabold font-display text-slate-900 dark:text-white mt-1 truncate">
+                    {batchLocalization.enabled
+                      ? `Dub ${
+                          BATCH_DUB_LANGUAGES.find(
+                            (l) => l.code === batchLocalization.targetLanguage
+                          )?.short || batchLocalization.targetLanguage.toUpperCase()
+                        } + Sub`
+                      : customLogo.enabled && customLogo.dataUrl
                       ? 'Logo + Stream'
                       : transformActive
                       ? 'Biến đổi bật'
                       : 'Auto Clean'}
                   </div>
                   <div className="text-[11px] text-amber-600 dark:text-amber-300 mt-0.5 truncate">
-                    {globalFormat.toUpperCase()} · {videoTransform.speed}x · Zoom {videoTransform.zoomPercent}%
+                    {batchLocalization.enabled
+                      ? `${batchLocalization.removeChineseSub && batchLocalization.subRemoveMode !== 'none' ? 'Xóa sub Trung · ' : ''}Giọng ${
+                          batchLocalization.voiceEngine === 'vieneu'
+                            ? batchLocalization.vieneuVoiceId
+                              ? `VieNeu (${batchLocalization.vieneuVoiceId})`
+                              : 'VieNeu-TTS'
+                            : batchLocalization.voiceName
+                        }`
+                      : `${globalFormat.toUpperCase()} · ${videoTransform.speed}x · Zoom ${videoTransform.zoomPercent}%`}
                   </div>
                 </div>
                 <svg className="w-20 h-10 text-amber-500 dark:text-amber-300 shrink-0" viewBox="0 0 80 40" fill="none">
@@ -1497,6 +1595,7 @@ export default function App() {
                   onPushToStudio={handleOpenDerivativeStudio}
                   customLogo={customLogo}
                   videoTransform={videoTransform}
+                  batchLocalization={batchLocalization}
                 />
               </div>
 
@@ -1513,10 +1612,13 @@ export default function App() {
                   hasItems={items.length > 0}
                   customLogo={customLogo}
                   videoTransform={videoTransform}
+                  batchLocalization={batchLocalization}
                   onOpenLogoModal={() => setIsLogoModalOpen(true)}
                   onToggleCustomLogo={handleToggleCustomLogo}
                   onOpenTransformModal={() => setIsTransformModalOpen(true)}
                   onResetTransform={handleResetTransform}
+                  onOpenLocalizationModal={() => setIsLocalizationModalOpen(true)}
+                  onToggleLocalization={handleToggleBatchLocalization}
                   onApplyPreset={handleApplyPreset}
                   onChangeGlobalQn={setGlobalQn}
                   onChangeGlobalFormat={setGlobalFormat}
@@ -1660,6 +1762,13 @@ export default function App() {
         config={videoTransform}
         onSave={handleSaveVideoTransform}
         onClose={() => setIsTransformModalOpen(false)}
+      />
+
+      <BatchLocalizationModal
+        isOpen={isLocalizationModalOpen}
+        config={batchLocalization}
+        onSave={handleSaveBatchLocalization}
+        onClose={() => setIsLocalizationModalOpen(false)}
       />
 
       <UpdateModal

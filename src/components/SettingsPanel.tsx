@@ -37,6 +37,7 @@ import {
   StudioDefaultConfig,
 } from '../types/bilibili';
 import { COOKIE_SITES, DEFAULT_STUDIO_CONFIG } from '../utils/cookies';
+import { fetchWithNetworkRetry, formatFriendlyFetchError } from '../utils/networkFetch';
 import { VOICE_OPTIONS } from './studio/studioConfig';
 import { GeminiApiSettingsTab } from './GeminiApiSettingsTab';
 import { XingchiApiSettingsTab } from './XingchiApiSettingsTab';
@@ -111,7 +112,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const fetchMuse2Status = async () => {
     setLoadingMuse2(true);
     try {
-      const res = await fetch('/api/muse2api/status');
+      const res = await fetchWithNetworkRetry('/api/muse2api/status', undefined, {
+        retries: 1,
+        baseDelayMs: 700,
+      });
       if (res.ok) {
         const data = await res.json();
         setMuse2Status(data);
@@ -126,7 +130,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const fetchCapabilities = async () => {
     setLoadingCaps(true);
     try {
-      const res = await fetch('/api/config/capabilities');
+      const res = await fetchWithNetworkRetry('/api/config/capabilities', undefined, {
+        retries: 1,
+        baseDelayMs: 700,
+      });
       if (res.ok) {
         const data = (await res.json()) as ServerCapabilitiesStatus;
         setCapabilities(data);
@@ -150,7 +157,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       setVieNeuNotice(data.message || 'Đã sẵn sàng thư viện VieNeu-TTS Offline.');
       await fetchCapabilities();
     } catch (err: any) {
-      setVieNeuNotice(err?.message || 'Lỗi cài đặt VieNeu-TTS Offline.');
+      setVieNeuNotice(formatFriendlyFetchError(err, 'Lỗi cài đặt VieNeu-TTS Offline.'));
     } finally {
       setInstallingVieNeu(false);
     }
@@ -193,11 +200,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setTestingAi(true);
     setAiTestResult(null);
     try {
-      const res = await fetch('/api/config/test-ai', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: studioDefaults.aiProvider }),
-      });
+      const res = await fetchWithNetworkRetry(
+        '/api/config/test-ai',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: studioDefaults.aiProvider }),
+        },
+        { retries: 1, baseDelayMs: 900 }
+      );
       const data = (await res.json()) as { ok?: boolean; message?: string };
       setAiTestResult({
         ok: Boolean(data.ok),
@@ -206,7 +217,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     } catch (err: any) {
       setAiTestResult({
         ok: false,
-        message: err?.message || 'Không thể kết nối tới máy chủ.',
+        message: formatFriendlyFetchError(err, 'Không thể kết nối tới máy chủ.'),
       });
     } finally {
       setTestingAi(false);
@@ -225,11 +236,19 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   }[] = [
     {
       id: 'gemini',
-      title: 'Google Gemini',
-      subtitle: 'Học đa phương tiện + Lồng tiếng AI tiếng Việt',
+      title: 'Google Gemini (Mặc định)',
+      subtitle: 'Học đa phương tiện + Viết kịch bản & Lồng tiếng AI tiếng Việt',
       envVar: 'GEMINI_API_KEY',
       configured: Boolean(capabilities?.aiProviders.gemini.configured),
-      modelName: capabilities?.aiProviders.gemini.model || 'gemini-4-hydrogen',
+      modelName: capabilities?.aiProviders.gemini.model || 'gemini-3.1-flash-lite',
+    },
+    {
+      id: 'local_offline',
+      title: 'AI Local Offline (Ollama)',
+      subtitle: 'Chạy cục bộ trên máy tính — Không giới hạn API, không lỗi 503, không tốn phí',
+      envVar: 'OLLAMA_BASE_URL (127.0.0.1:11434)',
+      configured: Boolean(capabilities?.aiProviders.local_offline?.configured),
+      modelName: capabilities?.aiProviders.local_offline?.model || 'qwen2.5:3b / qwen2.5:7b',
     },
     {
       id: 'openai',
