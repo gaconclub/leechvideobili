@@ -401,7 +401,17 @@ export function formatFriendlyGeminiError(err: any): string {
     if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
       return 'Tài khoản Gemini API đang chạm hạn mức lượt gọi (429). Hãy đợi ít phút hoặc thêm API Key dự phòng trong Cài đặt > Kết nối API Gemini.';
     }
-    return 'API Key Gemini không hợp lệ hoặc không có quyền truy cập (401/403). Vui lòng kiểm tra lại trong Cài đặt > Kết nối API Gemini.';
+    if (lower.includes('leaked')) {
+      return 'API Key Gemini đã bị Google khóa do từng lộ công khai (reported as leaked). Hãy vào Google AI Studio tạo key mới hoàn toàn và cập nhật lại trong Cài đặt > Kết nối API Gemini.';
+    }
+    if (lower.includes('referer') || lower.includes('referrer')) {
+      return 'API Key Gemini bị chặn theo giới hạn Website/HTTP Referer (403). Vào Google Cloud Console > Credentials > đổi Application restrictions sang None.';
+    }
+    if (lower.includes('expired')) {
+      return 'API Key Gemini đã hết hạn (401/403). Hãy tạo API Key mới tại Google AI Studio và cập nhật lại.';
+    }
+    const detail = parsedMsg && parsedMsg !== raw ? ` (${parsedMsg.slice(0, 140)})` : '';
+    return `API Key Gemini không hợp lệ hoặc không có quyền truy cập (401/403)${detail}. Vui lòng kiểm tra lại trong Cài đặt > Kết nối API Gemini.`;
   }
   return parsedMsg;
 }
@@ -1056,7 +1066,7 @@ export async function testGeminiAccountConnection(id: string): Promise<{
   }
 
   const startedAt = Date.now();
-  const testModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+  const testModels = ['gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-4-hydrogen'];
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -1130,8 +1140,16 @@ export async function testGeminiAccountConnection(id: string): Promise<{
       'Máy chủ Google Gemini đang quá tải tạm thời (503 UNAVAILABLE) trên cả model chính và dự phòng. API Key vẫn hợp lệ — vui lòng đợi vài giây rồi thử kiểm tra lại.';
   } else if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
     friendly = 'Chạm hạn mức hoặc hết quota (HTTP 429 RESOURCE_EXHAUSTED). Hãy đổi key khác hoặc kiểm tra billing.';
+  } else if (lower.includes('leaked')) {
+    friendly =
+      'API Key đã bị Google khóa do từng lộ công khai (reported as leaked). Hãy tạo API Key mới tại aistudio.google.com rồi cập nhật lại.';
+  } else if (lower.includes('referer') || lower.includes('referrer')) {
+    friendly =
+      'API Key bị chặn do giới hạn Website/HTTP Referer (403). Hãy đổi Application restrictions sang None trong Google Cloud Console.';
+  } else if (lower.includes('expired')) {
+    friendly = 'API Key đã hết hạn (401/403). Hãy tạo API Key mới tại aistudio.google.com.';
   } else if (lower.includes('api_key_invalid') || lower.includes('401') || lower.includes('403') || lower.includes('permission_denied')) {
-    friendly = 'API Key không hợp lệ hoặc không có quyền truy cập (401/403).';
+    friendly = formatFriendlyGeminiError(lastErr);
   }
   recordGeminiAccountUsage(id, false, { latencyMs, errorMsg: friendly });
   const updated = listGeminiAccountsPublic().find((a) => a.id === id)!;

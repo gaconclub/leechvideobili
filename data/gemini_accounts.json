@@ -5,8 +5,8 @@
   "envDefaultLabel": "Gemini Hệ thống (Mặc định)",
   "envDefaultNote": "Tài khoản mặc định nạp từ cấu hình môi trường máy chủ",
   "envDefaultStatus": "healthy",
-  "envDefaultRequestsCount": 6,
-  "envDefaultSuccessCount": 5,
+  "envDefaultRequestsCount": 8,
+  "envDefaultSuccessCount": 7,
   "envDefaultErrorCount": 1,
   "accounts": [
     {
@@ -15,7 +15,7 @@
       "apiKey": "",
       "enabled": true,
       "isChairman": false,
-      "preferredModel": "gemini-4-hydrogen",
+      "preferredModel": "gemini-3.1-flash-lite",
       "status": "untested",
       "requestsCount": 0,
       "successCount": 0,
@@ -29,7 +29,7 @@
       "apiKey": "",
       "enabled": true,
       "isChairman": false,
-      "preferredModel": "gemini-4-hydrogen",
+      "preferredModel": "gemini-3.1-flash-lite",
       "status": "untested",
       "requestsCount": 0,
       "successCount": 0,
@@ -43,7 +43,7 @@
       "apiKey": "",
       "enabled": true,
       "isChairman": false,
-      "preferredModel": "gemini-4-hydrogen",
+      "preferredModel": "gemini-3.1-flash-lite",
       "status": "untested",
       "requestsCount": 0,
       "successCount": 0,
@@ -53,6 +53,6 @@
     }
   ],
   "envDefaultQuotaStatus": "Khả dụng",
-  "envDefaultLastCheckedAt": 1795798682638,
-  "envDefaultLastLatencyMs": 2405
+  "envDefaultLastCheckedAt": 1796722148710,
+  "envDefaultLastLatencyMs": 4739
 }
