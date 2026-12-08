@@ -831,6 +831,105 @@ export async function chatWithMuse2ApiSpark(
   return text;
 }
 
+const MUSE_SPARK_COOLDOWN_MS = 90_000;
+const museSparkCooldownUntil = new Map<string, number>();
+let museSparkRoundRobinCursor = 0;
+
+export async function chatWithMuse2ApiSparkFailover(
+  messages: { role: 'system' | 'user' | 'assistant'; content: string }[],
+  opts?: {
+    timeoutSec?: number;
+    label?: string;
+    onRotateNotice?: (accountLabel: string, attempt: number, total: number) => void;
+  }
+): Promise<{ text: string; accountId?: string; accountLabel: string }> {
+  let status = await getMuse2ApiStatus(false);
+  if (!status.reachable) {
+    await autoStartLocalMuse2ApiOnServerBoot().catch(() => {});
+    status = await getMuse2ApiStatus(false);
+  }
+
+  if (!status.reachable) {
+    throw new Error(
+      `Không kết nối được tới Muse2API (${status.baseUrl}). Hãy mở Muse2API hoặc kiểm tra mục Cài đặt > Muse2API.`
+    );
+  }
+  if (status.status === 'auth_error') {
+    throw new Error(
+      status.error || 'Muse2API từ chối xác thực (MUSE2API_KEY không khớp). Hãy kiểm tra lại trong Cài đặt > Muse2API.'
+    );
+  }
+
+  const rawAccounts = Array.isArray(status.accounts) ? status.accounts : [];
+  const enabled = rawAccounts.filter((a: any) => a && a.enabled !== false && (a.id || a.account_id));
+  const healthy = enabled.filter((a: any) => {
+    const statusStr = String(a.status || '').toLowerCase();
+    if (a.ok === false) return false;
+    if (
+      statusStr === 'error' ||
+      statusStr === 'expired' ||
+      statusStr === 'auth_error' ||
+      statusStr === 'invalid'
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const pool = (healthy.length > 0 ? healthy : enabled).map((a: any, idx: number) => ({
+    id: String(a.id || a.account_id),
+    label: String(a.label || a.name || a.email || `Muse #${idx + 1}`).trim(),
+  }));
+
+  if (pool.length === 0) {
+    if (status.ready && status.accountsCount > 0) {
+      // Proxy/gateway mode without detailed /admin/accounts list: let server auto-route
+      const text = await chatWithMuse2ApiSpark(messages, opts?.timeoutSec);
+      return { text, accountLabel: 'Muse Auto' };
+    }
+    throw new Error(
+      'Muse2API đang chạy nhưng chưa có tài khoản AI Muse nào hoạt động (0 tài khoản). Hãy nạp Cookie tài khoản Muse trong Cài đặt > Muse2API.'
+    );
+  }
+
+  const startOffset = museSparkRoundRobinCursor % pool.length;
+  museSparkRoundRobinCursor = (museSparkRoundRobinCursor + 1) % pool.length;
+  const rotated = [...pool.slice(startOffset), ...pool.slice(0, startOffset)];
+
+  const now = Date.now();
+  const readyCandidates = rotated.filter((a) => (museSparkCooldownUntil.get(a.id) || 0) <= now);
+  const coolingCandidates = rotated.filter((a) => (museSparkCooldownUntil.get(a.id) || 0) > now);
+  const ordered = readyCandidates.length > 0 ? [...readyCandidates, ...coolingCandidates] : rotated;
+
+  let lastErr: any = null;
+  for (let idx = 0; idx < ordered.length; idx += 1) {
+    const acc = ordered[idx];
+    try {
+      opts?.onRotateNotice?.(acc.label, idx + 1, ordered.length);
+      const text = await chatWithMuse2ApiSpark(messages, opts?.timeoutSec, undefined, acc.id);
+      museSparkCooldownUntil.delete(acc.id);
+      return { text, accountId: acc.id, accountLabel: acc.label };
+    } catch (err: any) {
+      lastErr = err;
+      const msg = String(err?.message || err || '');
+      // Do not loop across accounts if global MUSE2API_KEY auth fails
+      if (/từ chối xác thực \(401\)|MUSE2API_KEY/i.test(msg)) {
+        throw err;
+      }
+      museSparkCooldownUntil.set(acc.id, Date.now() + MUSE_SPARK_COOLDOWN_MS);
+      console.warn(
+        `[Muse2API Spark] Tài khoản "${acc.label}" lỗi${opts?.label ? ` (${opts.label})` : ''}: ${msg.slice(0, 140)} -> chuyển sang tài khoản tiếp theo (${idx + 1}/${ordered.length}).`
+      );
+    }
+  }
+
+  throw new Error(
+    `Tất cả ${ordered.length} tài khoản AI Muse đều gặp lỗi khi dịch: ${String(
+      lastErr?.message || lastErr || 'Không xác định'
+    )}`
+  );
+}
+
 const MUSE_VIDEO_REGION_BLOCK_TTL_MS = 15 * 60 * 1000;
 const museVideoRegionBlockedUntil = new Map<string, number>();
 

@@ -62,7 +62,7 @@ export type BatchAspectFitMode = 'blur_pad' | 'cover';
 
 export type BatchVoiceEngine = 'gemini' | 'vieneu';
 
-export type BatchAiBrainMode = 'gemini' | 'hybrid' | 'local';
+export type BatchAiBrainMode = 'gemini' | 'hybrid' | 'local' | 'muse';
 
 export type LocalWhisperModel = 'small' | 'base' | 'medium';
 

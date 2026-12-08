@@ -99,6 +99,8 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
   const brainBadge =
     batchLocalization.aiBrainMode === 'local'
       ? `Local (${batchLocalization.localOllamaModel || 'qwen2.5:3b'})`
+      : batchLocalization.aiBrainMode === 'muse'
+      ? 'AI Muse'
       : batchLocalization.aiBrainMode === 'hybrid'
       ? 'Hybrid'
       : '';

@@ -17,6 +17,7 @@ import {
   Cpu,
   Cloud,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import {
   BATCH_DUB_LANGUAGES,
@@ -185,6 +186,16 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
   const [localOllamaPulling, setLocalOllamaPulling] = useState(false);
   const [localAiNotice, setLocalAiNotice] = useState('');
   const [localAiError, setLocalAiError] = useState('');
+  const [museStatus, setMuseStatus] = useState<{
+    reachable: boolean;
+    ready: boolean;
+    status: string;
+    baseUrl?: string;
+    accountsCount: number;
+    healthyAccounts: number;
+    error?: string;
+  } | null>(null);
+  const [museLoading, setMuseLoading] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
 
@@ -283,6 +294,34 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
     }
   };
 
+  const fetchMuseStatus = async () => {
+    setMuseLoading(true);
+    try {
+      const res = await fetchWithNetworkRetry('/api/muse2api/status', undefined, {
+        retries: 1,
+        baseDelayMs: 600,
+      });
+      const data = await res.json();
+      if (res.ok && data) {
+        setMuseStatus({
+          reachable: Boolean(data.reachable),
+          ready: Boolean(data.ready),
+          status: String(data.status || 'offline'),
+          baseUrl: data.baseUrl ? String(data.baseUrl) : undefined,
+          accountsCount: Number(data.accountsCount || 0),
+          healthyAccounts: Number(data.healthyAccounts || 0),
+          error: data.error ? String(data.error) : undefined,
+        });
+      } else {
+        setMuseStatus(null);
+      }
+    } catch {
+      setMuseStatus(null);
+    } finally {
+      setMuseLoading(false);
+    }
+  };
+
   const handleInstallLocalPython = async () => {
     setLocalPyInstalling(true);
     setLocalAiError('');
@@ -345,6 +384,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
       setLocalAiError('');
       void fetchVieNeuVoices();
       void fetchLocalAiStatus(merged.localOllamaUrl, false);
+      void fetchMuseStatus();
     } else {
       stopPreviewAudio();
     }
@@ -818,8 +858,8 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
             </div>
           </div>
 
-          {/* 3-mode AI Brain Selector */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {/* 4-mode AI Brain Selector */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {(
               [
                 {
@@ -831,8 +871,14 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                 {
                   id: 'hybrid',
                   title: 'Tự động dự phòng',
-                  desc: 'Ưu tiên Gemini, gặp 503 tự chuyển Local',
+                  desc: 'Ưu tiên Gemini, gặp lỗi/429 tự chuyển Local',
                   icon: ShieldCheck,
+                },
+                {
+                  id: 'muse',
+                  title: 'Whisper/OCR + AI Muse',
+                  desc: 'Whisper/OCR cục bộ · Xoay vòng tài khoản AI Muse (0đ Gemini)',
+                  icon: Sparkles,
                 },
                 {
                   id: 'local',
@@ -859,6 +905,9 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     if (opt.id !== 'gemini' && !localAiStatus) {
                       void fetchLocalAiStatus(draft.localOllamaUrl, false);
                     }
+                    if (opt.id === 'muse' && !museStatus) {
+                      void fetchMuseStatus();
+                    }
                   }}
                   className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
                     active
@@ -876,8 +925,9 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
             })}
           </div>
 
-          {/* Local Offline Configuration Panel (shown for Hybrid & Local modes) */}
+          {/* Local / AI Muse Configuration Panel (shown for Hybrid, Muse & Local modes) */}
           {draft.aiBrainMode !== 'gemini' && (() => {
+            const isMuseMode = draft.aiBrainMode === 'muse';
             const installedModels = localAiStatus?.ollamaModels || [];
             const selectedModel = draft.localOllamaModel || 'qwen2.5:3b';
             const isSelectedModelInstalled = installedModels.some(
@@ -886,13 +936,15 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
             const knownModels = Array.from(
               new Set(['qwen2.5:3b', 'qwen2.5:7b', ...installedModels])
             );
+            const museActiveCount = museStatus?.healthyAccounts || museStatus?.accountsCount || 0;
+            const museReady = Boolean(museStatus?.reachable && (museStatus?.ready || museActiveCount > 0));
 
             return (
               <div className="rounded-xl bg-white/80 dark:bg-[#090d1b] border border-violet-500/25 p-3 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
                     <span className="font-semibold text-slate-800 dark:text-slate-200">
-                      Trạng thái Local (16GB RAM):
+                      {isMuseMode ? 'Trạng thái Whisper & AI Muse:' : 'Trạng thái Local (16GB RAM):'}
                     </span>
                     <span
                       className={
@@ -912,33 +964,56 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     >
                       RapidOCR: {localAiStatus?.rapidOcrInstalled ? 'Sẵn sàng' : 'Chưa cài'}
                     </span>
-                    <span
-                      className={
-                        localAiStatus?.ollamaReachable
-                          ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                          : 'text-rose-600 dark:text-rose-400 font-medium'
-                      }
-                    >
-                      Ollama:{' '}
-                      {localAiStatus?.ollamaReachable
-                        ? `Đang chạy (${installedModels.length} model)`
-                        : 'Chưa kết nối'}
-                    </span>
+                    {isMuseMode ? (
+                      <span
+                        className={
+                          museReady
+                            ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                            : 'text-rose-600 dark:text-rose-400 font-medium'
+                        }
+                      >
+                        AI Muse:{' '}
+                        {museReady
+                          ? `Sẵn sàng (${museActiveCount} tài khoản)`
+                          : museStatus?.reachable
+                          ? 'Chưa có tài khoản Muse'
+                          : 'Chưa kết nối Muse2API'}
+                      </span>
+                    ) : (
+                      <span
+                        className={
+                          localAiStatus?.ollamaReachable
+                            ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                            : 'text-rose-600 dark:text-rose-400 font-medium'
+                        }
+                      >
+                        Ollama:{' '}
+                        {localAiStatus?.ollamaReachable
+                          ? `Đang chạy (${installedModels.length} model)`
+                          : 'Chưa kết nối'}
+                      </span>
+                    )}
                   </div>
 
                   <button
                     type="button"
-                    disabled={localAiLoading}
-                    onClick={() => void fetchLocalAiStatus(draft.localOllamaUrl, true)}
+                    disabled={localAiLoading || museLoading}
+                    onClick={() => {
+                      void fetchLocalAiStatus(draft.localOllamaUrl, true);
+                      if (isMuseMode) void fetchMuseStatus();
+                    }}
                     className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-600 dark:text-cyan-300 hover:underline cursor-pointer disabled:opacity-50"
                   >
-                    <RefreshCw className={`w-3 h-3 ${localAiLoading ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`w-3 h-3 ${localAiLoading || museLoading ? 'animate-spin' : ''}`} />
                     <span>Kiểm tra lại</span>
                   </button>
                 </div>
 
-                {/* Setup action buttons if missing Python packages or Ollama model */}
-                {(!localAiStatus?.fasterWhisperInstalled || !localAiStatus?.rapidOcrInstalled || !localAiStatus?.ollamaReachable || !isSelectedModelInstalled) && (
+                {/* Setup action buttons if missing Python packages or Ollama/Muse readiness */}
+                {(!localAiStatus?.fasterWhisperInstalled ||
+                  !localAiStatus?.rapidOcrInstalled ||
+                  (!isMuseMode && (!localAiStatus?.ollamaReachable || !isSelectedModelInstalled)) ||
+                  (isMuseMode && !museReady)) && (
                   <div className="flex flex-wrap items-center gap-2">
                     {(!localAiStatus?.fasterWhisperInstalled || !localAiStatus?.rapidOcrInstalled) && (
                       <button
@@ -960,7 +1035,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                       </button>
                     )}
 
-                    {localAiStatus?.ollamaReachable && !isSelectedModelInstalled && (
+                    {!isMuseMode && localAiStatus?.ollamaReachable && !isSelectedModelInstalled && (
                       <button
                         type="button"
                         disabled={localOllamaPulling}
@@ -980,13 +1055,20 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                       </button>
                     )}
 
-                    {!localAiStatus?.ollamaReachable && (
+                    {!isMuseMode && !localAiStatus?.ollamaReachable && (
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
                         Chưa thấy Ollama chạy tại máy tính — hãy cài/mở Ollama rồi chạy{' '}
                         <code className="font-mono text-violet-600 dark:text-violet-300">
                           ollama pull {selectedModel}
                         </code>
                         .
+                      </span>
+                    )}
+
+                    {isMuseMode && !museReady && (
+                      <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                        {museStatus?.error ||
+                          'Vào mục Cài đặt > Muse2API để khởi chạy dịch vụ và nạp Cookie các tài khoản AI Muse (hệ thống tự xoay vòng đều khi dịch).'}
                       </span>
                     )}
                   </div>
@@ -999,33 +1081,35 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   <p className="text-[11px] text-rose-600 dark:text-rose-300">{localAiError}</p>
                 )}
 
-                {/* Local Model & Pipeline Settings */}
+                {/* Whisper, OCR & Optional Ollama Settings */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                      Model dịch ngữ cảnh (Ollama)
-                    </label>
-                    <select
-                      value={selectedModel}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, localOllamaModel: e.target.value }))
-                      }
-                      className={`${fieldClass} cursor-pointer`}
-                    >
-                      {knownModels.map((m) => (
-                        <option key={m} value={m}>
-                          {m === 'qwen2.5:3b'
-                            ? 'qwen2.5:3b · Nhẹ ~2.2GB RAM (Khuyên dùng 16GB)'
-                            : m === 'qwen2.5:7b'
-                            ? 'qwen2.5:7b · Dịch sâu ~4.8GB RAM'
-                            : m}
-                          {installedModels.some((im) => im.toLowerCase().startsWith(m.toLowerCase()))
-                            ? ' ✓'
-                            : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  {!isMuseMode && (
+                    <div>
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                        Model dịch ngữ cảnh (Ollama)
+                      </label>
+                      <select
+                        value={selectedModel}
+                        onChange={(e) =>
+                          setDraft((prev) => ({ ...prev, localOllamaModel: e.target.value }))
+                        }
+                        className={`${fieldClass} cursor-pointer`}
+                      >
+                        {knownModels.map((m) => (
+                          <option key={m} value={m}>
+                            {m === 'qwen2.5:3b'
+                              ? 'qwen2.5:3b · Nhẹ ~2.2GB RAM (Khuyên dùng 16GB)'
+                              : m === 'qwen2.5:7b'
+                              ? 'qwen2.5:7b · Dịch sâu ~4.8GB RAM'
+                              : m}
+                            {installedModels.some((im) => im.toLowerCase().startsWith(m.toLowerCase()))
+                              ? ' ✓'
+                              : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
@@ -1069,20 +1153,22 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     </select>
                   </div>
 
-                  <div>
-                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                      Địa chỉ Ollama (khóa ngữ cảnh num_ctx: {draft.localNumCtx})
-                    </label>
-                    <input
-                      type="text"
-                      value={draft.localOllamaUrl}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, localOllamaUrl: e.target.value }))
-                      }
-                      placeholder="http://127.0.0.1:11434"
-                      className={`${fieldClass} font-mono`}
-                    />
-                  </div>
+                  {!isMuseMode && (
+                    <div>
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                        Địa chỉ Ollama (khóa ngữ cảnh num_ctx: {draft.localNumCtx})
+                      </label>
+                      <input
+                        type="text"
+                        value={draft.localOllamaUrl}
+                        onChange={(e) =>
+                          setDraft((prev) => ({ ...prev, localOllamaUrl: e.target.value }))
+                        }
+                        placeholder="http://127.0.0.1:11434"
+                        className={`${fieldClass} font-mono`}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {draft.aiBrainMode === 'local' && draft.voiceEngine !== 'vieneu' && (
@@ -1102,6 +1188,27 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                       className="font-bold underline cursor-pointer whitespace-nowrap"
                     >
                       Bật trọn bộ 100% Offline
+                    </button>
+                  </div>
+                )}
+
+                {isMuseMode && draft.voiceEngine !== 'vieneu' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                    <span>
+                      Đang dùng giọng đọc Gemini AI — chuyển sang VieNeu-TTS để toàn bộ nhận dạng, dịch thuật và lồng tiếng dùng 0đ quota Gemini.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          voiceEngine: 'vieneu',
+                          targetLanguage: 'vi',
+                        }))
+                      }
+                      className="font-bold underline cursor-pointer whitespace-nowrap"
+                    >
+                      Dùng trọn bộ 0đ Gemini
                     </button>
                   </div>
                 )}
