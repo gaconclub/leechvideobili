@@ -12,6 +12,8 @@ import {
   Clapperboard,
 } from 'lucide-react';
 import {
+  BATCH_DUB_LANGUAGES,
+  BatchLocalizationConfig,
   CustomLogoConfig,
   OUTPUT_FORMATS,
   OutputFormat,
@@ -51,6 +53,7 @@ interface QueueTableProps {
   onPushToStudio?: (videos: TrendingVideoItem[], query?: string) => void;
   customLogo?: CustomLogoConfig;
   videoTransform?: VideoTransformConfig;
+  batchLocalization?: BatchLocalizationConfig;
 }
 
 const ThumbnailImage: React.FC<{ pic: string; title: string }> = ({ pic, title }) => {
@@ -110,6 +113,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
   onPushToStudio,
   customLogo,
   videoTransform,
+  batchLocalization,
 }) => {
   const [filter, setFilter] = useState<'all' | 'pending' | 'completed' | 'error'>('all');
   const [sortBy, setSortBy] = useState<'default' | 'newest' | 'views'>('default');
@@ -546,6 +550,26 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                           + Logo riêng
                         </div>
                       )}
+                    {batchLocalization?.enabled &&
+                      item.selectedFormat !== 'mp3' &&
+                      item.selectedFormat !== 'm4a' && (() => {
+                        const langShort =
+                          BATCH_DUB_LANGUAGES.find(
+                            (l) => l.code === batchLocalization.targetLanguage
+                          )?.short || batchLocalization.targetLanguage.toUpperCase();
+                        const ratioTag =
+                          batchLocalization.aspectRatio && batchLocalization.aspectRatio !== 'original'
+                            ? ` · ${batchLocalization.aspectRatio}`
+                            : '';
+                        return (
+                          <div
+                            className="mt-1 text-[10px] text-emerald-700 dark:text-emerald-300 font-semibold truncate"
+                            title={`Xóa sub Trung & lồng tiếng ${langShort}${ratioTag} (${batchLocalization.voiceName})`}
+                          >
+                            + {batchLocalization.removeChineseSub && batchLocalization.subRemoveMode !== 'none' ? 'Xóa sub · ' : ''}Lồng tiếng {langShort}{ratioTag}
+                          </div>
+                        );
+                      })()}
                     {videoTransform &&
                       (() => {
                         const isAudio =
@@ -583,12 +607,17 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                     )}
 
                     {(item.status === 'downloading' || item.status === 'processing') && (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
-                          <span className="text-cyan-700 dark:text-cyan-300 font-sans font-semibold">
-                            {item.status === 'processing' ? 'FFmpeg' : 'Đang tải'}
+                      <div className="space-y-1 max-w-[165px]">
+                        <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono tabular-nums">
+                          <span
+                            className="text-cyan-700 dark:text-cyan-300 font-sans font-semibold truncate"
+                            title={item.stepLabel || (item.status === 'processing' ? 'FFmpeg' : 'Đang tải')}
+                          >
+                            {item.status === 'processing'
+                              ? item.stepLabel || 'FFmpeg'
+                              : 'Đang tải'}
                           </span>
-                          <span className="text-cyan-700 dark:text-cyan-300 font-semibold">
+                          <span className="text-cyan-700 dark:text-cyan-300 font-semibold shrink-0">
                             {item.progress}%
                             {item.speedBytesPerSec ? ` · ${formatSpeed(item.speedBytesPerSec)}` : ''}
                           </span>

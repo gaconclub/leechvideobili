@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <title>Google Flow Auto-Bridge</title>
   <style>
-    body { width: 364px; margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif; background: #0a0f1e; color: #e2e8f0; font-size: 12px; }
+    body { width: 370px; margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif; background: #0a0f1e; color: #e2e8f0; font-size: 12px; }
     h1 { margin: 0 0 8px; font-size: 14px; color: #22d3ee; display: flex; justify-content: space-between; align-items: center; }
     .badge { font-size: 10px; padding: 2px 7px; border-radius: 6px; font-weight: 700; }
     .on { background: rgba(16,185,129,0.2); color: #34d399; border: 1px solid rgba(16,185,129,0.45); }
@@ -16,20 +16,22 @@
     .row { display: flex; gap: 6px; margin-top: 8px; }
     button { flex: 1; padding: 8px 10px; border-radius: 8px; border: none; font-weight: 700; font-size: 11px; cursor: pointer; }
     .primary { background: #0891b2; color: white; }
+    .indigo { background: #4f46e5; color: white; }
     .emerald { background: #059669; color: white; }
+    .amber { background: rgba(245,158,11,0.2); color: #fde68a; border: 1px solid rgba(245,158,11,0.45); }
     .secondary { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
     .status { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: #111827; border: 1px solid #1e293b; font-size: 11px; line-height: 1.45; white-space: pre-line; word-break: break-word; }
-    .chk { display: flex; align-items: center; gap: 6px; margin-top: 10px; cursor: pointer; }
+    .chk { display: flex; align-items: center; gap: 6px; margin-top: 8px; cursor: pointer; }
   </style>
 </head>
 <body>
   <h1>
-    <span>Flow Auto-Bridge v1.4.0</span>
+    <span>Flow Auto-Bridge v2.2.3</span>
     <span id="connBadge" class="badge off">Đang kiểm tra</span>
   </h1>
   <div id="staleWarn" class="warn">
-    <div>Phát hiện Service Worker đang giữ bản cũ. Hãy bấm nút dưới để nạp bản v1.4.0 ngay:</div>
-    <button id="reloadExtBtn" type="button">Nạp lại tiện ích v1.4.0 ngay</button>
+    <div>Phát hiện Service Worker đang giữ bản cũ. Hãy bấm nút dưới để nạp bản v2.2.3 ngay:</div>
+    <button id="reloadExtBtn" type="button">Nạp lại tiện ích v2.2.3 ngay</button>
   </div>
   <label>Địa chỉ App (Trung Tâm Điều Phối AI)</label>
   <input id="appUrl" type="text" placeholder="http://127.0.0.1:3000 hoặc https://..." />
@@ -37,15 +39,25 @@
   <input id="token" type="text" placeholder="fb_..." />
   <label class="chk">
     <input id="autoRun" type="checkbox" checked />
-    <span>Tự động nhận &amp; chạy tác vụ Google Flow (Ảnh + Video)</span>
+    <span>Tự động nhận &amp; nối dây chuyền Ảnh → Video trên Google Flow</span>
+  </label>
+  <label class="chk">
+    <input id="silentMode" type="checkbox" checked />
+    <span>Chạy ngầm không nhảy tab (giữ nguyên tab đang làm việc)</span>
   </label>
   <div class="row">
     <button id="saveBtn" class="primary">Lưu &amp; Kết nối</button>
     <button id="openFlowBtn" class="secondary">Mở Google Flow</button>
   </div>
   <div class="row">
+    <button id="silentWinBtn" class="indigo">Mở / Tách cửa sổ Flow riêng (thu nhỏ)</button>
+  </div>
+  <div class="row">
     <button id="pinTabBtn" class="secondary">Gắn tab hiện tại làm Flow</button>
     <button id="runNowBtn" class="emerald">Chạy ngay</button>
+  </div>
+  <div class="row">
+    <button id="resetJobBtn" class="amber">Reset tác vụ kẹt &amp; quét lại</button>
   </div>
   <div id="statusBox" class="status">Đang kết nối tới App...</div>
   <script src="config.js"></script>

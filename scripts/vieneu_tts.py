@@ -77,18 +77,21 @@ def _select_voice(tts, requested_voice: str | None) -> str | None:
 def _init_tts(mode: str, precision: str = "fp32"):
     from vieneu import Vieneu
 
-    chosen = mode.strip().lower() if mode else "v3nano"
-    if chosen == "auto":
-        chosen = "v3nano"
+    chosen = mode.strip().lower() if mode else "v3turbo"
+    if chosen in ("auto", "standard", "default", "turbo"):
+        chosen = "v3turbo"
 
     if chosen == "v3turbo":
-        return Vieneu(mode="v3turbo", backend="auto", precision=precision), "v3turbo"
+        try:
+            return Vieneu(mode="v3turbo", backend="auto", precision=precision), "v3turbo"
+        except Exception:
+            return Vieneu(mode="v3turbo", backend="onnx", precision=precision), "v3turbo"
     return Vieneu(mode="v3nano"), "v3nano"
 
 
 def main():
     parser = argparse.ArgumentParser(description="VieNeu-TTS offline runner")
-    parser.add_argument("--mode", default="v3nano", help="v3nano | v3turbo | auto")
+    parser.add_argument("--mode", default="v3turbo", help="v3turbo (23+ voices, 48kHz) | v3nano | auto")
     parser.add_argument("--precision", default="fp32", help="fp32 | int8 (for v3turbo ONNX)")
     parser.add_argument("--list-voices", action="store_true", help="List available preset voices as JSON")
     parser.add_argument("--warmup", action="store_true", help="Pre-download and warm up offline model")
@@ -101,8 +104,8 @@ def main():
     try:
         tts, active_mode = _init_tts(args.mode, args.precision)
     except Exception as exc:
-        # Fallback between v3turbo and v3nano if one fails
-        fallback_mode = "v3turbo" if args.mode in ("v3nano", "auto") else "v3nano"
+        # Fallback between v3turbo and v3nano only if primary initialization fails
+        fallback_mode = "v3nano" if args.mode in ("v3turbo", "auto", "standard", "default") else "v3turbo"
         try:
             tts, active_mode = _init_tts(fallback_mode, args.precision)
         except Exception as exc2:

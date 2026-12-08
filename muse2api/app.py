@@ -917,10 +917,14 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 raise MuseGenerationError("任务总等待时限已到，停止重试")
             if attempt > 0:
                 err_txt = str(last_exc or "")
-                if err_txt and (
+                err_low = err_txt.lower()
+                is_region_or_quota_block = any(
+                    k in err_low
+                    for k in ("403", "khu vực", "region", "地区", "不支持", "额度不足", "quota", "forbidden")
+                )
+                if err_txt and not is_region_or_quota_block and (
                     "未产出媒体附件，仅返回了文本回复" in err_txt
                     or "模型未生成媒体，仅返回文本" in err_txt
-                    or "账号额度不足" in err_txt
                 ):
                     break
                 old_id = cur_acc["id"] if cur_acc else None

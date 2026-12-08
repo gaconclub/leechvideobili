@@ -60,7 +60,10 @@ import {
   DerivativeVoiceMode,
   ExpandedCreativeIdeaItem,
   LearnedVideoStyle,
+  MotionPreservationMode,
   OfflineTtsVoiceOption,
+  ReferenceMotionTimeline,
+  ReferenceVideoAnalysisMode,
   ServerCapabilitiesStatus,
   StudioCharacterRef,
   StudioCreationMode,
@@ -110,6 +113,13 @@ import {
   replaceLocalCharacterLibrary,
   upsertLocalCharacter,
 } from '../lib/characterLibraryDb';
+import {
+  deleteLocalLearnedStyle,
+  loadLocalLearnedStyles,
+  mergeLearnedStyles,
+  replaceLocalLearnedStyles,
+  upsertLocalLearnedStyle,
+} from '../lib/learnedStyleDb';
 
 export interface StudioUploadedSourceItem {
   videoItem: TrendingVideoItem & {
@@ -199,6 +209,13 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
   const [watchVideoError, setWatchVideoError] = useState('');
   const [watchVideoSuccess, setWatchVideoSuccess] = useState('');
   const [watchedSceneHighlights, setWatchedSceneHighlights] = useState<string[]>([]);
+  const [referenceAnalysisMode, setReferenceAnalysisMode] =
+    useState<ReferenceVideoAnalysisMode>('detailed_description');
+  const [motionPreservationMode, setMotionPreservationMode] =
+    useState<MotionPreservationMode>('preserve_100');
+  const [referenceMotionTimeline, setReferenceMotionTimeline] =
+    useState<ReferenceMotionTimeline | null>(null);
+  const [showMotionTimelineDetails, setShowMotionTimelineDetails] = useState(false);
 
   // Inline Project Library Drawer for Derivative Reference Videos
   const [libraryItems, setLibraryItems] = useState<StudioLibraryVideoItem[]>([]);
@@ -266,9 +283,21 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
 
   // Script & Production Config
   const [aiProvider, setAiProvider] = useState<AiProviderId>(
-    (studioDefaults.aiProvider as string) === 'muse' ? 'gemini' : studioDefaults.aiProvider || 'gemini'
+    (studioDefaults.aiProvider as string) === 'muse'
+      ? 'gemini'
+      : studioDefaults.aiProvider || 'gemini'
   );
-  const [useProModel, setUseProModel] = useState(false);
+  useEffect(() => {
+    const nextProvider: AiProviderId =
+      (studioDefaults.aiProvider as string) === 'muse'
+        ? 'gemini'
+        : studioDefaults.aiProvider || 'gemini';
+    setAiProvider(nextProvider);
+  }, [studioDefaults.aiProvider]);
+  const [geminiModel, setGeminiModel] = useState<'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon'>(
+    'gemini-3.1-flash-lite'
+  );
+  const useProModel = geminiModel === 'gemini-4-carbon';
   const [outputLanguage, setOutputLanguage] = useState<DerivativeOutputLanguage>('vi');
   const [videoStyle, setVideoStyle] = useState<StudioVideoStyle>('cinematic');
   const [customStylePrompt, setCustomStylePrompt] = useState('');
@@ -535,12 +564,30 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
     } catch {
       // ignore
     }
+    let localLearnedStyles: LearnedVideoStyle[] = [];
+    try {
+      localLearnedStyles = await loadLocalLearnedStyles();
+      if (localLearnedStyles.length > 0) {
+        setLearnedStyles(localLearnedStyles);
+      }
+    } catch {
+      // ignore IndexedDB error
+    }
     try {
       const sr = await fetch('/api/studio/learned-styles');
       if (sr.ok) {
         const sData = await parseJsonSafe<{ styles?: LearnedVideoStyle[] }>(sr);
-        if (Array.isArray(sData.styles)) {
-          setLearnedStyles(sData.styles);
+        const serverStyles = Array.isArray(sData.styles) ? sData.styles : [];
+        const { merged, missingOnServer } = mergeLearnedStyles(serverStyles, localLearnedStyles);
+        setLearnedStyles(merged);
+        void replaceLocalLearnedStyles(merged).catch(() => {});
+        // Push any browser-saved styles back to server disk if container restarted
+        for (const st of missingOnServer) {
+          void fetch('/api/studio/learned-styles', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(st),
+          }).catch(() => {});
         }
       }
     } catch {
@@ -703,33 +750,93 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
   };
 
   const handleDeleteLearnedStyle = async (styleId: string) => {
+    const cleanId = String(styleId || '').trim();
+    if (!cleanId) return;
+
+    await deleteLocalLearnedStyle(cleanId).catch(() => {});
+
+    let serverList: LearnedVideoStyle[] | null = null;
     try {
-      const res = await fetch(`/api/studio/learned-styles/${encodeURIComponent(styleId)}`, {
+      const res = await fetch(`/api/studio/learned-styles/${encodeURIComponent(cleanId)}`, {
         method: 'DELETE',
       });
-      if (!res.ok) return;
-      const data = await parseJsonSafe<{ styles?: LearnedVideoStyle[] }>(res);
-      const nextList = Array.isArray(data.styles)
-        ? data.styles
-        : learnedStyles.filter((s) => s.id !== styleId);
-      setLearnedStyles(nextList);
-      const targetKey = `learned:${styleId}`;
-      if (videoStyle === targetKey) {
-        setVideoStyle('cinematic');
-      }
-      if (blueprint && blueprint.videoStyle === targetKey) {
-        setBlueprint({ ...blueprint, videoStyle: 'cinematic' });
+      if (res.ok) {
+        const data = await parseJsonSafe<{ styles?: LearnedVideoStyle[] }>(res);
+        if (Array.isArray(data.styles)) {
+          serverList = data.styles.filter((s) => s.id !== cleanId);
+        }
       }
     } catch {
-      // ignore
+      // Fall back to local deletion when server is temporarily unreachable
+    }
+
+    const nextList = serverList
+      ? mergeLearnedStyles(
+          serverList,
+          learnedStyles.filter((s) => s.id !== cleanId)
+        ).merged.filter((s) => s.id !== cleanId)
+      : learnedStyles.filter((s) => s.id !== cleanId);
+
+    setLearnedStyles(nextList);
+    await replaceLocalLearnedStyles(nextList).catch(() => {});
+
+    const targetKey = `learned:${cleanId}`;
+    if (videoStyle === targetKey) {
+      setVideoStyle('cinematic');
+    }
+    if (blueprint && blueprint.videoStyle === targetKey) {
+      setBlueprint({ ...blueprint, videoStyle: 'cinematic' });
     }
   };
 
-  const handleStyleLearned = (newStyle: LearnedVideoStyle, allStyles: LearnedVideoStyle[]) => {
-    setLearnedStyles(allStyles);
-    const nextStyleKey = `learned:${newStyle.id}` as StudioVideoStyle;
+  const handleSaveLearnedStyle = async (styleToSave: LearnedVideoStyle) => {
+    const normalizedStyle: LearnedVideoStyle = {
+      ...styleToSave,
+      name: styleToSave.name.trim() || 'Phong cách đã học',
+      createdAt: Number(styleToSave.createdAt) || Date.now(),
+    };
+
+    await upsertLocalLearnedStyle(normalizedStyle).catch(() => {});
+
+    let savedRecord = normalizedStyle;
+    let nextList = [
+      normalizedStyle,
+      ...learnedStyles.filter((s) => s.id !== normalizedStyle.id),
+    ];
+
+    try {
+      const res = await fetch('/api/studio/learned-styles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ style: normalizedStyle }),
+      });
+      if (res.ok) {
+        const data = await parseJsonSafe<{
+          style?: LearnedVideoStyle;
+          styles?: LearnedVideoStyle[];
+        }>(res);
+        if (data.style) {
+          savedRecord = data.style;
+        }
+        if (Array.isArray(data.styles)) {
+          nextList = mergeLearnedStyles(data.styles, nextList).merged;
+        } else {
+          nextList = [
+            savedRecord,
+            ...learnedStyles.filter((s) => s.id !== savedRecord.id),
+          ];
+        }
+      }
+    } catch {
+      // Keep local IndexedDB/localStorage copy even if server sync fails temporarily
+    }
+
+    setLearnedStyles(nextList);
+    await replaceLocalLearnedStyles(nextList).catch(() => {});
+
+    const nextStyleKey = `learned:${savedRecord.id}` as StudioVideoStyle;
     setVideoStyle(nextStyleKey);
-    const learnedTone = newStyle.visualToneVi || newStyle.promptDirective;
+    const learnedTone = savedRecord.visualToneVi || savedRecord.promptDirective;
     if (learnedTone) {
       setVisualStyleBibleDraft(learnedTone);
     }
@@ -1585,6 +1692,8 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
         detailedPrompt?: string;
         suggestedSetting?: string;
         sceneHighlights?: string[];
+        analysisMode?: ReferenceVideoAnalysisMode;
+        motionTimeline?: ReferenceMotionTimeline;
         watchedVideoCount?: number;
         usedProvider?: string;
         usedModel?: string;
@@ -1594,12 +1703,23 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           videos: sources,
+          analysisMode: referenceAnalysisMode,
           outputLanguage,
           videoStyle,
           customStylePrompt: customStylePrompt.trim(),
           characterSummary: charSummary,
+          characterRefsMeta: syncedChars.map((c) => ({
+            id: c.id,
+            name: c.name,
+            description: c.description,
+            ageGroup: c.ageGroup,
+            gender: c.gender,
+            voiceId: c.voiceId,
+            syncProfile: c.syncProfile,
+          })),
           allowFreeCostumeChange,
           aiProvider,
+          geminiModel: aiProvider === 'gemini' ? geminiModel : undefined,
           useProModel: aiProvider === 'gemini' && useProModel,
         }),
       });
@@ -1614,11 +1734,18 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
         setSettingBibleDraft(data.suggestedSetting.trim());
       }
       setWatchedSceneHighlights(Array.isArray(data.sceneHighlights) ? data.sceneHighlights : []);
+      if (referenceAnalysisMode === 'motion_copy' && data.motionTimeline?.scenes?.length) {
+        setReferenceMotionTimeline(data.motionTimeline);
+      } else {
+        setReferenceMotionTimeline(null);
+      }
       setExpandedIdeas([]);
       setExpandedIdeaPrompt('');
       setEditingIdeaId(null);
       setWatchVideoSuccess(
-        `AI đã xem ${data.watchedVideoCount || sources.length} video tham chiếu và viết prompt mô tả chi tiết đưa vào "Tóm tắt ý tưởng ban đầu". Bạn có thể chỉnh sửa hoặc bấm "Dùng AI triển khai ý tưởng" ngay bên dưới.`
+        referenceAnalysisMode === 'motion_copy' && data.motionTimeline?.scenes?.length
+          ? `AI đã quét toàn bộ ${Math.round(data.motionTimeline.totalDurationSec)}s video tham chiếu, trích xuất ${data.motionTimeline.scenes.length} phân cảnh chuyển động có cấu trúc (${data.motionTimeline.characters.length} nhân vật) và khóa dữ liệu chuyển động. Hãy chọn chế độ bảo toàn (100% hoặc 80/20) ở bước Dùng AI triển khai ý tưởng bên dưới.`
+          : `AI đã xem ${data.watchedVideoCount || sources.length} video tham chiếu và viết prompt mô tả chi tiết đưa vào "Tóm tắt ý tưởng ban đầu". Bạn có thể chỉnh sửa hoặc bấm "Dùng AI triển khai ý tưởng" ngay bên dưới.`
       );
     } catch (err: any) {
       setWatchVideoError(err?.message || 'AI chưa thể xem và phân tích video tham chiếu lúc này.');
@@ -1689,7 +1816,17 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
             syncProfile: c.syncProfile,
           })),
           allowFreeCostumeChange,
+          ...(studioMode === 'derivative' && referenceAnalysisMode === 'motion_copy'
+            ? {
+                referenceAnalysisMode: 'motion_copy',
+                motionPreservationMode,
+                motionTimeline: referenceMotionTimeline,
+              }
+            : {
+                referenceAnalysisMode: 'detailed_description',
+              }),
           aiProvider,
+          geminiModel: aiProvider === 'gemini' ? geminiModel : undefined,
           useProModel: aiProvider === 'gemini' && useProModel,
         }),
       });
@@ -1859,6 +1996,7 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
           desiredSceneCount: desiredSceneCount === 'auto' ? undefined : desiredSceneCount,
           targetVideoEngine: resolvedTargetVideoEngine,
           outputLanguage,
+          geminiModel: aiProvider === 'gemini' ? geminiModel : undefined,
           useProModel: aiProvider === 'gemini' && useProModel,
           characterSummary: charSummary,
           characterRefsMeta: syncedChars.map((c) => ({
@@ -1891,6 +2029,15 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
             : {}),
           customInstruction: customInstruction.trim(),
           enableVoiceover: voiceMode !== 'none',
+          ...(studioMode === 'derivative' && referenceAnalysisMode === 'motion_copy'
+            ? {
+                referenceAnalysisMode: 'motion_copy',
+                motionPreservationMode,
+                motionTimeline: referenceMotionTimeline,
+              }
+            : {
+                referenceAnalysisMode: 'detailed_description',
+              }),
           aiProvider,
         }),
       }, undefined, 0);
@@ -2433,6 +2580,9 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
             cameraMovement: sc.cameraMovement || '',
             cameraEquipment: sc.cameraEquipment || '',
             lighting: sc.lighting || '',
+            shotStyle: sc.shotStyle || '',
+            continuityNote: sc.continuityNote || '',
+            videoTimeline: sc.videoTimeline || '',
             sceneEndState: sc.sceneEndState || '',
             imagePrompt: sc.imagePrompt || '',
             videoPrompt: sc.videoPrompt || '',
@@ -3433,8 +3583,95 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
   );
 
   // Shared AI Idea Expansion + Per-Idea Direct Script Prompt block (used in BOTH Sáng tạo từ ý tưởng & Phái sinh từ video)
+  const isMotionCopyControlVisible =
+    studioMode === 'derivative' && referenceAnalysisMode === 'motion_copy';
+
   const ideaExpansionAndListBlock = (
     <div className="space-y-3">
+      {isMotionCopyControlVisible && (
+        <div className="rounded-xl border border-indigo-400/40 bg-indigo-500/8 dark:bg-indigo-500/12 p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-300 shrink-0" />
+              <span className="text-xs font-bold text-slate-900 dark:text-white">
+                Giữ nguyên hành động của nhân vật trong video gốc
+              </span>
+            </div>
+            {referenceMotionTimeline?.scenes?.length ? (
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-400/35">
+                Đã khóa timeline: {referenceMotionTimeline.scenes.length} phân cảnh · {referenceMotionTimeline.characters.length} nhân vật ({Math.round(referenceMotionTimeline.totalDurationSec)}s)
+              </span>
+            ) : (
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-400/35">
+                Hãy bấm &ldquo;AI phân tích &amp; sao chép chuyển động&rdquo; ở trên để khóa timeline gốc
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMotionPreservationMode('preserve_100')}
+              className={`text-left p-2.5 rounded-xl border transition cursor-pointer space-y-1 ${
+                motionPreservationMode === 'preserve_100'
+                  ? 'border-indigo-500 bg-indigo-500/15 dark:bg-indigo-500/20 shadow-xs'
+                  : 'border-slate-200 dark:border-slate-400/20 bg-white/80 dark:bg-[#0c1021]/80 hover:border-indigo-400/50'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-900 dark:text-white">
+                  Có – Sao chép 100%
+                </span>
+                <span
+                  className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                    motionPreservationMode === 'preserve_100'
+                      ? 'border-indigo-500 bg-indigo-500'
+                      : 'border-slate-300 dark:border-slate-600'
+                  }`}
+                >
+                  {motionPreservationMode === 'preserve_100' && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                  )}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                <strong>Chế độ bảo toàn hành động:</strong> Giữ nguyên 100% hành động, trình tự chuyển động, cử chỉ, tư thế, tương tác nhân vật, chuyển động camera, bối cảnh và thời điểm theo video gốc. Không tự ý thêm hành động mới.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMotionPreservationMode('creative_80_20')}
+              className={`text-left p-2.5 rounded-xl border transition cursor-pointer space-y-1 ${
+                motionPreservationMode === 'creative_80_20'
+                  ? 'border-cyan-500 bg-cyan-500/15 dark:bg-cyan-500/20 shadow-xs'
+                  : 'border-slate-200 dark:border-slate-400/20 bg-white/80 dark:bg-[#0c1021]/80 hover:border-cyan-400/50'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-900 dark:text-white">
+                  Không – Giữ 80%, sáng tạo 20%
+                </span>
+                <span
+                  className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                    motionPreservationMode === 'creative_80_20'
+                      ? 'border-cyan-500 bg-cyan-500'
+                      : 'border-slate-300 dark:border-slate-600'
+                  }`}
+                >
+                  {motionPreservationMode === 'creative_80_20' && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                  )}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                Giữ cố định 80% hành động, trình tự và chuyển động đặc trưng gốc; cho phép AI sáng tạo có kiểm soát tối đa 20% cử chỉ/tương tác/nhịp chuyển mà không đổi cốt truyện hay đảo trình tự.
+              </p>
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/85 border border-slate-200 dark:border-slate-400/20">
         <button
           type="button"
@@ -4168,35 +4405,150 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                   </div>
                 )}
 
-                {/* AI Watch Reference Videos -> Detailed Scene & Plot Prompt -> Tóm tắt ý tưởng ban đầu */}
+                {/* Reference Video Analysis Method Selector (Method 1 vs Method 2) */}
                 <div className="pt-2 border-t border-slate-200/80 dark:border-slate-400/15 space-y-3">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                        Chọn phương thức phân tích video tham chiếu
+                      </span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                        2 phương thức độc lập
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReferenceAnalysisMode('detailed_description');
+                          setReferenceMotionTimeline(null);
+                          setWatchVideoError('');
+                        }}
+                        className={`text-left p-3 rounded-xl border transition cursor-pointer space-y-1 ${
+                          referenceAnalysisMode === 'detailed_description'
+                            ? 'border-violet-500 bg-violet-500/12 dark:bg-violet-500/18 shadow-xs'
+                            : 'border-slate-200 dark:border-slate-400/20 bg-slate-50/70 dark:bg-[#0c1021]/80 hover:border-violet-400/50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-900 dark:text-white">
+                            Phương thức 1: Mô tả chi tiết
+                          </span>
+                          <span
+                            className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                              referenceAnalysisMode === 'detailed_description'
+                                ? 'border-violet-500 bg-violet-500'
+                                : 'border-slate-300 dark:border-slate-600'
+                            }`}
+                          >
+                            {referenceAnalysisMode === 'detailed_description' && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                            )}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                          AI xem video tham chiếu, phân tích nội dung, nhân vật, bối cảnh, hành động và diễn biến rồi viết prompt mô tả chi tiết để tạo video phái sinh.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReferenceAnalysisMode('motion_copy');
+                          setWatchVideoError('');
+                        }}
+                        className={`text-left p-3 rounded-xl border transition cursor-pointer space-y-1 ${
+                          referenceAnalysisMode === 'motion_copy'
+                            ? 'border-indigo-500 bg-indigo-500/12 dark:bg-indigo-500/18 shadow-xs'
+                            : 'border-slate-200 dark:border-slate-400/20 bg-slate-50/70 dark:bg-[#0c1021]/80 hover:border-indigo-400/50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-900 dark:text-white">
+                            Phương thức 2: Sao chép chuyển động &amp; bối cảnh
+                          </span>
+                          <span
+                            className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                              referenceAnalysisMode === 'motion_copy'
+                                ? 'border-indigo-500 bg-indigo-500'
+                                : 'border-slate-300 dark:border-slate-600'
+                            }`}
+                          >
+                            {referenceAnalysisMode === 'motion_copy' && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                            )}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                          AI quét toàn bộ thời lượng video theo từng phân cảnh (vị trí, cử chỉ, tư thế, tốc độ, tương tác, camera, bối cảnh &amp; mạch liên tục) rồi mở tùy chọn giữ hành động 100% hoặc 80/20.
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-violet-500/10 dark:bg-violet-500/15 border border-violet-400/35">
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="text-xs font-bold text-slate-900 dark:text-white">
-                        AI xem video tham chiếu &amp; viết prompt mô tả chi tiết
+                        {referenceAnalysisMode === 'motion_copy'
+                          ? 'AI xem toàn bộ video & trích xuất cấu trúc chuyển động, bối cảnh'
+                          : 'AI xem video tham chiếu & viết prompt mô tả chi tiết'}
                       </div>
                       <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                        AI xem hình ảnh, bối cảnh và tình tiết xuất hiện trong video tham chiếu rồi tự động điền vào <strong>Tóm tắt ý tưởng ban đầu</strong> để triển khai ý tưởng phái sinh.
+                        {referenceAnalysisMode === 'motion_copy'
+                          ? 'Phân tích tuần tự toàn bộ thời lượng video thành các phân cảnh gắn mốc thời gian & mã nhân vật (CHAR_1, CHAR_2...), giữ nguyên cấu trúc chuyển động xuyên suốt đến bước xuất kịch bản.'
+                          : 'AI xem hình ảnh, bối cảnh và tình tiết xuất hiện trong video tham chiếu rồi tự động điền vào Tóm tắt ý tưởng ban đầu để triển khai ý tưởng phái sinh.'}
                       </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={sources.length === 0 || isWatchingReferenceVideo || isExpandingIdea || isLearning}
-                      onClick={() => void handleWatchReferenceVideosToIdeaPrompt()}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-500 hover:brightness-110 disabled:opacity-45 text-white font-bold text-xs shadow-md shadow-violet-600/20 transition cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      {isWatchingReferenceVideo ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>AI đang xem {sources.length} video...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Eye className="w-3.5 h-3.5" />
-                          <span>AI xem video &amp; viết prompt mô tả chi tiết</span>
-                        </>
+                      {referenceAnalysisMode === 'motion_copy' && characters.length > 0 && !allowFreeCostumeChange && (
+                        <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 leading-relaxed">
+                          Đang khóa {characters.length} nhân vật tham chiếu từ thư viện ({characters.map((c) => c.name).filter(Boolean).join(', ')}): AI chỉ sao chép hành động, tư thế, góc máy &amp; bối cảnh — KHÔNG mô tả lại quần áo video gốc, ưu tiên 100% trang phục gốc của nhân vật trong thư viện.
+                        </p>
                       )}
-                    </button>
+                    </div>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
+                      {aiProvider === 'gemini' && (
+                        <select
+                          value={geminiModel}
+                          onChange={(e) =>
+                            setGeminiModel(
+                              e.target.value as 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon'
+                            )
+                          }
+                          title="Chọn model Gemini để đọc video & viết kịch bản"
+                          className="h-9 px-2.5 text-[11px] font-medium rounded-xl bg-white dark:bg-[#0d1226] border border-slate-300 dark:border-slate-500/35 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-500/40"
+                        >
+                          <option value="gemini-3.1-flash-lite">Gemini 3.1 Lite (Nhanh · Mặc định)</option>
+                          <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Đọc video sâu)</option>
+                          <option value="gemini-4-carbon">Gemini 4 Carbon Pro (Trả phí)</option>
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        disabled={sources.length === 0 || isWatchingReferenceVideo || isExpandingIdea || isLearning}
+                        onClick={() => void handleWatchReferenceVideosToIdeaPrompt()}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-500 hover:brightness-110 disabled:opacity-45 text-white font-bold text-xs shadow-md shadow-violet-600/20 transition cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        {isWatchingReferenceVideo ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>
+                              {referenceAnalysisMode === 'motion_copy'
+                                ? `Đang quét toàn bộ chuyển động (${sources.length} video)...`
+                                : `AI đang xem ${sources.length} video...`}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>
+                              {referenceAnalysisMode === 'motion_copy'
+                                ? 'AI phân tích & sao chép chuyển động, bối cảnh'
+                                : 'AI xem video & viết prompt mô tả chi tiết'}
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {watchVideoError && (
@@ -4222,7 +4574,74 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                     </div>
                   )}
 
-                  {watchedSceneHighlights.length > 0 && (
+                  {referenceAnalysisMode === 'motion_copy' && referenceMotionTimeline && (
+                    <div className="rounded-xl border border-indigo-400/35 bg-indigo-500/6 dark:bg-indigo-500/10 p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Clapperboard className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-300 shrink-0" />
+                          <span className="text-xs font-bold text-slate-900 dark:text-white">
+                            Dữ liệu chuyển động có cấu trúc đã khóa ({referenceMotionTimeline.scenes.length} phân cảnh · {Math.round(referenceMotionTimeline.totalDurationSec)}s)
+                          </span>
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                            {referenceMotionTimeline.characters.map((c) => `${c.charId}: ${c.name}`).join(' · ')}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowMotionTimelineDetails((v) => !v)}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
+                        >
+                          {showMotionTimelineDetails ? (
+                            <>
+                              <span>Thu gọn timeline</span>
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            </>
+                          ) : (
+                            <>
+                              <span>Xem chi tiết từng phân cảnh</span>
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      {showMotionTimelineDetails && (
+                        <div className="space-y-2 max-h-64 overflow-y-auto pr-1 pt-1 border-t border-indigo-400/20">
+                          {referenceMotionTimeline.scenes.map((sc) => (
+                            <div
+                              key={sc.sceneIndex}
+                              className="p-2.5 rounded-lg bg-white/85 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 text-[11px] space-y-1"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1 font-bold text-slate-900 dark:text-white">
+                                <span>
+                                  Phân cảnh {String(sc.sceneIndex).padStart(2, '0')} · {sc.timeRange}
+                                </span>
+                                <span className="text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                                  Camera: {sc.cameraMovement}
+                                </span>
+                              </div>
+                              <p className="text-slate-600 dark:text-slate-300">
+                                <strong>Bối cảnh:</strong> {sc.setting} · <strong>Ánh sáng:</strong> {sc.lightingAndEnvChange}
+                              </p>
+                              {sc.characterActions.map((act, aIdx) => (
+                                <p key={aIdx} className="text-slate-700 dark:text-slate-200">
+                                  <strong className="text-violet-700 dark:text-violet-300">
+                                    [{act.charId} · {act.characterName}]:
+                                  </strong>{' '}
+                                  {act.actionGesturePosture} · Vị trí: {act.positionAndTrajectory} · Biểu cảm: {act.expression} · Tương tác: {act.interactions}
+                                </p>
+                              ))}
+                              <p className="text-slate-500 dark:text-slate-400">
+                                <strong>Liên tục:</strong> {sc.continuityFromPrev} → {sc.endStateForNext}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {watchedSceneHighlights.length > 0 && referenceAnalysisMode !== 'motion_copy' && (
                     <div className="rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/85 border border-slate-200 dark:border-slate-400/20 p-2.5 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-bold text-violet-700 dark:text-violet-300">
@@ -4249,12 +4668,13 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                       <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                         Tóm tắt ý tưởng ban đầu
                       </span>
-                      {ideaPrompt.trim() && (
+                      {(ideaPrompt.trim() || referenceMotionTimeline) && (
                         <button
                           type="button"
                           onClick={() => {
                             setIdeaPrompt('');
                             setWatchedSceneHighlights([]);
+                            setReferenceMotionTimeline(null);
                             setWatchVideoSuccess('');
                             setExpandIdeaError('');
                           }}
@@ -5287,12 +5707,22 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                     <span className="text-[11px] text-slate-500 dark:text-slate-400">Hệ thống AI viết kịch bản</span>
                     <select value={aiProvider} onChange={(e) => setAiProvider(e.target.value as AiProviderId)} className={inputCls}>
                       <option value="gemini">
-                        Google Gemini{' '}
+                        Google Gemini (Mặc định ·{' '}
                         {capabilities?.aiProviders.gemini.configured
                           ? (capabilities.aiProviders.gemini.accountsCount || 0) > 1
-                            ? `(Sẵn sàng · ${capabilities.aiProviders.gemini.healthyAccounts ?? capabilities.aiProviders.gemini.accountsCount}/${capabilities.aiProviders.gemini.accountsCount} key · Tự đổi key)`
-                            : '(Sẵn sàng)'
-                          : '(Chưa đặt key)'}
+                            ? `Sẵn sàng · ${capabilities.aiProviders.gemini.healthyAccounts ?? capabilities.aiProviders.gemini.accountsCount}/${capabilities.aiProviders.gemini.accountsCount} key · Tự đổi key`
+                            : 'Sẵn sàng'
+                          : 'Chưa đặt key'}
+                        )
+                      </option>
+                      <option value="local_offline">
+                        AI Local Offline — Ollama (Không giới hạn API ·{' '}
+                        {capabilities?.aiProviders.local_offline?.configured
+                          ? `Sẵn sàng · ${capabilities.aiProviders.local_offline.model}`
+                          : capabilities?.aiProviders.local_offline?.reachable
+                          ? 'Chưa tải model'
+                          : 'Chưa bật Ollama'}
+                        )
                       </option>
                       <option value="muse2api">
                         Muse2API (muse-spark · {capabilities?.aiProviders.muse2api?.configured ? 'Sẵn sàng' : 'Tự host'})
@@ -5543,12 +5973,31 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                   return (
                     <div className="rounded-xl bg-blue-500/8 border border-blue-400/30 p-3 space-y-2 text-[11px]">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="font-semibold text-blue-700 dark:text-blue-200 truncate">
-                          Đang áp dụng phong cách đã học: {activeLearned.name}
+                        <div className="min-w-0">
+                          <div className="font-semibold text-blue-700 dark:text-blue-200 truncate">
+                            Đang áp dụng phong cách đã lưu: {activeLearned.name}
+                          </div>
+                          <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate block">
+                            Nguồn: {activeLearned.sourceLabel}
+                          </span>
                         </div>
-                        <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                          Nguồn: {activeLearned.sourceLabel}
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setIsLearnStyleModalOpen(true)}
+                            className="px-2 py-1 text-[10px] font-semibold text-blue-700 dark:text-blue-200 bg-blue-500/15 hover:bg-blue-500/25 rounded-lg transition cursor-pointer"
+                          >
+                            Quản lý ({learnedStyles.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteLearnedStyle(activeLearned.id)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-rose-600 dark:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 rounded-lg transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Xóa phong cách</span>
+                          </button>
+                        </div>
                       </div>
                       {activeLearned.visualToneVi && (
                         <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
@@ -5580,16 +6029,29 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                     className={inputCls}
                   />
                   {aiProvider === 'gemini' && (
-                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={useProModel}
-                        onChange={(e) => setUseProModel(e.target.checked)}
-                        className="w-4 h-4 rounded accent-violet-500"
-                      />
-                      <span>
-                        Dùng Gemini Pro (<code className="text-violet-600 dark:text-violet-300 font-mono">gemini-4-argon · Trả phí</code>)
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Model Gemini (Đọc video &amp; Viết kịch bản)
                       </span>
+                      <select
+                        value={geminiModel}
+                        onChange={(e) =>
+                          setGeminiModel(
+                            e.target.value as 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon'
+                          )
+                        }
+                        className={inputCls}
+                      >
+                        <option value="gemini-3.1-flash-lite">
+                          gemini-3.1-flash-lite (Mặc định · Nhanh &amp; ổn định, tránh 503)
+                        </option>
+                        <option value="gemini-4-hydrogen">
+                          gemini-4-hydrogen (Đọc video &amp; viết kịch bản chi tiết · Tự lùi về Lite nếu nghẽn)
+                        </option>
+                        <option value="gemini-4-carbon">
+                          gemini-4-carbon · Pro (Suy luận sâu nhất · Trả phí)
+                        </option>
+                      </select>
                     </label>
                   )}
                 </div>
@@ -7085,11 +7547,16 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
       <LearnStyleModal
         isOpen={isLearnStyleModalOpen}
         aiProvider={aiProvider}
+        geminiModel={aiProvider === 'gemini' ? geminiModel : undefined}
         useProModel={aiProvider === 'gemini' && useProModel}
         sessdata={sessdata}
         ytCookies={ytCookies}
+        learnedStyles={learnedStyles}
+        activeStyleValue={videoStyle}
         onClose={() => setIsLearnStyleModalOpen(false)}
-        onLearned={handleStyleLearned}
+        onSaveStyle={handleSaveLearnedStyle}
+        onSelectSavedStyle={(st) => handleSelectVideoStyle(`learned:${st.id}` as StudioVideoStyle, true)}
+        onDeleteStyle={handleDeleteLearnedStyle}
       />
     </div>
   );

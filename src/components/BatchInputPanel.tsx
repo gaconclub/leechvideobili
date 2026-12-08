@@ -80,7 +80,7 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
             setRawText(e.target.value);
             if (inspectErrors.length > 0) onClearErrors();
           }}
-          placeholder={`https://www.facebook.com/reel/...\nhttps://fb.watch/...\nhttps://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV1xx411c7mD\nhttps://www.tiktok.com/@user/video/...`}
+          placeholder={`https://space.bilibili.com/vi/11997177/lists/4423430?type=season\nhttps://www.bilibili.com/video/BV1xx411c7mD\nhttps://www.youtube.com/watch?v=...\nhttps://www.facebook.com/reel/...\nhttps://www.tiktok.com/@user/video/...`}
           className="w-full rounded-xl bg-slate-50 dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-400/20 focus:border-cyan-500 dark:focus:border-cyan-400/70 focus:outline-none p-3.5 text-xs sm:text-sm font-mono text-slate-900 dark:text-cyan-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors resize-y"
         />
 

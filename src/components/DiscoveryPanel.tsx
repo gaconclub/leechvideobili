@@ -29,6 +29,7 @@ import {
   TrendingVideoItem,
 } from '../types/bilibili';
 import { formatCompactCount } from '../utils/formatters';
+import { fetchWithNetworkRetry, formatFriendlyFetchError } from '../utils/networkFetch';
 import { VideoDiscoveryCard } from './VideoDiscoveryCard';
 
 interface DiscoveryPanelProps {
@@ -131,22 +132,26 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
       setIsLoading(true);
       setErrorMsg('');
       try {
-        const res = await fetch('/api/trending', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            platform,
-            category,
-            duration,
-            orientation,
-            sort: trendSort,
-            q: '',
-            region,
-            refresh: forceRefresh,
-            sessdata,
-            extraCookies: ytCookies,
-          }),
-        });
+        const res = await fetchWithNetworkRetry(
+          '/api/trending',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              platform,
+              category,
+              duration,
+              orientation,
+              sort: trendSort,
+              q: '',
+              region,
+              refresh: forceRefresh,
+              sessdata,
+              extraCookies: ytCookies,
+            }),
+          },
+          { retries: 2, baseDelayMs: 900 }
+        );
         const text = await res.text();
         const json = JSON.parse(text) as TrendingApiResponse & { error?: string };
         if (!res.ok) {
@@ -158,7 +163,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
           onTrendingCountChange(json.videos.length);
         }
       } catch (err: any) {
-        setErrorMsg(err?.message || 'Không thể tải danh sách video thịnh hành');
+        setErrorMsg(formatFriendlyFetchError(err, 'Không thể tải danh sách video thịnh hành'));
       } finally {
         setIsLoading(false);
       }
@@ -174,21 +179,25 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
       setIsLoading(true);
       setErrorMsg('');
       try {
-        const res = await fetch('/api/search', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            q: cleanQ,
-            platform,
-            duration,
-            orientation,
-            sort: searchSort,
-            region,
-            refresh: forceRefresh,
-            sessdata,
-            extraCookies: ytCookies,
-          }),
-        });
+        const res = await fetchWithNetworkRetry(
+          '/api/search',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              q: cleanQ,
+              platform,
+              duration,
+              orientation,
+              sort: searchSort,
+              region,
+              refresh: forceRefresh,
+              sessdata,
+              extraCookies: ytCookies,
+            }),
+          },
+          { retries: 2, baseDelayMs: 900 }
+        );
         const text = await res.text();
         const json = JSON.parse(text) as SearchApiResponse & { error?: string };
         if (!res.ok) {
@@ -197,7 +206,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
         setSearchData(json);
         setSelectedIds(new Set());
       } catch (err: any) {
-        setErrorMsg(err?.message || 'Không thể tìm kiếm video');
+        setErrorMsg(formatFriendlyFetchError(err, 'Không thể tìm kiếm video'));
       } finally {
         setIsLoading(false);
       }

@@ -10,6 +10,7 @@ import {
   generateImageViaMuse2Api,
   generateVideoBufferViaMuse2Api,
   getMuse2ApiStatus,
+  isMuseVideoRegionOrAccountBlockedError,
 } from './muse2api';
 import {
   executeWithGeminiKeyFailover,
@@ -48,7 +49,15 @@ import {
   LockedCharacterProfileSeed,
   RuleEngineQcReport,
   SHORT_DRAMA_IDEA_EXPANSION_RULES,
+  stripConflictingSourceWardrobePhrases,
 } from './skills/shortDramaProductionRules';
+import {
+  callLocalOllamaChat,
+  extractHardsubWithLocalOcr,
+  isOllamaVisionModel,
+  resolveBestLocalOllamaModel,
+  transcribeAudioWithLocalWhisper,
+} from './localAi';
 
 export type StudioCreationMode = 'creative' | 'derivative';
 export type StudioScriptMode = 'series' | 'independent_batch';
@@ -137,8 +146,32 @@ export type DerivativeVoiceMode = 'ai_online' | 'offline_system' | 'none';
 export type DerivativeMusicMode = 'none' | 'auto_adaptive' | 'ai_lyria' | 'public_free' | 'uploaded';
 export type DerivativeAspectRatio = '9:16' | '16:9' | '1:1';
 export type DerivativeOutputLanguage = 'vi' | 'en' | 'zh' | 'vi_en';
-export type AiProviderId = 'gemini' | 'openai' | 'meta' | 'muse2api' | 'xingchi' | 'alibaba';
+export type AiProviderId =
+  | 'local_offline'
+  | 'gemini'
+  | 'openai'
+  | 'meta'
+  | 'muse2api'
+  | 'xingchi'
+  | 'alibaba';
+export type ReferenceVideoAnalysisMode = 'detailed_description' | 'motion_copy';
+export type MotionPreservationMode = 'preserve_100' | 'creative_80_20';
 export type BrollSourceId = 'wikimedia' | 'auto' | 'pexels' | 'pixabay' | 'none';
+
+function normalizeAiProvider(raw?: string, fallback: AiProviderId = 'gemini'): AiProviderId {
+  if (
+    raw === 'local_offline' ||
+    raw === 'gemini' ||
+    raw === 'openai' ||
+    raw === 'meta' ||
+    raw === 'muse2api' ||
+    raw === 'xingchi' ||
+    raw === 'alibaba'
+  ) {
+    return raw;
+  }
+  return fallback;
+}
 
 export interface CharacterVoiceProfile {
   characterName: string;
@@ -184,6 +217,48 @@ export interface ReferenceVideoAnalysis {
   lightingAndColor: string;
   editingPacing: string;
   dialogueAndAudio: string;
+}
+
+export interface ReferenceMotionCharacter {
+  charId: string;
+  name: string;
+  role: string;
+  appearanceCue: string;
+}
+
+export interface ReferenceMotionCharacterAction {
+  charId: string;
+  characterName: string;
+  positionAndTrajectory: string;
+  actionGesturePosture: string;
+  expression: string;
+  directionSpeedTiming: string;
+  interactions: string;
+}
+
+export interface ReferenceMotionScene {
+  sceneIndex: number;
+  startSec: number;
+  endSec: number;
+  timeRange: string;
+  setting: string;
+  propsAndLayout: string;
+  lightingAndEnvChange: string;
+  cameraMovement: string;
+  characterActions: ReferenceMotionCharacterAction[];
+  continuityFromPrev: string;
+  endStateForNext: string;
+  recreationPrompt: string;
+}
+
+export interface ReferenceMotionTimeline {
+  analysisMode: 'motion_copy';
+  totalDurationSec: number;
+  chunkCount?: number;
+  characters: ReferenceMotionCharacter[];
+  scenes: ReferenceMotionScene[];
+  overallSettingSummary: string;
+  signatureMovements: string[];
 }
 
 export interface DerivativeScene {
@@ -255,6 +330,9 @@ export interface DerivativeBlueprint {
   characterVoiceProfiles?: CharacterVoiceProfile[];
   enableVoiceover?: boolean;
   referenceAnalysis?: ReferenceVideoAnalysis;
+  referenceAnalysisMode?: ReferenceVideoAnalysisMode;
+  motionPreservationMode?: MotionPreservationMode;
+  motionTimeline?: ReferenceMotionTimeline;
   learnedSummary: string;
   keyTakeaways: string[];
   hookFormula: string;
@@ -333,6 +411,8 @@ export interface StudioAssetRecord {
   durationSec: number;
   resolution?: string;
   hasAudio?: boolean;
+  cachedTranscript?: string;
+  cachedKeyframes?: { timestampLabel: string; mimeType: string; base64: string }[];
   createdAt: number;
 }
 
@@ -431,7 +511,15 @@ function isGeminiRateLimit429Error(err: any): boolean {
 }
 
 export function shouldFallbackGeminiModel(err: any): boolean {
-  return isTransientGemini503Error(err) || isGeminiRateLimit429Error(err);
+  if (isTransientGemini503Error(err) || isGeminiRateLimit429Error(err)) return true;
+  const raw = String(err?.message || err || '').toLowerCase();
+  return (
+    raw.includes('404') ||
+    raw.includes('not found') ||
+    raw.includes('no longer available') ||
+    raw.includes('không còn có sẵn') ||
+    raw.includes('new users')
+  );
 }
 
 const geminiModelCooldownUntil = new Map<string, number>();
@@ -459,6 +547,22 @@ export function prioritizeGeminiCandidateModels(baseCandidates: string[]): strin
     return [lite, ...copy];
   }
   return cooled;
+}
+
+export type StudioGeminiTextModel = 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon';
+
+export function resolveStudioGeminiCandidates(params: {
+  geminiModel?: string;
+  useProModel?: boolean;
+}): string[] {
+  const picked = String(params.geminiModel || '').trim();
+  if (picked === 'gemini-4-carbon' || picked === 'gemini-4-argon' || params.useProModel) {
+    return ['gemini-4-carbon', 'gemini-3.1-flash-lite'];
+  }
+  if (picked === 'gemini-4-hydrogen') {
+    return ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  }
+  return ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
 }
 
 export async function retryWithGeminiBackoff<T>(
@@ -903,18 +1007,21 @@ async function fetchDailymotionContext(
 }
 
 async function transcribeLocalVideoAudio(asset: StudioAssetRecord): Promise<string> {
-  if (!asset.hasAudio || !process.env.GEMINI_API_KEY?.trim()) return '';
+  if (typeof asset.cachedTranscript === 'string') {
+    return asset.cachedTranscript;
+  }
+  if (asset.hasAudio === false || !hasAnyGeminiTtsKey()) return '';
   const tmpMp3 = path.join(STUDIO_ASSETS_DIR, `${asset.assetId}_speech.mp3`);
   try {
     const extractRes = await spawnPromise(
       'ffmpeg',
-      ['-y', '-i', asset.filePath, '-vn', '-t', '180', '-ar', '16000', '-ac', '1', '-b:a', '48k', tmpMp3],
+      ['-y', '-i', asset.filePath, '-vn', '-t', '210', '-ar', '16000', '-ac', '1', '-b:a', '24k', tmpMp3],
       STUDIO_ASSETS_DIR,
       30_000
     );
     if (extractRes.code !== 0 || !fs.existsSync(tmpMp3)) return '';
     const mp3Buf = fs.readFileSync(tmpMp3);
-    if (mp3Buf.byteLength < 1500 || mp3Buf.byteLength > 12_000_000) return '';
+    if (mp3Buf.byteLength < 1500 || mp3Buf.byteLength > 8_000_000) return '';
 
     const { result: res } = await executeWithGeminiKeyFailover(
       ({ ai }) =>
@@ -936,9 +1043,11 @@ async function transcribeLocalVideoAudio(asset: StudioAssetRecord): Promise<stri
             }),
           [1200, 2600]
         ),
-      { label: 'Transcribe video tham chiếu' }
+      { label: 'Transcribe video tham chiếu', distributeKeys: true }
     );
-    return String(res.text || '').trim().slice(0, 1800);
+    const transcript = String(res.text || '').trim().slice(0, 2200);
+    asset.cachedTranscript = transcript;
+    return transcript;
   } catch {
     return '';
   } finally {
@@ -1774,7 +1883,7 @@ export async function testAiProviderConnection(provider: AiProviderId): Promise<
   }
 
   if (provider === 'gemini') {
-    const models = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+    const models = ['gemini-3.1-flash-lite'];
     let lastErr: any;
     for (const model of models) {
       try {
@@ -1794,10 +1903,7 @@ export async function testAiProviderConnection(provider: AiProviderId): Promise<
         const switchNote = switchedFromLabel
           ? ` (Key "${switchedFromLabel}" hết lượt — đã tự động kích hoạt key "${account.label}")`
           : ` (Key đang dùng: ${account.label})`;
-        const note =
-          model === 'gemini-4-hydrogen'
-            ? `Kết nối Gemini (${model}) thành công${switchNote}: "${text.slice(0, 40) || 'OK'}"`
-            : `Gemini 4 đang quá tải tạm thời, đã chuyển tự động sang ${model} thành công${switchNote}: "${text.slice(0, 40) || 'OK'}"`;
+        const note = `Kết nối Gemini (${model}) thành công${switchNote}: "${text.slice(0, 40) || 'OK'}"`;
         return { ok: true, model, message: note };
       } catch (err: any) {
         lastErr = err;
@@ -1818,6 +1924,46 @@ export async function testAiProviderConnection(provider: AiProviderId): Promise<
         ? `${res.message}${res.reply ? ` · Phản hồi: "${res.reply.slice(0, 40)}"` : ''}`
         : res.message,
     };
+  }
+
+  if (provider === 'local_offline') {
+    const resolved = await resolveBestLocalOllamaModel();
+    if (!resolved.reachable) {
+      return {
+        ok: false,
+        model: resolved.model,
+        message: `Chưa kết nối được Ollama tại ${resolved.baseUrl}. Hãy mở ứng dụng Ollama trên máy tính trước.`,
+      };
+    }
+    if (resolved.models.length === 0) {
+      return {
+        ok: false,
+        model: resolved.model,
+        message:
+          resolved.error ||
+          'Ollama đang chạy nhưng chưa có model. Hãy tải qwen2.5:3b hoặc qwen2.5:7b trong Cấu hình Lồng tiếng → Local Offline.',
+      };
+    }
+    try {
+      const ping = await callLocalOllamaChat({
+        userPrompt: 'Trả lời đúng 1 cụm từ ngắn: Sẵn sàng',
+        numCtx: 2048,
+        temperature: 0.1,
+        timeoutMs: 35_000,
+        keepAlive: '30s',
+      });
+      return {
+        ok: true,
+        model: ping.model,
+        message: `Kết nối AI Local Offline (Ollama · ${ping.model}) thành công · Có sẵn ${resolved.models.length} model: "${ping.text.slice(0, 40)}"`,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        model: resolved.model,
+        message: err?.message || 'Không thể kiểm tra phản hồi từ Ollama cục bộ.',
+      };
+    }
   }
 
   if (provider === 'alibaba') {
@@ -2051,7 +2197,9 @@ export async function analyzeSampleVideoAndLearnStyle(params: {
   sourceUrl?: string;
   styleName?: string;
   aiProvider?: AiProviderId;
+  geminiModel?: StudioGeminiTextModel;
   useProModel?: boolean;
+  persist?: boolean;
 }): Promise<LearnedVideoStyle> {
   if (!fs.existsSync(params.videoPath)) {
     throw new Error('Không tìm thấy tệp video mẫu để phân tích.');
@@ -2166,7 +2314,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
 
     let parsed: any = {};
     let usedProvider: AiProviderId = params.aiProvider || 'gemini';
-    let usedModel = 'gemini-4-hydrogen';
+    let usedModel = 'gemini-3.1-flash-lite';
 
     // Prefer OpenAI Vision only if explicitly requested and OpenAI key exists; otherwise use Gemini multimodal (supports both 16 frames + short MP4 clip)
     if (usedProvider === 'openai' && process.env.OPENAI_API_KEY?.trim()) {
@@ -2216,9 +2364,12 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
       }
       parts.push({ text: analysisPrompt });
 
-      const candidateModels = params.useProModel
-        ? ['gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-        : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+      const candidateModels = prioritizeGeminiCandidateModels(
+        resolveStudioGeminiCandidates({
+          geminiModel: params.geminiModel,
+          useProModel: params.useProModel,
+        })
+      );
       let lastErr: any;
       for (const candidateModel of candidateModels) {
         try {
@@ -2291,7 +2442,8 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
       throw new Error('AI chưa trích xuất được mô tả phong cách hợp lệ từ video mẫu.');
     }
 
-    return saveLearnedVideoStyle({
+    const analyzedPayload: Partial<LearnedVideoStyle> = {
+      id: `stl_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
       name: userProvidedName || String(parsed?.suggestedName || '').trim() || `Phong cách ${params.sourceLabel.slice(0, 28)}`,
       sourceLabel: params.sourceLabel,
       sourceUrl: params.sourceUrl,
@@ -2305,7 +2457,30 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
       sampleFrames: sampleFrameThumbs,
       usedProvider,
       usedModel,
-    });
+      createdAt: Date.now(),
+    };
+
+    if (params.persist === false) {
+      return {
+        id: String(analyzedPayload.id),
+        name: String(analyzedPayload.name || '').slice(0, 80),
+        sourceLabel: String(analyzedPayload.sourceLabel || 'Video mẫu').slice(0, 140),
+        ...(analyzedPayload.sourceUrl ? { sourceUrl: analyzedPayload.sourceUrl } : {}),
+        promptDirective: String(analyzedPayload.promptDirective || ''),
+        visualToneVi: String(analyzedPayload.visualToneVi || ''),
+        artStyleAndLinework: String(analyzedPayload.artStyleAndLinework || ''),
+        colorPalette: String(analyzedPayload.colorPalette || ''),
+        lightingStyle: String(analyzedPayload.lightingStyle || ''),
+        cameraAndComposition: String(analyzedPayload.cameraAndComposition || ''),
+        characterRendering: String(analyzedPayload.characterRendering || ''),
+        sampleFrames: Array.isArray(analyzedPayload.sampleFrames) ? analyzedPayload.sampleFrames.slice(0, 4) : [],
+        usedProvider: analyzedPayload.usedProvider,
+        usedModel: analyzedPayload.usedModel,
+        createdAt: analyzedPayload.createdAt || Date.now(),
+      };
+    }
+
+    return saveLearnedVideoStyle(analyzedPayload);
   } finally {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2433,12 +2608,16 @@ function buildLockedCharacterSeedsAndBibles(params: {
     .map((s) => {
       const sp = s.syncProfile || {};
       const parts = [
-        sp.face ? `Gương mặt/tóc: ${sp.face}` : '',
-        sp.physique ? `Vóc dáng: ${sp.physique}` : '',
+        sp.face
+          ? `Gương mặt/tóc: ${sp.face}`
+          : 'Khuôn mặt, ngũ quan (mắt/mũi/môi/đường hàm), kiểu tóc & màu da: giữ CHÍNH XÁC 100% theo ảnh nhân vật tham chiếu đính kèm từ thư viện',
+        sp.physique
+          ? `Vóc dáng/hình thể: ${sp.physique}`
+          : 'Hình dáng, chiều cao & tỷ lệ cơ thể: giữ CHÍNH XÁC 100% theo ảnh nhân vật tham chiếu đính kèm',
         sp.distinguishingMarks ? `Nhận dạng: ${sp.distinguishingMarks}` : '',
         !sp.face && s.description ? s.description : '',
       ].filter(Boolean);
-      return parts.length > 0 ? `${s.name}: ${parts.join('; ')}` : '';
+      return `${s.name}: ${parts.join('; ')}`;
     })
     .filter(Boolean);
 
@@ -2454,13 +2633,104 @@ function buildLockedCharacterSeedsAndBibles(params: {
   const canonicalCostumeBible =
     charCostumeLines.length > 0
       ? charCostumeLines.join(' | ')
-      : String(params.costumeBible || '').trim();
+      : String(params.costumeBible || '').trim() ||
+        (seeds.length > 0
+          ? seeds
+              .map(
+                (s) =>
+                  `${s.name}: Giữ nguyên 100% trang phục gốc, màu sắc, kiểu dáng & phụ kiện theo ảnh nhân vật tham chiếu đính kèm từ thư viện`
+              )
+              .join(' | ')
+          : '');
 
   return {
     seeds,
     canonicalCharacterBible,
     canonicalCostumeBible,
   };
+}
+
+/**
+ * Extracts ONLY the opening beat (t=0.0s — beat #1) from a multi-beat videoTimeline
+ * so still keyframe image generation NEVER pulls in mid-scene climax or ending beats.
+ */
+export function extractOpeningTimelineBeat(videoTimeline?: string): string {
+  const raw = String(videoTimeline || '').trim();
+  if (!raw) return '';
+  const chunks = raw
+    .split(/\n+|(?:\s+\|\s+(?=(?:\[?\s*\d+\s*(?:s|giây|sec|:\d{2})|giây\s+\d+)))/i)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (chunks.length === 0) return '';
+  let firstBeat = chunks[0];
+  // If a single line contains multiple timestamped beats like "0s-3s: ... 4s-7s: ...", keep ONLY the first beat.
+  const secondStampMatch = firstBeat.match(
+    /(.{15,}?)(?=(?:\s+[•\-–—|]\s*|\s+)(?:\[?\s*(?:[2-9]|\d{2})\s*(?:s|giây|sec)\s*[-–—~to]+\s*\d|\[\s*0?0?:0?[2-9]))/i
+  );
+  if (secondStampMatch?.[1]?.trim()) {
+    firstBeat = secondStampMatch[1].trim();
+  }
+  // Strip leading timestamp prefix so digits never leak onto the rendered image
+  firstBeat = firstBeat
+    .replace(
+      /^(?:\[\s*)?(?:giây\s*)?\d+(?:[:.]\d+)?\s*(?:s|sec|giây)?\s*(?:[-–—~]|đến|to)\s*\d+(?:[:.]\d+)?\s*(?:s|sec|giây)?(?:\s*\])?\s*[:：\-–—]?\s*/i,
+      ''
+    )
+    .replace(/^[-•*]\s*/, '')
+    .trim();
+  return extractOpeningKeyframeFocus(firstBeat).openingText;
+}
+
+/**
+ * When a scene prompt/action/summary describes a full start-to-end trajectory
+ * (e.g. "Cảnh quay bắt đầu từ đỉnh chùa và kết thúc ở tư thế đứng thẳng vững chãi trên mặt đất"),
+ * extracts ONLY the exact starting state/location at t=0.0s so image AI generates the opening
+ * keyframe instead of a mid-air jump or ending pose.
+ */
+export function extractOpeningKeyframeFocus(text?: string): {
+  openingText: string;
+  hadTrajectoryArc: boolean;
+} {
+  const raw = String(text || '').trim();
+  if (!raw) return { openingText: '', hadTrajectoryArc: false };
+
+  let out = raw;
+  let hadTrajectoryArc = false;
+
+  // 1. Cut off explicit ending / landing / subsequent transition clauses
+  const trajectorySplitPatterns: RegExp[] = [
+    /(?:[,;.]\s*|\s+)(?:và\s+|rồi\s+|sau\s+đó\s+|tiếp\s+theo\s+|để\s+|cho\s+đến\s+khi\s+)?(?:kết\s+thúc\s+(?:ở|tại|bằng|với|trong|khi|tư\s+thế)|đáp\s+xuống|hạ\s+cánh|tiếp\s+đất|chạm\s+đất|cuối\s+cảnh|ở\s+cuối\s+cảnh|trạng\s+thái\s+cuối)[\s\S]*$/i,
+    /(?:[,;.]\s*|\s+)(?:and\s+)?(?:ends?\s+(?:at|in|on|with)|ending\s+(?:at|in|on|with)|finishes?\s+(?:at|in|on|with)|finishing\s+(?:at|in|on|with)|finally\s+lands?|then\s+lands?|landing\s+(?:on|firmly|safely))[\s\S]*$/i,
+    /(?:[,;.]\s*)(?:sau\s+đó|tiếp\s+theo|rồi\s+(?:mới|bất\s+ngờ|nhanh\s+chóng|lập\s+tức|tung\s+người|bật\s+nhảy|nhảy|lộn|lao|chạy|đáp|hạ)|and\s+then|then\s+(?:jumps?|leaps?|flips?|dives?|drops?|lands?|runs?|moves?|turns?))[\s\S]*$/i,
+  ];
+
+  for (const re of trajectorySplitPatterns) {
+    const match = out.match(re);
+    if (match && typeof match.index === 'number') {
+      const candidate = out.slice(0, match.index).replace(/[,;:\-\s]+$/, '').trim();
+      if (candidate.length >= 12) {
+        out = candidate;
+        hadTrajectoryArc = true;
+      }
+    }
+  }
+
+  // 2. If the sentence explicitly starts with "bắt đầu từ/tại/ở ..." and immediately describes a subsequent
+  //    mid-air jump/flip/fall after a comma, keep the starting location/pose clause for the t=0.0s keyframe.
+  if (/(?:bắt\s+đầu\s+(?:từ|tại|ở|bằng|với)|mở\s+đầu\s+(?:từ|tại|ở|bằng|với)|starts?\s+(?:from|at|on|in)|begins?\s+(?:from|at|on|in))/i.test(out)) {
+    const midActionSplit = out.match(
+      /(?:[,;]\s*)(?:nhân\s+vật\s+|anh\s+ấy\s+|cô\s+ấy\s+|họ\s+|he\s+|she\s+|they\s+)?(?:tung\s+người|bật\s+nhảy|nhảy\s+xuống|lộn\s+nhào|lao\s+xuống|rơi\s+xuống|phóng\s+xuống|bay\s+lên|leaps?\s+off|jumps?\s+off|flips?\s+mid[- ]?air|dives?\s+down)[\s\S]*$/i
+    );
+    if (midActionSplit && typeof midActionSplit.index === 'number') {
+      const candidate = out.slice(0, midActionSplit.index).replace(/[,;:\-\s]+$/, '').trim();
+      if (candidate.length >= 12) {
+        out = candidate;
+        hadTrajectoryArc = true;
+      }
+    }
+  }
+
+  return { openingText: out, hadTrajectoryArc };
 }
 
 export function compileConsistentScenePrompt(params: {
@@ -2492,13 +2762,28 @@ export function compileConsistentScenePrompt(params: {
     ? `Scene ${String(sc.sceneIndex).padStart(2, '0')}${params.totalScenes ? `/${String(params.totalScenes).padStart(2, '0')}` : ''}`
     : 'Scene';
 
-  // 1. Style directive + Scene Core Plot (sceneSummary) FIRST so truncation never drops what happens
+  // 1. Style directive + Scene anchor
   parts.push(`Visual Style Reference: ${styleMeta.promptDirective}.`);
-  if (sc.sceneSummary?.trim()) {
-    parts.push(`Primary Scene Content / Main Plot Event (MUST depict faithfully): ${sc.sceneSummary.trim()}.`);
-  }
-  if (mediaType === 'video' && sc.sceneTitle?.trim()) {
-    parts.push(`${sceneNumLabel} Title: ${sc.sceneTitle.trim()}.`);
+  if (mediaType === 'image') {
+    const openingBeat = extractOpeningTimelineBeat(sc.videoTimeline);
+    parts.push(
+      'OPENING STARTING KEYFRAME (t=0.0s — EXACT BEGINNING OF SHOT): Depict ONLY the initial starting location, starting framing, and starting pose right when the shot begins, BEFORE any subsequent jump, mid-scene motion, or ending state occurs.'
+    );
+    if (openingBeat) {
+      parts.push(`Opening Beat (t=0.0s): ${openingBeat}.`);
+    } else if (sc.sceneSummary?.trim()) {
+      const focusedSummary = extractOpeningKeyframeFocus(sc.sceneSummary.trim()).openingText;
+      if (focusedSummary) {
+        parts.push(`Opening Scene Moment (t=0.0s): ${focusedSummary}.`);
+      }
+    }
+  } else {
+    if (sc.sceneSummary?.trim()) {
+      parts.push(`Primary Scene Content / Main Plot Event (MUST depict faithfully): ${sc.sceneSummary.trim()}.`);
+    }
+    if (sc.sceneTitle?.trim()) {
+      parts.push(`${sceneNumLabel} Title: ${sc.sceneTitle.trim()}.`);
+    }
   }
 
   // 2. For VIDEO prompts: Per-second Timeline + Lip-Sync Character Dialogue immediately after plot summary
@@ -2521,7 +2806,14 @@ export function compileConsistentScenePrompt(params: {
   }
 
   if (sc.actionDetail?.trim()) {
-    parts.push(`Action: ${sc.actionDetail.trim()}.`);
+    if (mediaType === 'image') {
+      const openingAction = extractOpeningKeyframeFocus(sc.actionDetail.trim()).openingText;
+      if (openingAction) {
+        parts.push(`Starting Pose & Initial Action (t=0.0s): ${openingAction}.`);
+      }
+    } else {
+      parts.push(`Action: ${sc.actionDetail.trim()}.`);
+    }
   }
   if (sc.charactersInScene?.trim()) {
     parts.push(`Characters Present: ${sc.charactersInScene.trim()}.`);
@@ -2544,10 +2836,12 @@ export function compileConsistentScenePrompt(params: {
   const primaryPrompt =
     mediaType === 'video'
       ? sc.videoPrompt?.trim() || sc.imagePrompt?.trim() || sc.visualNote?.trim()
-      : sc.imagePrompt?.trim() || sc.visualNote?.trim() || sc.videoPrompt?.trim();
+      : extractOpeningKeyframeFocus(sc.imagePrompt?.trim() || sc.visualNote?.trim() || sc.videoPrompt?.trim()).openingText;
 
   if (primaryPrompt) {
-    parts.push(`${mediaType === 'video' ? 'Detailed Real-Time Video Prompt' : 'Detailed Image Prompt'}: ${primaryPrompt}.`);
+    parts.push(
+      `${mediaType === 'video' ? 'Detailed Real-Time Video Prompt' : 'Detailed Image Prompt (Opening Frame t=0.0s)'}: ${primaryPrompt}.`
+    );
   }
 
   if (sc.cameraAngle?.trim()) {
@@ -2705,6 +2999,151 @@ function resolveDesiredSceneCount(
   return Math.max(2, Math.min(30, Math.ceil(safeSec / maxClipSec)));
 }
 
+function formatSecToMmSs(sec: number): string {
+  const safe = Math.max(0, Math.round(Number(sec) || 0));
+  const mm = String(Math.floor(safe / 60)).padStart(2, '0');
+  const ss = String(safe % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+function buildMotionCopyRulesBlock(
+  motionTimeline?: ReferenceMotionTimeline | null,
+  preservationMode: MotionPreservationMode = 'preserve_100',
+  stage: 'idea_expansion' | 'script_generation' = 'script_generation',
+  options?: {
+    hasLockedLibraryChars?: boolean;
+    allowFreeCostumeChange?: boolean;
+    lockedCharacterNames?: string[];
+    lockedCostumeText?: string;
+  }
+): string {
+  if (!motionTimeline || !Array.isArray(motionTimeline.scenes) || motionTimeline.scenes.length === 0) {
+    return '';
+  }
+  const is100 = preservationMode !== 'creative_80_20';
+  const enforceLibraryWardrobeLock = Boolean(options?.hasLockedLibraryChars) && !options?.allowFreeCostumeChange;
+  const lockedNamesText = (options?.lockedCharacterNames || []).filter(Boolean).join(', ');
+  const allowedCostumeText = options?.lockedCostumeText || '';
+  const cleanSourceText = (txt: string) =>
+    enforceLibraryWardrobeLock ? stripConflictingSourceWardrobePhrases(txt, allowedCostumeText) : txt;
+
+  const charLines = (motionTimeline.characters || [])
+    .map((c, idx) => {
+      const mappedLibName =
+        enforceLibraryWardrobeLock && options?.lockedCharacterNames?.[idx]
+          ? options.lockedCharacterNames[idx]
+          : c.name;
+      return enforceLibraryWardrobeLock
+        ? `- ${c.charId} (${mappedLibName}): Vai trò: ${c.role || 'Nhân vật'} | Ngoại hình & Trang phục: KHÓA TUYỆT ĐỐI 100% THEO NHÂN VẬT THAM CHIẾU TRONG THƯ VIỆN (TUYỆT ĐỐI KHÔNG dùng quần áo/ngoại hình của người trong video gốc)`
+        : `- ${c.charId} (${c.name}): Vai trò: ${c.role || 'Nhân vật'} | Dấu hiệu phân biệt: ${c.appearanceCue || 'Giữ nhất quán'}`;
+    })
+    .join('\n');
+
+  const sigLines = (motionTimeline.signatureMovements || [])
+    .map((m, idx) => `${idx + 1}. ${cleanSourceText(m) || m}`)
+    .join('\n');
+
+  const sceneLines = motionTimeline.scenes
+    .slice(0, 36)
+    .map((sc) => {
+      const actionsText = (sc.characterActions || [])
+        .map((a, aIdx) => {
+          const mappedName =
+            enforceLibraryWardrobeLock && options?.lockedCharacterNames?.[aIdx]
+              ? options.lockedCharacterNames[aIdx]
+              : a.characterName;
+          const cleanAction = cleanSourceText(a.actionGesturePosture) || a.actionGesturePosture;
+          const cleanInteract = cleanSourceText(a.interactions) || a.interactions;
+          return `    • [${a.charId} · ${mappedName}] Vị trí/Quỹ đạo: ${a.positionAndTrajectory}; Hành động/Cử chỉ/Tư thế: ${cleanAction}; Biểu cảm: ${a.expression}; Hướng/Tốc độ/Thời điểm: ${a.directionSpeedTiming}; Tương tác: ${cleanInteract}`;
+        })
+        .join('\n');
+      const cleanRecPrompt = cleanSourceText(sc.recreationPrompt) || sc.recreationPrompt;
+      return [
+        `  [Phân cảnh #${sc.sceneIndex} | ${sc.timeRange} (${sc.startSec}s -> ${sc.endSec}s)]`,
+        `  - Bối cảnh: ${sc.setting} | Đồ vật & bố trí: ${sc.propsAndLayout} | Ánh sáng & biến đổi môi trường: ${sc.lightingAndEnvChange}`,
+        `  - Chuyển động camera: ${sc.cameraMovement}`,
+        actionsText ? `  - Chuyển động & hành động từng nhân vật:\n${actionsText}` : '',
+        `  - Liên tục từ cảnh trước: ${cleanSourceText(sc.continuityFromPrev || 'Khởi đầu') || 'Khởi đầu'} -> Trạng thái cuối cảnh: ${cleanSourceText(sc.endStateForNext || 'Nối tiếp cảnh sau') || 'Nối tiếp cảnh sau'}`,
+        `  - Prompt tái hiện chuyển động & bối cảnh gốc: ${cleanRecPrompt}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+    })
+    .join('\n\n');
+
+  const rulesTable = is100
+    ? `CHẾ ĐỘ BẢO TOÀN HÀNH ĐỘNG: CÓ – SAO CHÉP 100% (BẮT BUỘC TUÂN THỦ TUYỆT ĐỐI)
+BẢNG QUY TẮC BẮT BUỘC:
+- Hành động nhân vật: GIỮ NGUYÊN 100% — KHÔNG tự ý thay đổi, lược bỏ hoặc thêm hành động mới.
+- Trình tự hành động: GIỮ NGUYÊN 100% theo đúng thứ tự phân cảnh và mốc thời gian bản gốc.
+- Cử chỉ, tư thế: GIỮ NGUYÊN 100% từng cử chỉ tay, tư thế cơ thể, biểu cảm.
+- Tương tác nhân vật & đồ vật: GIỮ NGUYÊN 100%.
+- Chuyển động camera (lia, xoay, zoom, tracking, góc quay): GIỮ NGUYÊN 100%.
+- Bối cảnh & bố trí đồ vật: GIỮ NGUYÊN 100%.
+- Thời điểm hành động: BÁM SÁT mốc thời gian bản gốc từng phân cảnh.
+CẤM TUYỆT ĐỐI: Không tự ý sáng tạo cốt truyện khác, không đảo trình tự hành động, không nhầm lẫn hành động giữa các mã nhân vật (CHAR_1, CHAR_2...).`
+    : `CHẾ ĐỘ KIỂM SOÁT CHUYỂN ĐỘNG: KHÔNG – GIỮ 80%, SÁNG TẠO 20% (SÁNG TẠO CÓ KIỂM SOÁT)
+BẢNG QUY TẮC BẮT BUỘC:
+- Hành động nhân vật: GIỮ CỐ ĐỊNH 80% chuỗi hành động cốt lõi và toàn bộ chuyển động đặc trưng; chỉ được phép sáng tạo có kiểm soát TỐI ĐA 20% chi tiết bổ trợ.
+- Trình tự hành động: CƠ BẢN GIỮ NGUYÊN trình tự gốc từ đầu đến cuối.
+- Cử chỉ, tư thế: Được phép biến đổi nhẹ một phần (<= 20%) cho tự nhiên hơn.
+- Tương tác nhân vật & đồ vật: Được phép sáng tạo chi tiết có kiểm soát (<= 20%).
+- Chuyển động camera: ƯU TIÊN GIỮ NGUYÊN bản gốc.
+- Bối cảnh & bố trí đồ vật: ƯU TIÊN GIỮ NGUYÊN bản gốc.
+- Thời điểm hành động: Bám sát bản gốc, chỉ được điều chỉnh nhẹ nhịp chuyển.
+NGUYÊN TẮC BẤT DI BẤT DỊCH:
+- Phần 20% sáng tạo TUYỆT ĐỐI KHÔNG được thay đổi toàn bộ câu chuyện, KHÔNG đảo lộn trình tự hành động và KHÔNG làm mất các "Chuyển động đặc trưng" bên dưới.
+- Phải phân tách rõ ràng phần khóa cố định (80% theo timeline gốc) và phần biến đổi có kiểm soát (<= 20%).`;
+
+  const libraryWardrobePriorityRule = enforceLibraryWardrobeLock
+    ? `\nQUY TẮC ƯU TIÊN TUYỆT ĐỐI TRANG PHỤC THƯ VIỆN (CHỐNG XUNG ĐỘT QUẦN ÁO VIDEO GỐC — BẮT BUỘC):
+- Người dùng ĐÃ KHÓA NHÂN VẬT THAM CHIẾU TỪ THƯ VIỆN${lockedNamesText ? ` (${lockedNamesText})` : ''}.
+- Phương thức Sao chép chuyển động & bối cảnh CHỈ sao chép HÀNH ĐỘNG, QUỸ ĐẠO, CỬ CHỈ, TƯ THẾ, BIỂU CẢM, TƯƠNG TÁC, CHUYỂN ĐỘNG CAMERA VÀ BỐI CẢNH từ video gốc — KHÔNG sao chép người thật hay trang phục của nhân vật trong video gốc.
+- TUYỆT ĐỐI KHÔNG miêu tả, nhắc lại hay đưa quần áo, áo khoác, váy, quần, màu trang phục, kiểu tóc hay khuôn mặt của nhân vật trong video gốc vào bất kỳ trường prompt nào ("detail", "sceneSummary", "actionDetail", "costume", "imagePrompt", "videoPrompt").
+- ƯU TIÊN TUYỆT ĐỐI 100% trang phục gốc & ngoại hình của nhân vật đã khóa trong Thư viện Nhân vật tham chiếu${allowedCostumeText ? ` (${allowedCostumeText})` : ' (theo ảnh tham chiếu thư viện)'}.
+- Nếu trong dữ liệu timeline gốc bên dưới có sót bất kỳ chi tiết nào về quần áo/ngoại hình của nhân vật video gốc, BẮT BUỘC BỎ QUA HOÀN TOÀN và tuyệt đối không chép sang prompt đầu ra.`
+    : '';
+
+  const stageNote =
+    stage === 'idea_expansion'
+      ? `YÊU CẦU TẠI BƯỚC TRIỂN KHAI Ý TƯỞNG:
+- BẢO TOÀN NGUYÊN VẸN dữ liệu chuyển động có cấu trúc dưới đây (KHÔNG bỏ sót nhân vật, KHÔNG xóa mất mốc thời gian hay trình tự phân cảnh).
+- Trong mỗi ý tưởng (title, summary, detail), thể hiện rõ toàn bộ chuỗi hành động theo đúng quy tắc ${is100 ? 'Sao chép 100%' : 'Giữ 80% + Sáng tạo có kiểm soát <= 20% (ghi rõ phần giữ cố định & phần điều chỉnh <=20%)'}.${
+          enforceLibraryWardrobeLock
+            ? '\n- KHÔNG mô tả lại quần áo/trang phục/ngoại hình nhân vật video gốc; gọi đúng tên nhân vật tham chiếu đã khóa từ thư viện.'
+            : ''
+        }`
+      : `YÊU CẦU TẠI BƯỚC XUẤT KỊCH BẢN & PHÂN CẢNH:
+- BẢO TOÀN NGUYÊN VẸN dữ liệu chuyển động đã phân tích (KHÔNG phân tích lại làm mất dữ liệu gốc).
+- Ánh xạ từng phân cảnh đầu ra ("scenes") theo ĐÚNG trình tự thời gian của timeline chuyển động bên dưới.
+- Trong "actionDetail", "cameraMovement", "settingDetail", "videoTimeline", "continuityNote", "sceneEndState", "imagePrompt" và "videoPrompt" PHẢI mô tả đầy đủ: vị trí & quỹ đạo từng nhân vật theo đúng mã CHAR_x, cử chỉ/tư thế/biểu cảm, hướng & tốc độ, tương tác nhân vật-đồ vật, chuyển động camera (lia/xoay/zoom/tracking/góc quay), bối cảnh & sự liên tục giữa các phân cảnh.${
+          enforceLibraryWardrobeLock
+            ? '\n- CẤM XUNG ĐỘT TRANG PHỤC: KHÔNG miêu tả quần áo của nhân vật trong video gốc vào "costume", "actionDetail", "imagePrompt" hay "videoPrompt" — luôn giữ 100% trang phục gốc của nhân vật tham chiếu đã khóa từ thư viện.'
+            : ''
+        }`;
+
+  return `\n========================================================
+DỮ LIỆU PHÂN TÍCH CHUYỂN ĐỘNG & BỐI CẢNH CÓ CẤU TRÚC TỪ VIDEO THAM CHIẾU (ĐÃ KHÓA)
+========================================================
+${rulesTable}${libraryWardrobePriorityRule}
+
+TỔNG QUAN VIDEO THAM CHIẾU:
+- Tổng thời lượng đã quét toàn bộ: ${Math.round(motionTimeline.totalDurationSec)}s (${motionTimeline.scenes.length} phân cảnh tuần tự)
+- Tóm tắt bối cảnh tổng thể: ${motionTimeline.overallSettingSummary || 'Bám sát từng phân cảnh dưới đây'}
+
+DANH SÁCH NHÂN VẬT ĐỊNH DANH XUYÊN SUỐT (KHÔNG ĐƯỢC NHẦM LẪN HÀNH ĐỘNG GIỮA CÁC NHÂN VẬT):
+${charLines || '- CHAR_1: Nhân vật chính xuyên suốt các phân cảnh'}
+
+CÁC CHUYỂN ĐỘNG ĐẶC TRƯNG CỐT LÕI (BẮT BUỘC BẢO TOÀN):
+${sigLines || '1. Toàn bộ chuỗi chuyển động chính trong các phân cảnh bên dưới'}
+
+TIMELINE CHUYỂN ĐỘNG CHI TIẾT THEO TRÌNH TỰ THỜI GIAN:
+${sceneLines}
+
+${stageNote}
+========================================================\n`;
+}
+
 export async function expandStudioIdeaWithAi(params: {
   seedIdea: string;
   settingHint?: string;
@@ -2718,12 +3157,18 @@ export async function expandStudioIdeaWithAi(params: {
   characterSummary?: string;
   characterRefsMeta?: StudioCharacterRefMetaInput[];
   allowFreeCostumeChange?: boolean;
+  referenceAnalysisMode?: ReferenceVideoAnalysisMode;
+  motionPreservationMode?: MotionPreservationMode;
+  motionTimeline?: ReferenceMotionTimeline | null;
   aiProvider?: AiProviderId;
+  geminiModel?: StudioGeminiTextModel;
   useProModel?: boolean;
 }): Promise<{
   ideas: ExpandedCreativeIdeaItem[];
   expandedIdea: string;
   suggestedSetting?: string;
+  motionTimeline?: ReferenceMotionTimeline;
+  motionPreservationMode?: MotionPreservationMode;
   usedProvider: AiProviderId;
   usedModel: string;
 }> {
@@ -2733,19 +3178,13 @@ export async function expandStudioIdeaWithAi(params: {
   }
 
   const ideaCount = Math.max(1, Math.min(15, Math.round(Number(params.ideaCount || 3))));
-  const provider: AiProviderId =
-    params.aiProvider === 'openai' ||
-    params.aiProvider === 'meta' ||
-    params.aiProvider === 'muse2api' ||
-    params.aiProvider === 'xingchi' ||
-    params.aiProvider === 'alibaba'
-      ? params.aiProvider
-      : 'gemini';
-
+  const provider: AiProviderId = normalizeAiProvider(params.aiProvider, 'gemini');
   const allowFreeCostumeChange = params.allowFreeCostumeChange === true;
   const lockBundle = buildLockedCharacterSeedsAndBibles({
     characterRefsMeta: Array.isArray(params.characterRefsMeta) ? params.characterRefsMeta : [],
   });
+  const hasLockedLibraryChars =
+    lockBundle.seeds.length > 0 || Boolean(params.characterSummary?.trim());
   const lockRulesText =
     lockBundle.seeds.length > 0
       ? buildReferenceCharacterLockRules({
@@ -2754,6 +3193,18 @@ export async function expandStudioIdeaWithAi(params: {
           fallbackCostumeBible: lockBundle.canonicalCostumeBible,
         })
       : '';
+
+  const isMotionCopy = params.referenceAnalysisMode === 'motion_copy' && Boolean(params.motionTimeline?.scenes?.length);
+  const resolvedPreservationMode: MotionPreservationMode =
+    params.motionPreservationMode === 'creative_80_20' ? 'creative_80_20' : 'preserve_100';
+  const motionRulesBlock = isMotionCopy
+    ? buildMotionCopyRulesBlock(params.motionTimeline, resolvedPreservationMode, 'idea_expansion', {
+        hasLockedLibraryChars,
+        allowFreeCostumeChange,
+        lockedCharacterNames: lockBundle.seeds.map((s) => s.name),
+        lockedCostumeText: lockBundle.canonicalCostumeBible,
+      })
+    : '';
 
   const styleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
   const outputLang: DerivativeOutputLanguage = params.outputLanguage || 'vi';
@@ -2790,11 +3241,20 @@ ${params.characterSummary?.trim() ? `- Danh sách tên nhân vật tham chiếu 
 - Ngôn ngữ đầu ra: ${OUTPUT_LANG_LABELS[outputLang]}
 ${CREATIVE_CONTEXT_CHARACTER_BOUNDARY_RULES}
 ${lockRulesText ? `\n${lockRulesText}` : ''}
+${motionRulesBlock}
 
 YÊU CẦU BẮT BUỘC CHO TỪNG Ý TƯỞNG TRONG DANH SÁCH (${ideaCount} Ý TƯỞNG):
 1. TẤT CẢ ${ideaCount} ý tưởng PHẢI tuân thủ chặt chẽ chủ đề, thể loại, tinh thần và định hướng ban đầu của người dùng ("${seed}") — KHÔNG đi lạc đề.
 ${
-  params.scriptMode === 'independent_batch' && ideaCount > 1
+  isMotionCopy
+    ? resolvedPreservationMode === 'preserve_100'
+      ? `2. CHẾ ĐỘ BẢO TOÀN HÀNH ĐỘNG 100% ĐANG BẬT:
+   - TUYỆT ĐỐI GIỮ NGUYÊN 100% chuỗi hành động, trình tự phân cảnh, cử chỉ, tư thế, tương tác, chuyển động camera, bối cảnh và thời điểm hành động đã phân tích từ video gốc.
+   - KHÔNG tự ý thêm hành động mới hay thay đổi diễn biến câu chuyện.`
+      : `2. CHẾ ĐỘ GIỮ 80% – SÁNG TẠO 20% ĐANG BẬT:
+   - GIỮ CỐ ĐỊNH 80% hành động, trình tự và toàn bộ chuyển động đặc trưng của video tham chiếu; chỉ sáng tạo có kiểm soát tối đa 20% chi tiết bổ trợ (cử chỉ/tương tác/nhịp chuyển nhẹ).
+   - Trong "detail", ghi rõ cả phần giữ nguyên 80% theo timeline gốc và phần sáng tạo có kiểm soát (<=20%).`
+    : params.scriptMode === 'independent_batch' && ideaCount > 1
     ? `2. QUY TẮC LÔ NHIỀU VIDEO ĐỘC LẬP PHÁI SINH CÙNG MÔ-TÍP:
    - Cả ${ideaCount} ý tưởng đều PHẢI xoay quanh CÙNG MỘT MÔ-TÍP CỐT TRUYỆN & CẤU TRÚC TÌNH HUỐNG CỐT LÕI của ý tưởng gốc ("${seed}"), KHÔNG được sáng tạo sang các câu chuyện ngẫu nhiên khác mô-típ chỉ vì cùng thể loại.
    - Thay đổi rõ rệt nhân vật/nghề nghiệp, phương tiện/cách tiếp cận, bối cảnh cụ thể, ngoại hình/hành vi bất thường và diễn biến kết thúc để mỗi ý tưởng là 1 video độc lập trọn vẹn trong ${durationSec} giây (không liên kết nối tiếp thành tập 1-2-3).`
@@ -2811,7 +3271,7 @@ ${
 4. Mỗi phần tử gồm:
    - "title": Tiêu đề ngắn gọn, gợi tò mò (KHÔNG tự ghi tiền tố "Ý tưởng 01:", hệ thống sẽ tự đánh số).
    - "summary": Đoạn tóm tắt tình huống cốt lõi 2–3 câu súc tích, rõ nhân vật/bối cảnh/sự kiện bất ngờ.
-   - "detail": Triển khai chi tiết diễn biến (Mở đầu - Cao trào - Bước ngoặt - Kết thúc), không gian, ánh sáng, nhịp quay và hành động (khoảng 100–180 chữ) để khi người dùng bấm "Tạo prompt kịch bản", AI giữ nguyên 100% cốt truyện này.
+   - "detail": Triển khai chi tiết diễn biến (Mở đầu - Cao trào - Bước ngoặt - Kết thúc), không gian, ánh sáng, nhịp quay và hành động (khoảng 100–220 chữ) để khi người dùng bấm "Tạo prompt kịch bản", AI giữ nguyên 100% cốt truyện này.
    - "suggestedSetting": 1 câu ngắn mô tả không gian, thời điểm & ánh sáng chủ đạo của riêng ý tưởng này.
 ${SHORT_DRAMA_IDEA_EXPANSION_RULES}
 
@@ -2828,11 +3288,22 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
 }`;
 
   let parsed: any = {};
-  let usedModel = 'gemini-4-hydrogen';
+  let usedModel = 'gemini-3.1-flash-lite';
   const dynamicMaxTokens = Math.min(12288, Math.max(2400, 1400 + ideaCount * 650));
 
   try {
-    if (provider === 'muse2api') {
+    if (provider === 'local_offline') {
+      const localRes = await callLocalOllamaChat({
+        systemPrompt: `Chỉ trả về DUY NHẤT 1 đối tượng JSON thuần túy hợp lệ theo schema với mảng "ideas" có đúng ${ideaCount} phần tử (title, summary, detail, suggestedSetting). Không viết markdown hay giải thích ngoài JSON.`,
+        userPrompt: expandPrompt,
+        jsonMode: true,
+        numCtx: isMotionCopy ? 6144 : 4096,
+        temperature: isMotionCopy && resolvedPreservationMode === 'preserve_100' ? 0.2 : 0.65,
+        timeoutMs: 210_000,
+      });
+      usedModel = `Ollama (${localRes.model})`;
+      parsed = parseAiBlueprintJsonSafe(localRes.text);
+    } else if (provider === 'muse2api') {
       const st = await getMuse2ApiStatus();
       if (!st.reachable || !st.ready) {
         throw new Error(
@@ -2854,7 +3325,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
         prompt: expandPrompt,
         systemPrompt: `Chỉ trả về JSON hợp lệ theo schema với đúng ${ideaCount} phần tử trong mảng "ideas".`,
         jsonMode: true,
-        temperature: 0.78,
+        temperature: isMotionCopy && resolvedPreservationMode === 'preserve_100' ? 0.2 : 0.78,
         timeoutMs: 70_000,
       });
       usedModel = xcRes.model;
@@ -2889,10 +3360,12 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
       const data = (await res.json()) as any;
       parsed = parseAiBlueprintJsonSafe(String(data?.choices?.[0]?.message?.content || '{}'));
     } else {
-      const baseCandidates = params.useProModel
-        ? ['gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-        : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
-      const candidateModels = prioritizeGeminiCandidateModels(baseCandidates);
+      const candidateModels = prioritizeGeminiCandidateModels(
+        resolveStudioGeminiCandidates({
+          geminiModel: params.geminiModel,
+          useProModel: params.useProModel,
+        })
+      );
       let lastErr: any;
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
         const candidateModel = candidateModels[mIdx];
@@ -3031,6 +3504,12 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
     ideas: normalizedIdeas,
     expandedIdea,
     suggestedSetting: first.suggestedSetting || String(parsed?.suggestedSetting || '').trim() || undefined,
+    ...(isMotionCopy && params.motionTimeline
+      ? {
+          motionTimeline: params.motionTimeline,
+          motionPreservationMode: resolvedPreservationMode,
+        }
+      : {}),
     usedProvider: provider,
     usedModel,
   };
@@ -3041,6 +3520,9 @@ async function extractDenseVideoFrames(
   maxFrames = 8
 ): Promise<{ timestampLabel: string; mimeType: string; base64: string }[]> {
   if (!asset.filePath || !fs.existsSync(asset.filePath)) return [];
+  if (asset.cachedKeyframes && asset.cachedKeyframes.length >= Math.min(5, maxFrames)) {
+    return asset.cachedKeyframes.slice(0, maxFrames);
+  }
   const duration = Math.max(1, Number(asset.durationSec || 0));
   const frameCount = Math.max(3, Math.min(maxFrames, duration <= 12 ? 5 : duration <= 35 ? 7 : maxFrames));
   const results: { timestampLabel: string; mimeType: string; base64: string }[] = [];
@@ -3055,7 +3537,7 @@ async function extractDenseVideoFrames(
     try {
       const frameRes = await spawnPromise(
         'ffmpeg',
-        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=720:-2', '-q:v', '4', frameOut],
+        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=512:-2', '-q:v', '5', frameOut],
         STUDIO_ASSETS_DIR,
         15_000
       ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
@@ -3079,22 +3561,834 @@ async function extractDenseVideoFrames(
       }
     }
   }
+  if (results.length > 0) {
+    asset.cachedKeyframes = results;
+  }
   return results;
 }
 
-export async function analyzeReferenceVideosToIdeaPrompt(params: {
-  videos: DerivativeSourceInput[];
-  outputLanguage?: DerivativeOutputLanguage;
-  videoStyle?: StudioVideoStyle;
-  customStylePrompt?: string;
+async function extractVideoSegmentAndDenseFrames(
+  asset: StudioAssetRecord,
+  startSec: number,
+  endSec: number,
+  maxFrames = 10,
+  includeCompactClip = false
+): Promise<{
+  frames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[];
+  clipBase64?: string;
+}> {
+  if (!asset.filePath || !fs.existsSync(asset.filePath)) return { frames: [] };
+  const segStart = Math.max(0, Number(startSec) || 0);
+  const segEnd = Math.max(segStart + 0.5, Number(endSec) || segStart + 10);
+  const segDur = Math.max(0.5, segEnd - segStart);
+  const frameCount = Math.max(3, Math.min(maxFrames, Math.ceil(segDur / 2.5) + 1));
+  const frames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[] = [];
+
+  for (let i = 0; i < frameCount; i += 1) {
+    const frac = frameCount === 1 ? 0.5 : i / (frameCount - 1);
+    const seekSec = Math.max(segStart, Math.min(Math.max(segStart, segEnd - 0.12), segStart + segDur * frac));
+    const frameOut = path.join(
+      STUDIO_ASSETS_DIR,
+      `motion_f_${asset.assetId}_${Date.now()}_${i}_${crypto.randomBytes(2).toString('hex')}.jpg`
+    );
+    try {
+      const frameRes = await spawnPromise(
+        'ffmpeg',
+        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=512:-2', '-q:v', '5', frameOut],
+        STUDIO_ASSETS_DIR,
+        15_000
+      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+      if (frameRes.code === 0 && fs.existsSync(frameOut)) {
+        const jpgBuf = fs.readFileSync(frameOut);
+        if (jpgBuf.byteLength > 500) {
+          frames.push({
+            sec: Number(seekSec.toFixed(1)),
+            timestampLabel: formatSecToMmSs(seekSec),
+            mimeType: 'image/jpeg',
+            base64: jpgBuf.toString('base64'),
+          });
+        }
+      }
+    } finally {
+      try {
+        if (fs.existsSync(frameOut)) fs.unlinkSync(frameOut);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  let clipBase64: string | undefined;
+  if (includeCompactClip) {
+    const clipOut = path.join(
+      STUDIO_ASSETS_DIR,
+      `motion_seg_${asset.assetId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.mp4`
+    );
+    try {
+      const clipRes = await spawnPromise(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          segStart.toFixed(2),
+          '-t',
+          segDur.toFixed(2),
+          '-i',
+          asset.filePath,
+          '-vf',
+          'scale=480:-2,fps=5',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '32',
+          '-an',
+          '-movflags',
+          '+faststart',
+          clipOut,
+        ],
+        STUDIO_ASSETS_DIR,
+        45_000
+      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+      if (clipRes.code === 0 && fs.existsSync(clipOut)) {
+        const stat = fs.statSync(clipOut);
+        if (stat.size > 1024 && stat.size <= 3.5 * 1024 * 1024) {
+          clipBase64 = fs.readFileSync(clipOut).toString('base64');
+        }
+      }
+    } finally {
+      try {
+        if (fs.existsSync(clipOut)) fs.unlinkSync(clipOut);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return { frames, clipBase64 };
+}
+
+async function extractLocalTranscriptForReferenceAsset(asset: StudioAssetRecord): Promise<string> {
+  if (!asset.filePath || !fs.existsSync(asset.filePath)) return '';
+  const tmpDir = path.join(STUDIO_ASSETS_DIR, `local_ref_asr_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`);
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const lines: string[] = [];
+  try {
+    if (asset.hasAudio !== false) {
+      const wavPath = path.join(tmpDir, 'ref_16k.wav');
+      const ff = await spawnPromise(
+        'ffmpeg',
+        ['-y', '-i', asset.filePath, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wavPath],
+        tmpDir,
+        60_000
+      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+      if (ff.code === 0 && fs.existsSync(wavPath)) {
+        const asr = await transcribeAudioWithLocalWhisper({
+          audioPath: wavPath,
+          model: 'small',
+          workDir: tmpDir,
+        }).catch(() => null);
+        if (asr?.segments?.length) {
+          lines.push(
+            '[Lời thoại trích xuất theo mốc thời gian bằng Local Whisper]:',
+            ...asr.segments
+              .slice(0, 60)
+              .map((s) => `- [${formatSecToMmSs(s.startSec)} - ${formatSecToMmSs(s.endSec)}] ${s.text}`)
+          );
+        }
+      }
+    }
+    const ocr = await extractHardsubWithLocalOcr({
+      videoPath: asset.filePath,
+      durationSec: Math.max(1, Number(asset.durationSec || 30)),
+      workDir: tmpDir,
+      fps: 1.0,
+    }).catch(() => null);
+    if (ocr?.segments?.length) {
+      lines.push(
+        '[Chữ trên màn hình trích xuất theo mốc thời gian bằng RapidOCR]:',
+        ...ocr.segments
+          .slice(0, 40)
+          .map((s) => `- [${formatSecToMmSs(s.startSec)} - ${formatSecToMmSs(s.endSec)}] ${s.text}`)
+      );
+    }
+  } catch {
+    // non-fatal enrichment
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+  return lines.join('\n').slice(0, 4500);
+}
+
+async function analyzeReferenceVideosMotionCopyTimeline(params: {
+  contexts: EnrichedVideoContext[];
+  outputLang: DerivativeOutputLanguage;
+  styleMeta: { labelVi: string; visualToneVi: string };
   characterSummary?: string;
+  characterRefsMeta?: StudioCharacterRefMetaInput[];
   allowFreeCostumeChange?: boolean;
-  aiProvider?: AiProviderId;
+  provider: AiProviderId;
+  geminiModel?: StudioGeminiTextModel;
   useProModel?: boolean;
 }): Promise<{
   detailedPrompt: string;
   suggestedSetting?: string;
   sceneHighlights: string[];
+  motionTimeline: ReferenceMotionTimeline;
+  watchedVideoCount: number;
+  usedProvider: AiProviderId;
+  usedModel: string;
+}> {
+  const { contexts, outputLang, styleMeta, characterSummary, provider, geminiModel, useProModel } = params;
+  const lockedCharacterRefs = Array.isArray(params.characterRefsMeta) ? params.characterRefsMeta : [];
+  const allowFreeCostumeChange = params.allowFreeCostumeChange === true;
+  const hasLockedLibraryChars = lockedCharacterRefs.length > 0 || Boolean(characterSummary?.trim());
+  const enforceLibraryWardrobeLock = hasLockedLibraryChars && !allowFreeCostumeChange;
+  const lockedLibraryCostumeText = lockedCharacterRefs
+    .map((c) => String(c.syncProfile?.costume || '').trim())
+    .filter(Boolean)
+    .join(' | ');
+  const lockedLibraryRoster = lockedCharacterRefs
+    .map((c, idx) => {
+      const nm = String(c.name || `Nhân vật ${idx + 1}`).trim();
+      const cst = String(c.syncProfile?.costume || '').trim();
+      return `- CHAR_${idx + 1}: "${nm}" — Ngoại hình & trang phục KHÓA CỨNG 100% theo ảnh thư viện tham chiếu${cst ? ` (${cst})` : ''}`;
+    })
+    .join('\n');
+
+  const dossierLines = contexts.map((ctx) => {
+    const s = ctx.source;
+    return [
+      `=== VIDEO THAM CHIẾU #${ctx.index + 1} ===`,
+      `- Nguồn: ${s.localAssetId ? 'Video người dùng tải lên' : s.platformLabel}`,
+      `- Tiêu đề: ${s.translatedTitle ? `${s.translatedTitle} (Gốc: ${s.title})` : s.title}`,
+      `- Thời lượng: ${s.duration > 0 ? `${Math.round(s.duration)} giây` : 'Chưa rõ'}`,
+      ctx.description ? `- Mô tả: ${ctx.description.slice(0, 500)}` : '',
+      ctx.captionsText ? `- Lời thoại / Phụ đề trích xuất:\n${ctx.captionsText.slice(0, 2200)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  });
+
+  // Build chronological analysis windows covering the ENTIRE duration of the primary/all reference video(s)
+  interface MotionChunkPlan {
+    videoIndex: number;
+    videoTitle: string;
+    asset: StudioAssetRecord | null;
+    startSec: number;
+    endSec: number;
+    globalOffsetSec: number;
+    fallbackImages: { timestampLabel: string; mimeType: string; base64: string }[];
+  }
+
+  const chunkPlans: MotionChunkPlan[] = [];
+  let runningOffset = 0;
+  const CHUNK_LEN_SEC = 45;
+  const MAX_CHUNKS = 10; // Covers up to 7.5 full minutes with 50% fewer API calls
+
+  for (let i = 0; i < contexts.length && chunkPlans.length < MAX_CHUNKS; i += 1) {
+    const ctx = contexts[i];
+    const src = ctx.source;
+    const title = src.translatedTitle || src.title;
+    const asset = src.localAssetId ? getStudioAsset(src.localAssetId) : null;
+    const vidDur = Math.max(4, Math.round(Number(asset?.durationSec || src.duration || 20)));
+
+    if (asset?.filePath && fs.existsSync(asset.filePath)) {
+      const numChunks = Math.max(1, Math.min(MAX_CHUNKS - chunkPlans.length, Math.ceil(vidDur / CHUNK_LEN_SEC)));
+      const exactStep = vidDur / numChunks;
+      for (let c = 0; c < numChunks; c += 1) {
+        const sSec = Number((c * exactStep).toFixed(1));
+        const eSec = Number((c === numChunks - 1 ? vidDur : (c + 1) * exactStep).toFixed(1));
+        chunkPlans.push({
+          videoIndex: i,
+          videoTitle: title,
+          asset,
+          startSec: sSec,
+          endSec: eSec,
+          globalOffsetSec: runningOffset,
+          fallbackImages: [],
+        });
+      }
+      runningOffset += vidDur;
+    } else {
+      const fallbackImages: { timestampLabel: string; mimeType: string; base64: string }[] = [];
+      if (src.keyframes && src.keyframes.length > 0) {
+        src.keyframes.slice(0, 8).forEach((kf, idx) => {
+          const p = parseDataUrlToBuffer(kf);
+          if (p) {
+            const approxSec = Math.round((vidDur * idx) / Math.max(1, src.keyframes!.length - 1));
+            fallbackImages.push({
+              timestampLabel: formatSecToMmSs(approxSec),
+              mimeType: p.mimeType,
+              base64: p.buffer.toString('base64'),
+            });
+          }
+        });
+      } else if (ctx.thumbnail) {
+        fallbackImages.push({
+          timestampLabel: formatSecToMmSs(0),
+          mimeType: ctx.thumbnail.mimeType,
+          base64: ctx.thumbnail.buffer.toString('base64'),
+        });
+      }
+      chunkPlans.push({
+        videoIndex: i,
+        videoTitle: title,
+        asset: null,
+        startSec: 0,
+        endSec: vidDur,
+        globalOffsetSec: runningOffset,
+        fallbackImages,
+      });
+      runningOffset += vidDur;
+    }
+  }
+
+  const totalDurationSec = Math.max(1, Math.round(runningOffset));
+
+  // If local_offline with text-only Ollama, enrich local assets with local Whisper + RapidOCR timeline cues
+  let localAudioOcrCues = '';
+  if (provider === 'local_offline') {
+    const resolved = await resolveBestLocalOllamaModel();
+    const hasVision = resolved.models.some((m) => isOllamaVisionModel(m));
+    if (!hasVision) {
+      const cueParts: string[] = [];
+      for (const ctx of contexts.slice(0, 2)) {
+        if (ctx.source.localAssetId) {
+          const asset = getStudioAsset(ctx.source.localAssetId);
+          if (asset) {
+            const cues = await extractLocalTranscriptForReferenceAsset(asset);
+            if (cues) cueParts.push(cues);
+          }
+        }
+      }
+      localAudioOcrCues = cueParts.join('\n\n');
+    }
+  }
+
+  const mergedCharactersMap = new Map<string, ReferenceMotionCharacter>();
+  const mergedScenes: ReferenceMotionScene[] = [];
+  const mergedSignatures = new Set<string>();
+  let overallSettingSummary = '';
+  let previousEndState = 'Khởi đầu video tham chiếu';
+  let usedModel = 'gemini-3.1-flash-lite';
+
+  for (let chunkIdx = 0; chunkIdx < chunkPlans.length; chunkIdx += 1) {
+    const plan = chunkPlans[chunkIdx];
+    const absStart = Math.round(plan.globalOffsetSec + plan.startSec);
+    const absEnd = Math.max(absStart + 1, Math.round(plan.globalOffsetSec + plan.endSec));
+    const chunkRangeLabel = `${formatSecToMmSs(absStart)} - ${formatSecToMmSs(absEnd)}`;
+    const expectedSubScenes = Math.max(2, Math.min(6, Math.round((absEnd - absStart) / 5)));
+
+    let chunkFrames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[] = [];
+    let chunkClipBase64: string | undefined;
+
+    if (plan.asset) {
+      const attachCompactClip = provider === 'gemini' && (plan.asset.durationSec || 0) <= 50;
+      const extracted = await extractVideoSegmentAndDenseFrames(
+        plan.asset,
+        plan.startSec,
+        plan.endSec,
+        8,
+        attachCompactClip
+      );
+      chunkFrames = extracted.frames.map((f) => ({
+        ...f,
+        sec: Number((plan.globalOffsetSec + f.sec).toFixed(1)),
+        timestampLabel: formatSecToMmSs(plan.globalOffsetSec + f.sec),
+      }));
+      chunkClipBase64 = extracted.clipBase64;
+    } else {
+      chunkFrames = plan.fallbackImages.map((img, i) => ({
+        sec: Number((absStart + ((absEnd - absStart) * i) / Math.max(1, plan.fallbackImages.length - 1)).toFixed(1)),
+        ...img,
+      }));
+    }
+
+    const existingCharRegistry = Array.from(mergedCharactersMap.values())
+      .map((c) =>
+        enforceLibraryWardrobeLock
+          ? `- ${c.charId}: ${c.name} (${c.role}) — Khóa 100% ngoại hình & trang phục gốc từ thư viện tham chiếu`
+          : `- ${c.charId}: ${c.name} (${c.role}) — ${c.appearanceCue}`
+      )
+      .join('\n');
+
+    const libraryWardrobeLockDirective = enforceLibraryWardrobeLock
+      ? `\nQUY TẮC KHÓA NHÂN VẬT THƯ VIỆN THAM CHIẾU (ƯU TIÊN TUYỆT ĐỐI — CHỐNG XUNG ĐỘT TRANG PHỤC):
+${lockedLibraryRoster || `- Danh sách nhân vật tham chiếu đã khóa: ${characterSummary?.trim()}`}
+- ĐÃ KHÓA NHÂN VẬT TỪ THƯ VIỆN: Chỉ phân tích và sao chép HÀNH ĐỘNG, VỊ TRÍ/QUỸ ĐẠO, CỬ CHỈ, TƯ THẾ, BIỂU CẢM, TƯƠNG TÁC, CHUYỂN ĐỘNG CAMERA VÀ BỐI CẢNH từ video gốc.
+- TUYỆT ĐỐI KHÔNG miêu tả lại quần áo, áo khoác, váy, quần, màu sắc/chất liệu trang phục, kiểu tóc, màu tóc hay gương mặt của nhân vật trong video gốc vào BẤT KỲ trường nào ("appearanceCue", "actionGesturePosture", "interactions", "continuityFromPrev", "endStateForNext", "signatureMovements", "recreationPrompt").
+- Khi viết tên nhân vật tương ứng (CHAR_1, CHAR_2...), ưu tiên dùng ĐÚNG tên nhân vật tham chiếu trong thư viện ở trên để ánh xạ vai diễn.
+- Trường "appearanceCue" BẮT BUỘC chỉ ghi ngắn: "Khóa 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu từ thư viện" (KHÔNG mô tả quần áo video gốc).
+- Trường "recreationPrompt": CHỈ mô tả chuyển động, hành động, tư thế, biểu cảm, tương tác, camera và bối cảnh — KHÔNG viết bất kỳ mô tả trang phục/quần áo nào của người trong video gốc để ưu tiên 100% trang phục gốc của nhân vật trong thư viện tham chiếu.`
+      : '';
+
+    const chunkPrompt = `Bạn là Chuyên gia Phân tích Chuyển động Điện ảnh & Tái hiện Bối cảnh AI (Motion & Scene Continuity Analyst).
+CHẾ ĐỘ: PHƯƠNG THỨC 2 — XEM VÀ SAO CHÉP CHUYỂN ĐỘNG, BỐI CẢNH THEO TRÌNH TỰ THỜI GIAN.
+
+ĐOẠN VIDEO ĐANG PHÂN TÍCH: Đoạn ${chunkIdx + 1}/${chunkPlans.length} — "${plan.videoTitle}"
+KHUNG THỜI GIAN TUYỆT ĐỐI CỦA ĐOẠN NÀY: ${chunkRangeLabel} (${absStart}s đến ${absEnd}s / Tổng video ${totalDurationSec}s)
+- Ngôn ngữ đầu ra: ${OUTPUT_LANG_LABELS[outputLang]}
+- Phong cách định hướng: ${styleMeta.labelVi} (${styleMeta.visualToneVi})
+${!enforceLibraryWardrobeLock && characterSummary?.trim() ? `- Lưu ý nhân vật tham chiếu của người dùng (dùng làm tham khảo vai trò): ${characterSummary.trim()}` : ''}${libraryWardrobeLockDirective}
+${
+  existingCharRegistry
+    ? `\nDANH SÁCH NHÂN VẬT ĐÃ ĐỊNH DANH TỪ ĐOẠN TRƯỚC (BẮT BUỘC DÙNG LẠI ĐÚNG MÃ CHAR_x, KHÔNG ĐỔI TÊN/NHẦM LẪN NHÂN VẬT):\n${existingCharRegistry}`
+    : `\nĐỊNH DANH NHÂN VẬT: Gán mã cố định CHAR_1, CHAR_2, CHAR_3... cho từng nhân vật xuất hiện để theo dõi xuyên suốt nhiều phân cảnh mà không bị nhầm lẫn.`
+}
+${chunkIdx > 0 ? `- TRẠNG THÁI CUỐI ĐOẠN TRƯỚC CẦN NỐI TIẾP LIỀN MẠCH: ${previousEndState}` : ''}
+
+TƯ LIỆU BỔ SUNG:
+${dossierLines.join('\n\n')}
+${localAudioOcrCues ? `\nDỮ LIỆU ÂM THANH & CHỮ CỨNG CỤC BỘ:\n${localAudioOcrCues}` : ''}
+
+NHIỆM VỤ BẮT BUỘC CHO ĐOẠN [${chunkRangeLabel}]:
+Chia đoạn [${absStart}s -> ${absEnd}s] thành khoảng ${expectedSubScenes} phân cảnh nhỏ liên tiếp bao phủ 100% thời lượng từ ${absStart}s đến ${absEnd}s (KHÔNG bỏ trống giây nào).
+Với MỖI phân cảnh nhỏ, BẮT BUỘC phân tích đầy đủ 7 hạng mục:
+1. Vị trí và chuyển động của từng nhân vật (gắn đúng mã CHAR_x, vị trí trái/giữa/phải/tiền cảnh/hậu cảnh, quỹ đạo di chuyển).
+2. Hành động cụ thể, cử chỉ tay/chân/đầu, tư thế cơ thể và biểu cảm khuôn mặt của từng nhân vật${enforceLibraryWardrobeLock ? ' (KHÔNG mô tả quần áo/ngoại hình người trong video gốc)' : ''}.
+3. Hướng di chuyển, tốc độ (chậm/trung bình/nhanh/đột ngột) và mốc thời điểm bắt đầu/kết thúc hành động trong cảnh.
+4. Sự tương tác cụ thể giữa các nhân vật với nhau và giữa nhân vật với đồ vật/đạo cụ.
+5. Chuyển động camera: lia (pan), xoay (tilt/orbit), zoom (in/out), tracking, góc quay (toàn cảnh/trung cảnh/cận cảnh/góc thấp/góc cao).
+6. Bối cảnh, vị trí đồ vật/đạo cụ cố định, ánh sáng và sự thay đổi môi trường.
+7. Sự liên tục của hành động từ phân cảnh trước ("continuityFromPrev") đến trạng thái cuối ("endStateForNext"), và viết "recreationPrompt" tái hiện chính xác toàn bộ chuyển động & bối cảnh của phân cảnh này theo đúng trình tự gốc${enforceLibraryWardrobeLock ? ' (KHÔNG chèn mô tả trang phục/ngoại hình nhân vật video gốc; giữ nguyên trang phục gốc của nhân vật tham chiếu từ thư viện)' : ''}.
+
+TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không giải thích thừa):
+{
+  "overallSettingSummary": "Tóm tắt ngắn gọn bối cảnh & ánh sáng chủ đạo",
+  "characters": [
+    {
+      "charId": "CHAR_1",
+      "name": "${enforceLibraryWardrobeLock && lockedCharacterRefs[0]?.name ? lockedCharacterRefs[0].name : 'Tên/vai nhân vật ngắn gọn'}",
+      "role": "Vai trò trong video",
+      "appearanceCue": "${enforceLibraryWardrobeLock ? 'Khóa 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu từ thư viện' : 'Dấu hiệu nhận diện để phân biệt rõ với các nhân vật khác'}"
+    }
+  ],
+  "signatureMovements": [
+    "Mô tả ngắn 1 chuyển động đặc trưng quan trọng nhất trong đoạn này${enforceLibraryWardrobeLock ? ' (không mô tả quần áo video gốc)' : ''}"
+  ],
+  "scenes": [
+    {
+      "startSec": ${absStart},
+      "endSec": ${Math.min(absEnd, absStart + Math.max(2, Math.round((absEnd - absStart) / expectedSubScenes)))},
+      "setting": "Mô tả chi tiết không gian, địa điểm",
+      "propsAndLayout": "Vị trí các đồ vật, đạo cụ chính trong khung hình",
+      "lightingAndEnvChange": "Ánh sáng, màu sắc và biến đổi môi trường",
+      "cameraMovement": "Góc quay + chuyển động camera chi tiết (lia/xoay/zoom/tracking)",
+      "characterActions": [
+        {
+          "charId": "CHAR_1",
+          "characterName": "${enforceLibraryWardrobeLock && lockedCharacterRefs[0]?.name ? lockedCharacterRefs[0].name : 'Tên/vai nhân vật'}",
+          "positionAndTrajectory": "Vị trí ban đầu và quỹ đạo di chuyển trong khung hình",
+          "actionGesturePosture": "Hành động cụ thể, cử chỉ tay chân, tư thế cơ thể${enforceLibraryWardrobeLock ? ' (không mô tả quần áo video gốc)' : ''}",
+          "expression": "Biểu cảm khuôn mặt và ánh mắt",
+          "directionSpeedTiming": "Hướng di chuyển, tốc độ và thời điểm bắt đầu/kết thúc",
+          "interactions": "Tương tác với nhân vật khác hoặc đồ vật"
+        }
+      ],
+      "continuityFromPrev": "Nối tiếp mượt mà từ hành động/vị trí cuối phân cảnh trước",
+      "endStateForNext": "Tư thế, vị trí nhân vật & góc máy tại giây cuối phân cảnh này",
+      "recreationPrompt": "Prompt chi tiết tái hiện chuẩn xác 100% chuyển động, cử chỉ, tương tác, camera và bối cảnh của phân cảnh này${enforceLibraryWardrobeLock ? ' (chỉ gọi tên nhân vật thư viện đã khóa, TUYỆT ĐỐI KHÔNG mô tả quần áo/ngoại hình nhân vật trong video gốc)' : ''}"
+    }
+  ]
+}`;
+
+    let parsedChunk: any = {};
+    const openAiChunkUrls = chunkFrames.slice(0, 8).map((f) => `data:${f.mimeType};base64,${f.base64}`);
+
+    if (provider === 'local_offline') {
+      const localRes = await callLocalOllamaChat({
+        systemPrompt:
+          'Bạn là chuyên gia phân tích chuyển động video theo timeline. Chỉ trả về DUY NHẤT 1 JSON object hợp lệ đúng cấu trúc characters, signatureMovements, overallSettingSummary, scenes.',
+        userPrompt: chunkPrompt,
+        jsonMode: true,
+        numCtx: 6144,
+        temperature: 0.2,
+        imagesBase64: chunkFrames.slice(0, 6).map((f) => f.base64),
+        timeoutMs: 240_000,
+      });
+      usedModel = `Ollama (${localRes.model})`;
+      parsedChunk = parseAiBlueprintJsonSafe(localRes.text);
+    } else if (provider === 'muse2api') {
+      const st = await getMuse2ApiStatus();
+      if (!st.reachable || !st.ready) {
+        throw new Error(
+          st.error || 'Muse2API chưa sẵn sàng hoặc chưa có tài khoản muse.ai hợp lệ.'
+        );
+      }
+      usedModel = 'muse-spark (Muse2API)';
+      const raw = await chatWithMuse2ApiSpark([
+        {
+          role: 'system',
+          content: 'Chỉ trả về 1 đối tượng JSON hợp lệ đúng schema motion timeline, không giải thích ngoài JSON.',
+        },
+        { role: 'user', content: chunkPrompt },
+      ]);
+      parsedChunk = parseAiBlueprintJsonSafe(raw);
+    } else if (provider === 'xingchi') {
+      const xcRes = await callXingchiCompletion({
+        prompt: chunkPrompt,
+        systemPrompt: 'Chỉ trả về 1 đối tượng JSON hợp lệ đúng schema motion timeline.',
+        imageDataUrls: openAiChunkUrls.slice(0, 6),
+        jsonMode: true,
+        temperature: 0.25,
+        timeoutMs: 85_000,
+      });
+      usedModel = xcRes.model;
+      parsedChunk = parseAiBlueprintJsonSafe(xcRes.text);
+    } else if (provider === 'openai' || provider === 'meta' || provider === 'alibaba') {
+      const cfg = resolveOpenAiCompatibleConfig(provider);
+      if (!cfg.apiKey) {
+        throw new Error(`Chưa cấu hình ${cfg.envName} trong Settings > Secrets hoặc tệp .env.`);
+      }
+      usedModel = cfg.model;
+      const contentPayload: any =
+        openAiChunkUrls.length > 0
+          ? [
+              { type: 'text', text: chunkPrompt },
+              ...openAiChunkUrls.slice(0, 6).map((url) => ({
+                type: 'image_url',
+                image_url: { url },
+              })),
+            ]
+          : chunkPrompt;
+      const sendReq = async (payload: any) =>
+        fetch(`${cfg.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+          body: JSON.stringify({
+            model: cfg.model,
+            messages: [
+              { role: 'system', content: 'Chỉ trả về 1 đối tượng JSON hợp lệ đúng schema motion timeline.' },
+              { role: 'user', content: payload },
+            ],
+            response_format: { type: 'json_object' },
+            temperature: 0.25,
+          }),
+          signal: AbortSignal.timeout(80_000),
+        });
+      let res = await sendReq(contentPayload);
+      if (!res.ok && Array.isArray(contentPayload)) {
+        res = await sendReq(chunkPrompt);
+      }
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`${cfg.label} lỗi HTTP ${res.status}: ${errBody.slice(0, 180) || res.statusText}`);
+      }
+      const data = (await res.json()) as any;
+      parsedChunk = parseAiBlueprintJsonSafe(String(data?.choices?.[0]?.message?.content || '{}'));
+    } else {
+      const candidateModels = prioritizeGeminiCandidateModels(
+        resolveStudioGeminiCandidates({ geminiModel, useProModel })
+      );
+
+      const nativeChunkParts: any[] = [];
+      const frameOnlyChunkParts: any[] = [];
+      if (chunkClipBase64) {
+        nativeChunkParts.push({
+          text: `[Đoạn video đầy đủ ${chunkIdx + 1}/${chunkPlans.length}: mốc ${chunkRangeLabel}]`,
+        });
+        nativeChunkParts.push({
+          inlineData: { mimeType: 'video/mp4', data: chunkClipBase64 },
+        });
+      }
+      for (const f of chunkFrames) {
+        const lbl = { text: `[Khung hình tại mốc ${f.timestampLabel}]` };
+        const img = { inlineData: { mimeType: f.mimeType, data: f.base64 } };
+        frameOnlyChunkParts.push(lbl, img);
+        if (!chunkClipBase64) nativeChunkParts.push(lbl, img);
+      }
+
+      let lastErr: any;
+      for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
+        const candidateModel = candidateModels[mIdx];
+        const isLastCandidate = mIdx === candidateModels.length - 1;
+        const timeoutMs = chunkClipBase64 ? 85_000 : isLastCandidate ? 55_000 : 35_000;
+        const callChunk = async (mediaParts: any[]) => {
+          const { result } = await executeWithGeminiKeyFailover(
+            ({ ai }) =>
+              retryWithGeminiBackoff(
+                () =>
+                  ai.models.generateContent({
+                    model: candidateModel,
+                    contents: { parts: [...mediaParts, { text: chunkPrompt }] },
+                    config: {
+                      httpOptions: { timeout: timeoutMs },
+                      maxOutputTokens: 8192,
+                      ...(candidateModel.startsWith('gemini-4-')
+                        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                        : {}),
+                      systemInstruction:
+                        'Phân tích chính xác từng giây chuyển động nhân vật, cử chỉ, tư thế, tương tác, chuyển động camera và bối cảnh trong đoạn video; trả về JSON thuần túy đúng cấu trúc.',
+                      responseMimeType: 'application/json',
+                    },
+                  }),
+                isLastCandidate ? [900] : []
+              ),
+            {
+              label: `Phân tích chuyển động đoạn ${chunkIdx + 1}/${chunkPlans.length}`,
+              distributeKeys: true,
+            }
+          );
+          return result;
+        };
+
+        try {
+          let response;
+          try {
+            response = await callChunk(nativeChunkParts.length > 0 ? nativeChunkParts : frameOnlyChunkParts);
+          } catch (nativeErr: any) {
+            if (chunkClipBase64 && frameOnlyChunkParts.length > 0) {
+              response = await callChunk(frameOnlyChunkParts);
+            } else {
+              throw nativeErr;
+            }
+          }
+          parsedChunk = parseAiBlueprintJsonSafe(response.text || '{}');
+          usedModel = `${candidateModel} (Motion ${chunkPlans.length} đoạn)`;
+          lastErr = null;
+          break;
+        } catch (err: any) {
+          lastErr = err;
+          markGeminiModelOverloaded(candidateModel, err);
+          if (!shouldFallbackGeminiModel(err) && !(err instanceof SyntaxError)) {
+            throw err;
+          }
+          if (isLastCandidate) throw err;
+        }
+      }
+      if (lastErr) throw lastErr;
+    }
+
+    if (!overallSettingSummary && String(parsedChunk?.overallSettingSummary || '').trim()) {
+      overallSettingSummary = String(parsedChunk.overallSettingSummary).trim();
+    }
+
+    const sanitizeIfLocked = (txt: string) =>
+      enforceLibraryWardrobeLock
+        ? stripConflictingSourceWardrobePhrases(txt, lockedLibraryCostumeText) || txt
+        : txt;
+
+    const rawChars: any[] = Array.isArray(parsedChunk?.characters) ? parsedChunk.characters : [];
+    rawChars.forEach((ch, idx) => {
+      const charId = String(ch?.charId || `CHAR_${mergedCharactersMap.size + idx + 1}`)
+        .trim()
+        .toUpperCase()
+        .replace(/\s+/g, '_');
+      if (!mergedCharactersMap.has(charId)) {
+        const slotIdx = mergedCharactersMap.size;
+        const mappedLibRef = enforceLibraryWardrobeLock ? lockedCharacterRefs[slotIdx] : undefined;
+        mergedCharactersMap.set(charId, {
+          charId,
+          name:
+            mappedLibRef?.name?.trim() ||
+            String(ch?.name || `Nhân vật ${slotIdx + 1}`).trim(),
+          role: String(ch?.role || 'Nhân vật trong cảnh').trim(),
+          appearanceCue: enforceLibraryWardrobeLock
+            ? 'Khóa 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu từ thư viện'
+            : String(ch?.appearanceCue || '').trim(),
+        });
+      }
+    });
+
+    const rawSigs: any[] = Array.isArray(parsedChunk?.signatureMovements) ? parsedChunk.signatureMovements : [];
+    rawSigs.forEach((sig) => {
+      const s = sanitizeIfLocked(String(sig || '').trim());
+      if (s && mergedSignatures.size < 12) mergedSignatures.add(s);
+    });
+
+    const rawScenes: any[] = Array.isArray(parsedChunk?.scenes) ? parsedChunk.scenes : [];
+    if (rawScenes.length > 0) {
+      const stepDur = Math.max(1, (absEnd - absStart) / rawScenes.length);
+      rawScenes.forEach((sc, idx) => {
+        let sSec = Number(sc?.startSec);
+        let eSec = Number(sc?.endSec);
+        if (!Number.isFinite(sSec) || sSec < absStart - 1 || sSec >= absEnd) {
+          sSec = absStart + idx * stepDur;
+        }
+        if (!Number.isFinite(eSec) || eSec <= sSec || eSec > absEnd + 2) {
+          eSec = idx === rawScenes.length - 1 ? absEnd : Math.min(absEnd, sSec + stepDur);
+        }
+        const cleanStart = Math.max(0, Math.round(sSec));
+        const cleanEnd = Math.max(cleanStart + 1, Math.round(eSec));
+
+        const rawActions: any[] = Array.isArray(sc?.characterActions) ? sc.characterActions : [];
+        const characterActions: ReferenceMotionCharacterAction[] = rawActions
+          .filter((a) => a && typeof a === 'object')
+          .map((a, aIdx) => {
+            const cId = String(a.charId || `CHAR_${aIdx + 1}`)
+              .trim()
+              .toUpperCase()
+              .replace(/\s+/g, '_');
+            const mappedLibRef = enforceLibraryWardrobeLock ? lockedCharacterRefs[aIdx] : undefined;
+            const cName =
+              mergedCharactersMap.get(cId)?.name ||
+              mappedLibRef?.name?.trim() ||
+              String(a.characterName || `Nhân vật ${aIdx + 1}`).trim();
+            if (!mergedCharactersMap.has(cId)) {
+              mergedCharactersMap.set(cId, {
+                charId: cId,
+                name: cName,
+                role: 'Nhân vật trong cảnh',
+                appearanceCue: enforceLibraryWardrobeLock
+                  ? 'Khóa 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu từ thư viện'
+                  : '',
+              });
+            }
+            return {
+              charId: cId,
+              characterName: cName,
+              positionAndTrajectory: String(a.positionAndTrajectory || 'Trong khung hình chính').trim(),
+              actionGesturePosture: sanitizeIfLocked(String(a.actionGesturePosture || '').trim()),
+              expression: String(a.expression || 'Tự nhiên theo tình huống').trim(),
+              directionSpeedTiming: String(a.directionSpeedTiming || `${formatSecToMmSs(cleanStart)} -> ${formatSecToMmSs(cleanEnd)}`).trim(),
+              interactions: sanitizeIfLocked(String(a.interactions || 'Không có tương tác đặc biệt').trim()),
+            };
+          });
+
+        const setting = String(sc?.setting || overallSettingSummary || 'Bối cảnh video tham chiếu').trim();
+        const propsAndLayout = String(sc?.propsAndLayout || 'Giữ đúng bố trí đồ vật theo bản gốc').trim();
+        const lightingAndEnvChange = String(sc?.lightingAndEnvChange || 'Ánh sáng đồng nhất theo bản gốc').trim();
+        const cameraMovement = String(sc?.cameraMovement || 'Góc máy bám theo chuyển động bản gốc').trim();
+        const continuityFromPrev = sanitizeIfLocked(String(sc?.continuityFromPrev || previousEndState).trim());
+        const endStateForNext = sanitizeIfLocked(String(sc?.endStateForNext || 'Kết thúc động tác, chuyển mượt sang cảnh kế tiếp').trim());
+        const rawRecPrompt = String(sc?.recreationPrompt || '').trim();
+        const recreationPrompt =
+          (rawRecPrompt ? sanitizeIfLocked(rawRecPrompt) : '') ||
+          `[${formatSecToMmSs(cleanStart)} - ${formatSecToMmSs(cleanEnd)}] ${setting}. Camera: ${cameraMovement}. ${characterActions
+            .map((a) => `${a.characterName} (${a.charId}): ${a.actionGesturePosture}, ${a.positionAndTrajectory}, biểu cảm ${a.expression}`)
+            .join('; ')}.`;
+
+        previousEndState = endStateForNext;
+        mergedScenes.push({
+          sceneIndex: mergedScenes.length + 1,
+          startSec: cleanStart,
+          endSec: cleanEnd,
+          timeRange: `${formatSecToMmSs(cleanStart)} - ${formatSecToMmSs(cleanEnd)}`,
+          setting,
+          propsAndLayout,
+          lightingAndEnvChange,
+          cameraMovement,
+          characterActions,
+          continuityFromPrev,
+          endStateForNext,
+          recreationPrompt,
+        });
+      });
+    } else {
+      mergedScenes.push({
+        sceneIndex: mergedScenes.length + 1,
+        startSec: absStart,
+        endSec: absEnd,
+        timeRange: chunkRangeLabel,
+        setting: overallSettingSummary || `Bối cảnh đoạn ${chunkIdx + 1} của "${plan.videoTitle}"`,
+        propsAndLayout: 'Bố trí đồ vật bám sát video tham chiếu',
+        lightingAndEnvChange: 'Ánh sáng đồng bộ theo video tham chiếu',
+        cameraMovement: 'Góc máy và chuyển động camera bám sát video gốc',
+        characterActions: [
+          {
+            charId: 'CHAR_1',
+            characterName:
+              mergedCharactersMap.get('CHAR_1')?.name ||
+              (enforceLibraryWardrobeLock && lockedCharacterRefs[0]?.name?.trim()) ||
+              'Nhân vật chính',
+            positionAndTrajectory: 'Vị trí trung tâm khung hình',
+            actionGesturePosture: `Thực hiện chuỗi hành động theo đúng đoạn ${chunkRangeLabel}`,
+            expression: 'Tự nhiên theo diễn biến gốc',
+            directionSpeedTiming: chunkRangeLabel,
+            interactions: 'Tương tác theo video tham chiếu',
+          },
+        ],
+        continuityFromPrev: previousEndState,
+        endStateForNext: `Kết thúc đoạn ${chunkRangeLabel}`,
+        recreationPrompt: `Tái hiện trung thực đoạn ${chunkRangeLabel} của video "${plan.videoTitle}" theo đúng trình tự chuyển động, góc quay và bối cảnh gốc.`,
+      });
+    }
+  }
+
+  if (mergedCharactersMap.size === 0) {
+    mergedCharactersMap.set('CHAR_1', {
+      charId: 'CHAR_1',
+      name: (enforceLibraryWardrobeLock && lockedCharacterRefs[0]?.name?.trim()) || 'Nhân vật chính',
+      role: 'Nhân vật xuyên suốt video tham chiếu',
+      appearanceCue: enforceLibraryWardrobeLock
+        ? 'Khóa 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu từ thư viện'
+        : 'Giữ nhất quán xuyên suốt các phân cảnh',
+    });
+  }
+
+  const motionTimeline: ReferenceMotionTimeline = {
+    analysisMode: 'motion_copy',
+    totalDurationSec,
+    chunkCount: chunkPlans.length,
+    characters: Array.from(mergedCharactersMap.values()),
+    scenes: mergedScenes,
+    overallSettingSummary:
+      overallSettingSummary ||
+      mergedScenes[0]?.setting ||
+      'Bối cảnh đồng bộ theo video tham chiếu',
+    signatureMovements:
+      mergedSignatures.size > 0
+        ? Array.from(mergedSignatures)
+        : mergedScenes
+            .slice(0, 5)
+            .map((sc) => `[${sc.timeRange}] ${sc.characterActions[0]?.actionGesturePosture || sc.recreationPrompt.slice(0, 100)}`),
+  };
+
+  const sceneHighlights = mergedScenes.map(
+    (sc) =>
+      `Cảnh ${String(sc.sceneIndex).padStart(2, '0')} (${sc.timeRange}): ${
+        sc.characterActions.map((a) => `${a.characterName}: ${a.actionGesturePosture}`).join(' | ') || sc.setting
+      } — Camera: ${sc.cameraMovement}`
+  );
+
+  const detailedPrompt = [
+    `[PHÂN TÍCH SAO CHÉP CHUYỂN ĐỘNG & BỐI CẢNH TOÀN BỘ VIDEO — ${totalDurationSec}s · ${mergedScenes.length} PHÂN CẢNH]`,
+    ...(enforceLibraryWardrobeLock
+      ? [
+          `[KHÓA NHÂN VẬT THƯ VIỆN THAM CHIẾU: Chỉ sao chép hành động, chuyển động, góc máy & bối cảnh từ video gốc — giữ 100% ngoại hình & trang phục gốc của nhân vật trong thư viện, KHÔNG sao chép quần áo nhân vật video gốc]`,
+        ]
+      : []),
+    `Bối cảnh tổng thể: ${motionTimeline.overallSettingSummary}`,
+    `Nhân vật theo dõi xuyên suốt: ${motionTimeline.characters.map((c) => `${c.charId} (${c.name})`).join(', ')}`,
+    `Trình tự tái hiện từng phân cảnh:`,
+    ...mergedScenes.map((sc) => `• Cảnh ${String(sc.sceneIndex).padStart(2, '0')} [${sc.timeRange}]: ${sc.recreationPrompt}`),
+  ].join('\n');
+
+  return {
+    detailedPrompt,
+    suggestedSetting: motionTimeline.overallSettingSummary,
+    sceneHighlights,
+    motionTimeline,
+    watchedVideoCount: contexts.length,
+    usedProvider: provider,
+    usedModel,
+  };
+}
+
+export async function analyzeReferenceVideosToIdeaPrompt(params: {
+  videos: DerivativeSourceInput[];
+  analysisMode?: ReferenceVideoAnalysisMode;
+  outputLanguage?: DerivativeOutputLanguage;
+  videoStyle?: StudioVideoStyle;
+  customStylePrompt?: string;
+  characterSummary?: string;
+  characterRefsMeta?: StudioCharacterRefMetaInput[];
+  allowFreeCostumeChange?: boolean;
+  aiProvider?: AiProviderId;
+  geminiModel?: StudioGeminiTextModel;
+  useProModel?: boolean;
+}): Promise<{
+  detailedPrompt: string;
+  suggestedSetting?: string;
+  sceneHighlights: string[];
+  analysisMode: ReferenceVideoAnalysisMode;
+  motionTimeline?: ReferenceMotionTimeline;
   watchedVideoCount: number;
   usedProvider: AiProviderId;
   usedModel: string;
@@ -3104,23 +4398,37 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
     throw new Error('Vui lòng tải lên hoặc chọn ít nhất 1 video tham chiếu trước khi nhờ AI xem và phân tích.');
   }
 
-  const provider: AiProviderId =
-    params.aiProvider === 'openai' ||
-    params.aiProvider === 'meta' ||
-    params.aiProvider === 'muse2api' ||
-    params.aiProvider === 'xingchi' ||
-    params.aiProvider === 'alibaba'
-      ? params.aiProvider
-      : 'gemini';
+  const analysisMode: ReferenceVideoAnalysisMode =
+    params.analysisMode === 'motion_copy' ? 'motion_copy' : 'detailed_description';
+  const provider: AiProviderId = normalizeAiProvider(params.aiProvider, 'gemini');
 
   const outputLang: DerivativeOutputLanguage = params.outputLanguage || 'vi';
   const styleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
   const contexts = await gatherSourceContexts(safeVideos);
 
+  if (analysisMode === 'motion_copy') {
+    const motionResult = await analyzeReferenceVideosMotionCopyTimeline({
+      contexts,
+      outputLang,
+      styleMeta,
+      characterSummary: params.characterSummary,
+      characterRefsMeta: Array.isArray(params.characterRefsMeta) ? params.characterRefsMeta : [],
+      allowFreeCostumeChange: params.allowFreeCostumeChange === true,
+      provider,
+      geminiModel: params.geminiModel,
+      useProModel: params.useProModel,
+    });
+    return {
+      ...motionResult,
+      analysisMode: 'motion_copy',
+    };
+  }
+
   // Prepare multimodal parts: native video inlineData (Gemini, <= 14MB) + dense chronological keyframes fallback
   const geminiNativeParts: any[] = [];
   const keyframeParts: any[] = [];
   const openAiImageUrls: string[] = [];
+  const rawFrameBase64List: string[] = [];
   let hasNativeVideoBytes = false;
   let totalFramesAttached = 0;
 
@@ -3134,10 +4442,17 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
     if (src.localAssetId) {
       const asset = getStudioAsset(src.localAssetId);
       let attachedNativeForThis = false;
-      if (provider === 'gemini' && asset?.filePath && fs.existsSync(asset.filePath) && contexts.length <= 2) {
+      const isShortClipForNative = Boolean(asset && (asset.durationSec || src.duration || 0) <= 45);
+      if (
+        provider === 'gemini' &&
+        isShortClipForNative &&
+        asset?.filePath &&
+        fs.existsSync(asset.filePath) &&
+        contexts.length === 1
+      ) {
         try {
           const stat = fs.statSync(asset.filePath);
-          if (stat.size > 1024 && stat.size <= 14 * 1024 * 1024) {
+          if (stat.size > 1024 && stat.size <= 6 * 1024 * 1024) {
             const videoBuf = fs.readFileSync(asset.filePath);
             geminiNativeParts.push({ text: `[Tệp video gốc đầy đủ — ${label}]` });
             geminiNativeParts.push({
@@ -3172,6 +4487,9 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
           }
           if (openAiImageUrls.length < 8) {
             openAiImageUrls.push(`data:${f.mimeType};base64,${f.base64}`);
+          }
+          if (rawFrameBase64List.length < 6) {
+            rawFrameBase64List.push(f.base64);
           }
           totalFramesAttached += 1;
         }
@@ -3232,7 +4550,15 @@ Bản mô tả này sẽ được dùng trực tiếp làm dữ liệu "Tóm t�
 THÔNG TIN BỔ SUNG:
 - Ngôn ngữ đầu ra BẮT BUỘC: ${OUTPUT_LANG_LABELS[outputLang]}
 - Phong cách định hướng hiện tại: ${styleMeta.labelVi} (${styleMeta.visualToneVi})
-${params.characterSummary?.trim() ? `- Lưu ý nhân vật đồng bộ (nếu dùng lại nhân vật tham chiếu, CHỈ tập trung mô tả bối cảnh, hành động, tình tiết và vai trò trong video nguồn): ${params.characterSummary.trim()}` : ''}
+${
+  (Array.isArray(params.characterRefsMeta) && params.characterRefsMeta.length > 0) || params.characterSummary?.trim()
+    ? `- Lưu ý nhân vật đồng bộ từ thư viện (KHÓA CỨNG): ${params.characterSummary?.trim() || (params.characterRefsMeta || []).map((c) => c.name).filter(Boolean).join(', ')}. ${
+        params.allowFreeCostumeChange === true
+          ? 'CHỈ tập trung mô tả bối cảnh, hành động, tình tiết và vai trò trong video nguồn.'
+          : 'TUYỆT ĐỐI KHÔNG mô tả quần áo/trang phục hay ngoại hình của người trong video gốc vào prompt — ưu tiên 100% trang phục gốc của nhân vật tham chiếu trong thư viện; chỉ tập trung mô tả bối cảnh, hành động, tình tiết và góc máy.'
+      }`
+    : ''
+}
 
 TƯ LIỆU KÈM THEO TỪ VIDEO:
 ${dossierLines.join('\n\n')}
@@ -3261,10 +4587,39 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
 }`;
 
   let parsed: any = {};
-  let usedModel = 'gemini-4-hydrogen';
+  let usedModel = 'gemini-3.1-flash-lite';
 
   try {
-    if (provider === 'muse2api') {
+    if (provider === 'local_offline') {
+      const resolved = await resolveBestLocalOllamaModel();
+      const hasVision = resolved.models.some((m) => isOllamaVisionModel(m));
+      let extraLocalCues = '';
+      if (!hasVision) {
+        const cueBits: string[] = [];
+        for (const ctx of contexts.slice(0, 2)) {
+          if (ctx.source.localAssetId) {
+            const asset = getStudioAsset(ctx.source.localAssetId);
+            if (asset) {
+              const cues = await extractLocalTranscriptForReferenceAsset(asset);
+              if (cues) cueBits.push(cues);
+            }
+          }
+        }
+        extraLocalCues = cueBits.join('\n\n');
+      }
+      const localRes = await callLocalOllamaChat({
+        systemPrompt:
+          'Chỉ trả về DUY NHẤT 1 đối tượng JSON hợp lệ gồm detailedPrompt, suggestedSetting và sceneHighlights. Không viết markdown ngoài JSON.',
+        userPrompt: extraLocalCues ? `${watchPrompt}\n\nDỮ LIỆU ÂM THANH & CHỮ CỨNG CỤC BỘ:\n${extraLocalCues}` : watchPrompt,
+        jsonMode: true,
+        numCtx: 4096,
+        temperature: 0.35,
+        imagesBase64: rawFrameBase64List,
+        timeoutMs: 210_000,
+      });
+      usedModel = `Ollama (${localRes.model})`;
+      parsed = parseAiBlueprintJsonSafe(localRes.text);
+    } else if (provider === 'muse2api') {
       const st = await getMuse2ApiStatus();
       if (!st.reachable || !st.ready) {
         throw new Error(
@@ -3341,10 +4696,12 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
       const data = (await res.json()) as any;
       parsed = parseAiBlueprintJsonSafe(String(data?.choices?.[0]?.message?.content || '{}'));
     } else {
-      const baseCandidates = params.useProModel
-        ? ['gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-        : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
-      const candidateModels = prioritizeGeminiCandidateModels(baseCandidates);
+      const candidateModels = prioritizeGeminiCandidateModels(
+        resolveStudioGeminiCandidates({
+          geminiModel: params.geminiModel,
+          useProModel: params.useProModel,
+        })
+      );
       let lastErr: any;
 
       const runGeminiWatch = async (
@@ -3385,7 +4742,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
                 }),
               retryDelays
             ),
-          { label: 'Phân tích video tham chiếu viết kịch bản' }
+          { label: 'Phân tích video tham chiếu viết kịch bản', distributeKeys: true }
         );
         return result;
       };
@@ -3442,6 +4799,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
     detailedPrompt,
     suggestedSetting: String(parsed?.suggestedSetting || '').trim() || undefined,
     sceneHighlights,
+    analysisMode: 'detailed_description',
     watchedVideoCount: contexts.length,
     usedProvider: provider,
     usedModel,
@@ -3464,6 +4822,7 @@ export async function learnVideosAndCreateBlueprint(params: {
   targetDuration?: 'short' | 'medium';
   desiredSceneCount?: number;
   outputLanguage?: DerivativeOutputLanguage;
+  geminiModel?: StudioGeminiTextModel;
   useProModel?: boolean;
   characterSummary?: string;
   characterRefsMeta?: StudioCharacterRefMetaInput[];
@@ -3477,6 +4836,9 @@ export async function learnVideosAndCreateBlueprint(params: {
   allowFreeCostumeChange?: boolean;
   preserveExactIdea?: boolean;
   selectedIdeaTitle?: string;
+  referenceAnalysisMode?: ReferenceVideoAnalysisMode;
+  motionPreservationMode?: MotionPreservationMode;
+  motionTimeline?: ReferenceMotionTimeline | null;
   aiProvider?: AiProviderId;
   targetVideoEngine?: StudioTargetVideoEngine;
   preGatheredContexts?: EnrichedVideoContext[];
@@ -3491,6 +4853,12 @@ export async function learnVideosAndCreateBlueprint(params: {
   const productionFormat: StudioProductionFormat =
     params.productionFormat === 'narration_story' ? 'narration_story' : 'dialogue_film';
   const allowFreeCostumeChange = params.allowFreeCostumeChange === true;
+  const isMotionCopyActive =
+    studioMode === 'derivative' &&
+    params.referenceAnalysisMode === 'motion_copy' &&
+    Boolean(params.motionTimeline?.scenes?.length);
+  const resolvedMotionPreservationMode: MotionPreservationMode =
+    params.motionPreservationMode === 'creative_80_20' ? 'creative_80_20' : 'preserve_100';
   const characterRefsMeta = Array.isArray(params.characterRefsMeta) ? params.characterRefsMeta : [];
   const lockBundle = buildLockedCharacterSeedsAndBibles({
     characterRefsMeta,
@@ -3512,14 +4880,7 @@ export async function learnVideosAndCreateBlueprint(params: {
     }
   }
 
-  const provider: AiProviderId =
-    params.aiProvider === 'openai' ||
-    params.aiProvider === 'meta' ||
-    params.aiProvider === 'muse2api' ||
-    params.aiProvider === 'xingchi' ||
-    params.aiProvider === 'alibaba'
-      ? params.aiProvider
-      : 'gemini';
+  const provider: AiProviderId = normalizeAiProvider(params.aiProvider, 'gemini');
 
   const videoStyleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
   const videoStyle = videoStyleMeta.styleKey;
@@ -3572,32 +4933,41 @@ export async function learnVideosAndCreateBlueprint(params: {
 
   const parts: any[] = [];
 
-  for (const ctx of contexts) {
-    if (ctx.source.keyframes && ctx.source.keyframes.length > 0) {
-      parts.push({
-        text: `[Các khung hình trích xuất từ Video tham chiếu #${ctx.index + 1}: ${ctx.source.title}]`,
-      });
-      for (const kf of ctx.source.keyframes.slice(0, 3)) {
-        const parsed = parseDataUrlToBuffer(kf);
-        if (parsed) {
-          parts.push({
-            inlineData: {
-              mimeType: parsed.mimeType,
-              data: parsed.buffer.toString('base64'),
-            },
-          });
+  // In motion_copy mode with locked library characters, DO NOT attach raw source-video actor keyframes/thumbnails:
+  // structured motionTimeline already captures exact motion, camera, props & setting, and omitting source actor faces
+  // prevents the LLM from leaking the source actor's face, hairstyle, body shape, or clothing into scene prompts.
+  if (isMotionCopyActive && lockBundle.seeds.length > 0) {
+    parts.push({
+      text: '[LƯU Ý KHÓA NHÂN VẬT THƯ VIỆN — CHẾ ĐỘ SAO CHÉP CHUYỂN ĐỘNG]: Đã ẩn hình ảnh diễn viên video gốc để tránh lẫn khuôn mặt, kiểu tóc, vóc dáng và trang phục của người trong video gốc. Hãy sử dụng 100% dữ liệu chuyển động, camera, tương tác & bối cảnh trong timeline có cấu trúc bên dưới và KHÓA TUYỆT ĐỐI danh tính khuôn mặt + hình dáng + trang phục gốc của nhân vật tham chiếu từ thư viện.',
+    });
+  } else {
+    for (const ctx of contexts) {
+      if (ctx.source.keyframes && ctx.source.keyframes.length > 0) {
+        parts.push({
+          text: `[Các khung hình trích xuất từ Video tham chiếu #${ctx.index + 1}: ${ctx.source.title}]`,
+        });
+        for (const kf of ctx.source.keyframes.slice(0, 3)) {
+          const parsed = parseDataUrlToBuffer(kf);
+          if (parsed) {
+            parts.push({
+              inlineData: {
+                mimeType: parsed.mimeType,
+                data: parsed.buffer.toString('base64'),
+              },
+            });
+          }
         }
+      } else if (ctx.thumbnail) {
+        parts.push({
+          text: `[Ảnh đại diện Video #${ctx.index + 1} (${ctx.source.platformLabel}): ${ctx.source.translatedTitle || ctx.source.title}]`,
+        });
+        parts.push({
+          inlineData: {
+            mimeType: ctx.thumbnail.mimeType,
+            data: ctx.thumbnail.buffer.toString('base64'),
+          },
+        });
       }
-    } else if (ctx.thumbnail) {
-      parts.push({
-        text: `[Ảnh đại diện Video #${ctx.index + 1} (${ctx.source.platformLabel}): ${ctx.source.translatedTitle || ctx.source.title}]`,
-      });
-      parts.push({
-        inlineData: {
-          mimeType: ctx.thumbnail.mimeType,
-          data: ctx.thumbnail.buffer.toString('base64'),
-        },
-      });
     }
   }
 
@@ -3792,6 +5162,12 @@ ${
 }
 ${videoStyle === 'cinematic_filmmaking' ? buildCinematicFilmmakingScriptDirective(desiredScenes, avgSceneDur) : ''}
 ${buildShortDramaScreenplayRules(productionFormat)}
+${isMotionCopyActive ? buildMotionCopyRulesBlock(params.motionTimeline, resolvedMotionPreservationMode, 'script_generation', {
+  hasLockedLibraryChars: lockBundle.seeds.length > 0 || Boolean(params.characterSummary?.trim()),
+  allowFreeCostumeChange,
+  lockedCharacterNames: lockBundle.seeds.map((s) => s.name),
+  lockedCostumeText: lockBundle.canonicalCostumeBible,
+}) : ''}
 ${params.customInstruction?.trim() ? `Yêu cầu bổ sung từ đạo diễn: ${params.customInstruction.trim()}` : ''}
 
 TIÊU CHUẨN CHẤT LƯỢNG BẮT BUỘC (KHÔNG ĐƯỢC VIẾT SƠ SÀI):
@@ -3799,7 +5175,11 @@ TIÊU CHUẨN CHẤT LƯỢNG BẮT BUỘC (KHÔNG ĐƯỢC VIẾT SƠ SÀI):
    - \`characterBible\` (Character Reference): Mô tả cực chi tiết nhân dạng cố định từng nhân vật (tên, độ tuổi cụ thể, giới tính, gương mặt, màu/kiểu tóc, vóc dáng, đặc điểm nhận diện).
    - \`settingBible\` (Environment Reference): Mô tả chi tiết không gian, kiến trúc, thời gian, bối cảnh chủ đạo.
    - \`visualStyleBible\` (Visual Style Reference): Phong cách hình ảnh, chất liệu kết xuất, bảng màu & ngôn ngữ ánh sáng xuyên suốt.
-   - \`costumeBible\` (Costume Reference): Trang phục, màu sắc vải & phụ kiện cố định từng nhân vật.
+   - \`costumeBible\` (Costume Reference): ${
+     lockBundle.seeds.length > 0 && !allowFreeCostumeChange
+       ? 'BẮT BUỘC giữ nguyên trang phục gốc của nhân vật tham chiếu từ thư viện (KHÔNG chép trang phục nhân vật trong video gốc).'
+       : 'Trang phục, màu sắc vải & phụ kiện cố định từng nhân vật.'
+   }
    - \`continuityBible\` (Story Continuity): Mạch cốt truyện liên tục, giọng nói nhất quán & quy tắc nối tiếp hành động giữa các cảnh.
 2. Đánh số thứ tự ĐÚNG ${desiredScenes} phân cảnh (\`sceneIndex\`: 1..${desiredScenes}) với ĐẦY ĐỦ 19 TRƯỜNG DỮ LIỆU CHUYÊN SÂU:
    - \`sceneTitle\`: Tên phân cảnh ngắn gọn (3-8 chữ).
@@ -3807,8 +5187,16 @@ TIÊU CHUẨN CHẤT LƯỢNG BẮT BUỘC (KHÔNG ĐƯỢC VIẾT SƠ SÀI):
    - \`durationSec\`: Thời lượng phân cảnh bằng số giây (~${avgSceneDur}s; tổng bằng ~${desiredTotalSec}s).
    - \`charactersInScene\`: Liệt kê CHÍNH XÁC tên từng nhân vật xuất hiện trong cảnh (phải trùng khớp tên trong danh sách nhân vật tham chiếu nếu có).
    - \`settingDetail\`: Bối cảnh chi tiết — không gian, địa điểm, vật thể môi trường, thời gian đồng bộ \`settingBible\`.
-   - \`actionDetail\`: Hành động nhân vật diễn ra liên tục theo thời gian thực suốt thời lượng cảnh (mô tả chuyển động tự nhiên, liền mạch).
-   - \`costume\`: Trang phục & phụ kiện cụ thể của từng nhân vật đồng bộ \`costumeBible\`.
+   - \`actionDetail\`: Hành động nhân vật diễn ra liên tục theo thời gian thực suốt thời lượng cảnh (mô tả chuyển động tự nhiên, liền mạch${
+     lockBundle.seeds.length > 0 && !allowFreeCostumeChange
+       ? '; KHÔNG mô tả quần áo/ngoại hình nhân vật trong video gốc'
+       : ''
+   }).
+   - \`costume\`: ${
+     lockBundle.seeds.length > 0 && !allowFreeCostumeChange
+       ? 'BẮT BUỘC giữ 100% trang phục gốc của nhân vật tham chiếu từ thư viện (ghi đúng trang phục đã khóa hoặc "Giữ nguyên trang phục gốc theo ảnh nhân vật tham chiếu trong thư viện") — TUYỆT ĐỐI KHÔNG chép quần áo nhân vật video gốc.'
+       : 'Trang phục & phụ kiện cụ thể của từng nhân vật đồng bộ `costumeBible`.'
+   }
    - \`cameraAngle\`: Góc quay cụ thể (Cận cảnh, Trung cảnh, Toàn cảnh, Góc thấp, Góc cao, Qua vai...).
    - \`cameraMovement\`: Kiểu quay / chuyển động máy mượt mà (Tracking shot, Slow dolly-in, Steadicam orbit, Crane, Pan...).
    - \`cameraEquipment\`: Thiết bị quay & ống kính (VD: ARRI Alexa Mini LF + ống kính 35mm anamorphic + gimbal DJI Ronin RS4, hoặc Sony FX3 50mm f/1.4 Steadicam).
@@ -3820,8 +5208,16 @@ TIÊU CHUẨN CHẤT LƯỢNG BẮT BUỘC (KHÔNG ĐƯỢC VIẾT SƠ SÀI):
    - \`onScreenText\`: BẮT BUỘC để chuỗi rỗng "" (KHÔNG tạo chữ hiển thị trên màn hình).
    - \`continuityNote\`: Nối tiếp trực tiếp từ trạng thái cuối của phân cảnh trước (\`sceneEndState\` của Scene trước).
    - \`sceneEndState\`: Trạng thái cuối cùng khi kết thúc cảnh này (vị trí nhân vật, biểu cảm, đạo cụ, thời điểm) để Scene tiếp theo nối vào hợp lý.
-   - \`imagePrompt\`: Prompt hình ảnh CỰC KỲ CHI TIẾT (tối thiểu 3 câu giàu dữ liệu thị giác: nêu rõ tên + ngoại hình + trang phục cố định của TỪNG nhân vật trong cảnh, bối cảnh, góc quay, phong cách quay, ánh sáng, thiết bị quay & ống kính, tư thế hành động mở đầu cảnh) để AI tạo ảnh đồng bộ đa nhân vật chuẩn xác.
-   - \`videoPrompt\`: Prompt video CỰC KỲ CHI TIẾT (tối thiểu 3 câu mô tả hành động nhân vật diễn ra liên tục theo đúng \`videoTimeline\` trong suốt ${avgSceneDur}s, đồng bộ khẩu hình khi nhân vật nói lời thoại, chuyển động tự nhiên liền mạch, góc quay, bối cảnh, phong cách quay, ánh sáng, thiết bị quay & quỹ đạo máy quay ĐỒNG NHẤT 100% với \`imagePrompt\`).
+   - \`imagePrompt\`: ${
+     lockBundle.seeds.length > 0 && !allowFreeCostumeChange
+       ? 'BẮT BUỘC CHỈ MÔ TẢ KHUNG HÌNH MỞ ĐẦU TĨNH TẠI GIÂY 0.0s (EXACT OPENING KEYFRAME — khớp 100% với mốc giây đầu tiên của `videoTimeline`, đúng vị trí & tư thế xuất phát trước khi hành động nhảy/di chuyển giữa cảnh hoặc trạng thái kết thúc diễn ra; TUYỆT ĐỐI KHÔNG viết hành động giữa cảnh hay trạng thái kết thúc vào `imagePrompt`). Tối thiểu 3 câu giàu dữ liệu thị giác: gọi ĐÚNG tên nhân vật tham chiếu đã khóa, TUYỆT ĐỐI KHÔNG miêu tả lại quần áo/trang phục/ngoại hình của nhân vật trong video gốc — ưu tiên tuyệt đối trang phục gốc theo ảnh nhân vật tham chiếu trong thư viện; tập trung mô tả vị trí xuất phát tại t=0.0s, bối cảnh, góc quay mở đầu, phong cách quay, ánh sáng, thiết bị quay & ống kính.'
+       : 'BẮT BUỘC CHỈ MÔ TẢ KHUNG HÌNH MỞ ĐẦU TĨNH TẠI GIÂY 0.0s (EXACT OPENING KEYFRAME — khớp 100% với mốc giây đầu tiên của `videoTimeline`, đúng vị trí & tư thế xuất phát trước khi hành động nhảy/di chuyển giữa cảnh hoặc trạng thái kết thúc diễn ra; TUYỆT ĐỐI KHÔNG viết hành động giữa cảnh hay trạng thái kết thúc vào `imagePrompt`). Tối thiểu 3 câu giàu dữ liệu thị giác: nêu rõ tên + ngoại hình + trang phục cố định của TỪNG nhân vật trong cảnh, vị trí xuất phát tại t=0.0s, bối cảnh, góc quay mở đầu, phong cách quay, ánh sáng, thiết bị quay & ống kính.'
+   }
+   - \`videoPrompt\`: ${
+     lockBundle.seeds.length > 0 && !allowFreeCostumeChange
+       ? `Prompt video CỰC KỲ CHI TIẾT (tối thiểu 3 câu mô tả hành động nhân vật diễn ra liên tục theo đúng \`videoTimeline\` trong suốt ${avgSceneDur}s, đồng bộ khẩu hình khi nhân vật nói lời thoại, chuyển động tự nhiên liền mạch, góc quay, bối cảnh, phong cách quay, ánh sáng, thiết bị quay & quỹ đạo máy quay ĐỒNG NHẤT 100% với \`imagePrompt\`; TUYỆT ĐỐI KHÔNG miêu tả lại quần áo nhân vật video gốc, giữ 100% trang phục gốc theo ảnh tham chiếu thư viện).`
+       : `Prompt video CỰC KỲ CHI TIẾT (tối thiểu 3 câu mô tả hành động nhân vật diễn ra liên tục theo đúng \`videoTimeline\` trong suốt ${avgSceneDur}s, đồng bộ khẩu hình khi nhân vật nói lời thoại, chuyển động tự nhiên liền mạch, góc quay, bối cảnh, phong cách quay, ánh sáng, thiết bị quay & quỹ đạo máy quay ĐỒNG NHẤT 100% với \`imagePrompt\`).`
+   }
    - \`vfxNotes\`: Ghi chú kỹ xảo & vật liệu vật lý thực tế (VD: volumetric light shafts, floating dust motes, caustics, rain droplets on lens, foreground wipe — để trống nếu cảnh thuần tự nhiên).
    - \`soundLayersNote\`: Ghi chú 4 lớp âm thanh (MUS nhạc nền / AMB môi trường / BIO tiếng thở-tim / DET tiếng đạo cụ & điểm Silence Drop trước cao trào).
    - \`brollKeywordEn\`: 2-4 từ khóa tiếng Anh tìm tư liệu minh họa.
@@ -3830,21 +5226,26 @@ ${contexts.length > 0 ? `\nDỮ LIỆU CÁC VIDEO THAM CHIẾU:\n${dossierLines.
 
   parts.push({ text: promptText });
 
-  const geminiModel = params.useProModel ? 'gemini-4-argon' : 'gemini-4-hydrogen';
+  const geminiModel = resolveStudioGeminiCandidates({
+    geminiModel: params.geminiModel,
+    useProModel: params.useProModel,
+  })[0];
 
   try {
     let parsed: any = {};
     let usedModel = geminiModel;
 
-    if (provider === 'muse2api') {
-      const st = await getMuse2ApiStatus();
-      if (!st.reachable || !st.ready) {
-        throw new Error(
-          st.error ||
-            'Muse2API chưa sẵn sàng hoặc chưa có tài khoản muse.ai hợp lệ. Hãy kiểm tra phần Quản lý Muse2API trong Thiết lập.'
-        );
+    if (provider === 'local_offline' || provider === 'muse2api') {
+      if (provider === 'muse2api') {
+        const st = await getMuse2ApiStatus();
+        if (!st.reachable || !st.ready) {
+          throw new Error(
+            st.error ||
+              'Muse2API chưa sẵn sàng hoặc chưa có tài khoản muse.ai hợp lệ. Hãy kiểm tra phần Quản lý Muse2API trong Thiết lập.'
+          );
+        }
+        usedModel = 'muse-spark (Muse2API)';
       }
-      usedModel = 'muse-spark (Muse2API)';
       const museRefBlock =
         studioMode === 'derivative'
           ? `
@@ -3900,7 +5301,7 @@ TRẢ VỀ DUY NHẤT MỘT ĐỐI TƯỢNG JSON HỢP LỆ THEO CẤU TRÚC SAU
       "cameraMovement": "Kiểu quay cụ thể",
       "cameraEquipment": "Thiết bị quay & ống kính (VD: ARRI Alexa Mini LF 35mm + gimbal)",
       "lighting": "Ánh sáng cụ thể",
-      "costume": "Trang phục cụ thể đồng bộ",
+      "costume": "${lockBundle.seeds.length > 0 && !allowFreeCostumeChange ? 'Giữ nguyên 100% trang phục gốc theo ảnh nhân vật tham chiếu trong thư viện (KHÔNG chép quần áo video gốc)' : 'Trang phục cụ thể đồng bộ'}",
       "shotStyle": "Phong cách quay",
       "dialogue": "Lời thoại nhân vật nói trực tiếp trên hình (Tên: Câu nói)",
       "narration": "${enableVoiceover ? `Thuyết minh giọng dẫn tách biệt với lời thoại (${wordsMin}-${wordsMax} chữ)` : ''}",
@@ -3908,8 +5309,8 @@ TRẢ VỀ DUY NHẤT MỘT ĐỐI TƯỢNG JSON HỢP LỆ THEO CẤU TRÚC SAU
       "onScreenText": "",
       "continuityNote": "Liên kết từ trạng thái cuối cảnh trước",
       "sceneEndState": "Trạng thái cuối cảnh này",
-      "imagePrompt": "Prompt hình ảnh cực chi tiết: nhân vật, trang phục, bối cảnh, góc quay, phong cách quay, ánh sáng, thiết bị quay",
-      "videoPrompt": "Prompt video cực chi tiết: hành động liên tục theo từng mốc giây trong videoTimeline, đồng bộ lip-sync lời thoại, camera & thiết bị quay đồng bộ imagePrompt",
+      "imagePrompt": "${lockBundle.seeds.length > 0 && !allowFreeCostumeChange ? 'Prompt KHUNG HÌNH MỞ ĐẦU TẠI t=0.0s cực chi tiết (CHỈ mô tả vị trí & tư thế xuất phát ở đầu cảnh khớp mốc đầu videoTimeline, KHÔNG mô tả hành động giữa cảnh hay kết cảnh): gọi đúng tên nhân vật tham chiếu đã khóa (KHÔNG miêu tả quần áo/ngoại hình nhân vật trong video gốc, ưu tiên 100% trang phục gốc theo ảnh thư viện), tập trung bối cảnh, vị trí xuất phát, góc quay mở đầu, phong cách quay, ánh sáng, thiết bị quay' : 'Prompt KHUNG HÌNH MỞ ĐẦU TẠI t=0.0s cực chi tiết (CHỈ mô tả vị trí & tư thế xuất phát ở đầu cảnh khớp mốc đầu videoTimeline, KHÔNG mô tả hành động giữa cảnh hay kết cảnh): nhân vật, trang phục, bối cảnh, vị trí xuất phát, góc quay mở đầu, phong cách quay, ánh sáng, thiết bị quay'}",
+      "videoPrompt": "${lockBundle.seeds.length > 0 && !allowFreeCostumeChange ? 'Prompt video cực chi tiết: hành động liên tục theo từng mốc giây trong videoTimeline, đồng bộ lip-sync lời thoại, camera & thiết bị quay đồng bộ imagePrompt (KHÔNG mô tả quần áo nhân vật video gốc, giữ nguyên trang phục gốc nhân vật thư viện)' : 'Prompt video cực chi tiết: hành động liên tục theo từng mốc giây trong videoTimeline, đồng bộ lip-sync lời thoại, camera & thiết bị quay đồng bộ imagePrompt'}",
       "vfxNotes": "Kỹ xảo & vật liệu vật lý thực tế (volumetric light shafts, dust motes, metallic reflection, foreground wipe...)",
       "soundLayersNote": "4 lớp âm thanh (MUS/AMB/BIO/DET & điểm Silence Drop)",
       "brollKeywordEn": "2-4 English keywords",
@@ -3919,18 +5320,32 @@ TRẢ VỀ DUY NHẤT MỘT ĐỐI TƯỢNG JSON HỢP LỆ THEO CẤU TRÚC SAU
 }
 BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh số sceneIndex từ 1 đến ${desiredScenes}.`;
 
-      const rawMuseReply = await chatWithMuse2ApiSpark([
-        {
-          role: 'system',
-          content:
-            'Bạn là Đạo diễn sáng tạo nội dung video chuyên nghiệp. Luôn phản hồi DUY NHẤT 1 đối tượng JSON thuần túy hợp lệ đúng schema, không lặp chữ vô hạn, không viết giải thích bên ngoài JSON.',
-        },
-        {
-          role: 'user',
-          content: `${promptText}\n\n${museSchemaInstruction}`,
-        },
-      ]);
-      parsed = parseAiBlueprintJsonSafe(rawMuseReply);
+      if (provider === 'local_offline') {
+        const localRes = await callLocalOllamaChat({
+          systemPrompt:
+            'Bạn là Đạo diễn sáng tạo nội dung video chuyên nghiệp. Luôn phản hồi DUY NHẤT 1 đối tượng JSON thuần túy hợp lệ đúng schema với đầy đủ mọi trường của từng phân cảnh, không viết giải thích bên ngoài JSON.',
+          userPrompt: `${promptText}\n\n${museSchemaInstruction}`,
+          jsonMode: true,
+          numCtx: Math.min(10240, Math.max(4096, 3072 + desiredScenes * 420)),
+          temperature: isMotionCopyActive && resolvedMotionPreservationMode === 'preserve_100' ? 0.2 : 0.45,
+          timeoutMs: 300_000,
+        });
+        usedModel = `Ollama (${localRes.model})`;
+        parsed = parseAiBlueprintJsonSafe(localRes.text);
+      } else {
+        const rawMuseReply = await chatWithMuse2ApiSpark([
+          {
+            role: 'system',
+            content:
+              'Bạn là Đạo diễn sáng tạo nội dung video chuyên nghiệp. Luôn phản hồi DUY NHẤT 1 đối tượng JSON thuần túy hợp lệ đúng schema, không lặp chữ vô hạn, không viết giải thích bên ngoài JSON.',
+          },
+          {
+            role: 'user',
+            content: `${promptText}\n\n${museSchemaInstruction}`,
+          },
+        ]);
+        parsed = parseAiBlueprintJsonSafe(rawMuseReply);
+      }
     } else if (provider === 'openai' || provider === 'meta' || provider === 'xingchi' || provider === 'alibaba') {
       usedModel = resolveOpenAiCompatibleConfig(provider).model;
       parsed = await generateBlueprintViaOpenAiCompatible({
@@ -3946,12 +5361,21 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
         productionFormat,
       });
     } else {
-      const baseCandidates = params.useProModel
-        ? ['gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-        : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
-      const candidateModels = prioritizeGeminiCandidateModels(baseCandidates);
+      const candidateModels = prioritizeGeminiCandidateModels(
+        resolveStudioGeminiCandidates({
+          geminiModel: params.geminiModel,
+          useProModel: params.useProModel,
+        })
+      );
 
-      const compactParts = parts.filter((p, idx) => p.text || idx < 2);
+      const compactParts = (() => {
+        let mediaCount = 0;
+        return parts.filter((p) => {
+          if (p?.text) return true;
+          mediaCount += 1;
+          return mediaCount <= 4;
+        });
+      })();
       let parsedFromGemini: any = null;
       let lastGeminiErr: any = null;
 
@@ -4120,7 +5544,7 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
                 }),
               backoffDelays
             ),
-          { label: 'AI viết kịch bản phân cảnh' }
+          { label: 'AI viết kịch bản phân cảnh', distributeKeys: true }
         );
         return { response: result, account, switchedFromLabel };
       };
@@ -4289,20 +5713,36 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
       ).trim();
 
       const sceneCorpus = normalizeCharacterMatchText(
-        [charactersInScene, dialogue, actionDetail, sceneSummary, imagePrompt].join(' | ')
+        [charactersInScene, dialogue, actionDetail, sceneSummary, imagePrompt, videoPrompt].join(' | ')
       );
-      const matchedCharacterIds =
+      const rawMatchedCharacterIds =
         characterRefsMeta.length > 0
           ? characterRefsMeta
-              .filter((ref) => {
+              .filter((ref, refIdx) => {
                 const aliases = extractCharacterAliases(ref.name || '');
-                return aliases.some((al) =>
+                const aliasHit = aliases.some((al) =>
                   al.length <= 2
                     ? new RegExp(`(?:^|\\s)${escapeRegexLiteral(al)}(?:$|\\s|:)`, 'i').test(sceneCorpus)
                     : sceneCorpus.includes(al)
                 );
+                if (aliasHit) return true;
+                const slotRegex = new RegExp(
+                  `(?:^|\\b)(?:char|character|nhan\\s*vat|nv)[_\\s#-]*${refIdx + 1}(?:\\b|$)`,
+                  'i'
+                );
+                return slotRegex.test(sceneCorpus);
               })
               .map((ref) => ref.id)
+          : [];
+      const matchedCharacterIds =
+        characterRefsMeta.length > 0
+          ? rawMatchedCharacterIds.length > 0
+            ? rawMatchedCharacterIds
+            : characterRefsMeta.length === 1
+            ? [characterRefsMeta[0].id]
+            : isMotionCopyActive
+            ? characterRefsMeta.map((ref) => ref.id)
+            : undefined
           : undefined;
 
       const sceneDraftForTimeline: Partial<DerivativeScene> = {
@@ -4470,6 +5910,7 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
       voiceCastPools: voiceCastPoolsMap,
       allowFreeCostumeChange,
       lockedCostumeBible: costumeBible,
+      isMotionCopy: isMotionCopyActive,
       ideaOrScriptCorpus: [
         ideaText,
         params.customInstruction || '',
@@ -4502,6 +5943,17 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
       characterVoiceProfiles: qcAudit.characterVoiceProfiles.length > 0 ? qcAudit.characterVoiceProfiles : undefined,
       enableVoiceover,
       referenceAnalysis,
+      ...(studioMode === 'derivative'
+        ? {
+            referenceAnalysisMode: params.referenceAnalysisMode || 'detailed_description',
+            ...(isMotionCopyActive && params.motionTimeline
+              ? {
+                  motionPreservationMode: resolvedMotionPreservationMode,
+                  motionTimeline: params.motionTimeline,
+                }
+              : {}),
+          }
+        : {}),
       learnedSummary: String(
         parsed?.learnedSummary ||
           (params.conceptOverride
@@ -4560,6 +6012,7 @@ async function planIndependentVideoConcepts(params: {
   stylePreset: DerivativeStylePreset;
   outputLang: DerivativeOutputLanguage;
   provider: AiProviderId;
+  geminiModel?: StudioGeminiTextModel;
   useProModel?: boolean;
   customInstruction?: string;
   characterSummary?: string;
@@ -4656,7 +6109,17 @@ TRẢ VỀ JSON HỢP LỆ VỚI ĐÚNG ${params.videoCount} PHẦN TỬ TRONG M
 
   let parsed: any = {};
 
-  if (params.provider === 'muse2api') {
+  if (params.provider === 'local_offline') {
+    const localRes = await callLocalOllamaChat({
+      systemPrompt: 'Chỉ trả về 1 đối tượng JSON thuần túy đúng schema, không giải thích bên ngoài JSON.',
+      userPrompt: planPrompt,
+      jsonMode: true,
+      numCtx: 6144,
+      temperature: 0.7,
+      timeoutMs: 220_000,
+    });
+    parsed = parseAiBlueprintJsonSafe(localRes.text);
+  } else if (params.provider === 'muse2api') {
     const st = await getMuse2ApiStatus();
     if (!st.reachable || !st.ready) {
       throw new Error(
@@ -4717,10 +6180,12 @@ TRẢ VỀ JSON HỢP LỆ VỚI ĐÚNG ${params.videoCount} PHẦN TỬ TRONG M
     }
     parts.push({ text: planPrompt });
 
-    const baseCandidates = params.useProModel
-      ? ['gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-      : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
-    const candidateModels = prioritizeGeminiCandidateModels(baseCandidates);
+    const candidateModels = prioritizeGeminiCandidateModels(
+      resolveStudioGeminiCandidates({
+        geminiModel: params.geminiModel,
+        useProModel: params.useProModel,
+      })
+    );
 
     let lastErr: any;
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
@@ -4846,6 +6311,7 @@ export async function learnAndCreateIndependentBatch(params: {
   customStylePrompt?: string;
   aspectRatio: DerivativeAspectRatio;
   outputLanguage?: DerivativeOutputLanguage;
+  geminiModel?: StudioGeminiTextModel;
   useProModel?: boolean;
   characterSummary?: string;
   characterRefsMeta?: StudioCharacterRefMetaInput[];
@@ -4857,6 +6323,9 @@ export async function learnAndCreateIndependentBatch(params: {
   customInstruction?: string;
   enableVoiceover?: boolean;
   allowFreeCostumeChange?: boolean;
+  referenceAnalysisMode?: ReferenceVideoAnalysisMode;
+  motionPreservationMode?: MotionPreservationMode;
+  motionTimeline?: ReferenceMotionTimeline | null;
   aiProvider?: AiProviderId;
   targetVideoEngine?: StudioTargetVideoEngine;
   prePlannedIdeas?: {
@@ -4888,14 +6357,7 @@ export async function learnAndCreateIndependentBatch(params: {
     throw new Error('Vui lòng chọn hoặc tải lên ít nhất 1 video tham chiếu để AI phân tích tinh thần & chủ đề.');
   }
 
-  const provider: AiProviderId =
-    params.aiProvider === 'openai' ||
-    params.aiProvider === 'meta' ||
-    params.aiProvider === 'muse2api' ||
-    params.aiProvider === 'xingchi' ||
-    params.aiProvider === 'alibaba'
-      ? params.aiProvider
-      : 'gemini';
+  const provider: AiProviderId = normalizeAiProvider(params.aiProvider, 'gemini');
 
   const videoStyleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
   const videoStyle = videoStyleMeta.styleKey;
@@ -4940,6 +6402,7 @@ export async function learnAndCreateIndependentBatch(params: {
           stylePreset: activeStylePreset,
           outputLang,
           provider,
+          geminiModel: params.geminiModel,
           useProModel: params.useProModel,
           customInstruction: params.customInstruction,
           characterSummary: params.characterSummary,
@@ -4965,7 +6428,12 @@ export async function learnAndCreateIndependentBatch(params: {
   const selectedConcepts = plan.concepts.slice(0, count);
   const allTitles = selectedConcepts.map((c) => c.title);
   const blueprints: DerivativeBlueprint[] = new Array(selectedConcepts.length);
-  const concurrency = provider === 'muse2api' ? 1 : selectedConcepts.length >= 3 ? 3 : 2;
+  const concurrency =
+    provider === 'muse2api' || provider === 'local_offline'
+      ? 1
+      : selectedConcepts.length >= 3
+      ? 3
+      : 2;
 
   for (let start = 0; start < selectedConcepts.length; start += concurrency) {
     const chunkIndices = Array.from(
@@ -4997,6 +6465,7 @@ export async function learnAndCreateIndependentBatch(params: {
           targetDurationSec: vidDur,
           desiredSceneCount: params.desiredSceneCount,
           outputLanguage: outputLang,
+          geminiModel: params.geminiModel,
           useProModel: params.useProModel,
           characterSummary: params.characterSummary,
           characterRefsMeta: params.characterRefsMeta,
@@ -5011,6 +6480,9 @@ export async function learnAndCreateIndependentBatch(params: {
           customInstruction: params.customInstruction,
           enableVoiceover: params.enableVoiceover,
           allowFreeCostumeChange,
+          referenceAnalysisMode: params.referenceAnalysisMode,
+          motionPreservationMode: params.motionPreservationMode,
+          motionTimeline: params.motionTimeline,
           aiProvider: provider,
           targetVideoEngine: params.targetVideoEngine,
           preGatheredContexts: contexts,
@@ -5393,32 +6865,31 @@ export async function selectAndMapCharacterRefsForScene(params: {
           const imgNum = refStartNum + idx;
           const name = (r.name || `Nhân vật #${idx + 1}`).trim();
           const shortFace = r.syncProfile?.face?.trim() || r.description?.trim() || '';
+          const shortPhysique = r.syncProfile?.physique?.trim() || '';
           const shortCostume = r.syncProfile?.costume?.trim() || '';
-          const cue = [shortFace ? `face/hair: ${shortFace.slice(0, 80)}` : '', shortCostume ? `outfit: ${shortCostume.slice(0, 70)}` : '']
+          const cue = [
+            shortFace ? `face/hair: ${shortFace.slice(0, 70)}` : '',
+            shortPhysique ? `body shape: ${shortPhysique.slice(0, 50)}` : '',
+            shortCostume ? `outfit: ${shortCostume.slice(0, 65)}` : '',
+          ]
             .filter(Boolean)
             .join('; ');
-          return `Image #${imgNum} = "${name}" identity anchor ONLY${cue ? ` (${cue})` : ''}`;
+          return `Image #${imgNum} = "${name}" EXACT face, body shape & outfit anchor ONLY${cue ? ` (${cue})` : ''}`;
         })
         .join('; ');
-      return `IMAGE ROLE MAP: Image #1 is the EXACT STARTING FRAME (t=0.0s) of this scene — animate DIRECTLY from Image #1 without replacing the person or background. ${refMap} (reference ONLY for facial/outfit consistency, NEVER cut to a portrait or use as an ending frame).`;
+      return `IMAGE ROLE MAP: Image #1 is the EXACT STARTING FRAME (t=0.0s) — animate DIRECTLY from Image #1 without altering the person's face, body shape, outfit, or background. ${refMap} (strictly preserve 100% identical facial geometry, eyes/nose/lips/jawline, hairstyle, body proportions & original outfit across all angles and head turns; NEVER morph into a stranger, NEVER cut to a portrait).`;
     }
     if (refs.length === 1) {
       const r = refs[0];
       const name = (r.name || 'Nhân vật chính').trim();
-      const profileStr = formatRefProfile(r);
-      const desc = profileStr ? ` (${profileStr})` : '';
-      return `[QUY TẮC ĐỒNG BỘ NHÂN VẬT THAM CHIẾU]: Ảnh tham chiếu #1 tương ứng với nhân vật "${name}"${desc}. Phải giữ chính xác 100% khuôn mặt, vóc dáng, kiểu tóc, trang phục và đặc điểm nhận dạng từ Ảnh tham chiếu #1.`;
+      const shortMark = r.syncProfile?.distinguishingMarks?.trim();
+      const markCue = shortMark ? ` (${shortMark.slice(0, 60)})` : '';
+      return `Character Ref #1 = "${name}"${markCue}: keep 100% exact face, hairstyle, body proportions & original outfit from Ref #1, and place them naturally into the brand-new environment, lighting & action pose below (completely replace the reference photo's plain backdrop and standing pose).`;
     }
-    const lines = refs.map((r, idx) => {
-      const name = (r.name || `Nhân vật #${idx + 1}`).trim();
-      const profileStr = formatRefProfile(r);
-      const desc = profileStr ? ` — Hồ sơ 5 thành phần: ${profileStr}` : '';
-      return `- Ảnh tham chiếu #${idx + 1} tương ứng CHÍNH XÁC với nhân vật "${name}"${desc}: BẮT BUỘC giữ nguyên khuôn mặt, vóc dáng, ngoại hình, kiểu tóc, trang phục và đặc điểm nhận dạng từ Ảnh #${idx + 1}.`;
-    });
-    return `[QUY TẮC ĐỒNG BỘ ĐA NHÂN VẬT (${refs.length} ẢNH THAM CHIẾU) — TUYỆT ĐỐI KHÔNG CHỈ DÙNG ẢNH #1]:
-Trong phân cảnh này có ${refs.length} nhân vật cần đồng bộ và ĐẦY ĐỦ ${refs.length} ảnh tham chiếu của từng nhân vật đã được đính kèm theo đúng thứ tự:
-${lines.join('\n')}
-KHÔNG ĐƯỢC phép tự sáng tạo khuôn mặt/vóc dáng/trang phục khác cho các nhân vật còn lại. Phải hiển thị đúng nhận dạng từng nhân vật theo đúng số thứ tự ảnh tham chiếu tương ứng.`;
+    const refLabels = refs
+      .map((r, idx) => `#${idx + 1}="${(r.name || `Nhân vật #${idx + 1}`).trim()}"`)
+      .join(', ');
+    return `Character Refs (${refLabels}): keep each character's 100% exact face, hairstyle, body proportions & original outfit from their matching reference photo without blending faces, and place them naturally into the brand-new environment, lighting & action pose below (completely replace all plain reference backdrops).`;
   };
 
   if (Array.isArray(params.selectedCharacterIds) && params.selectedCharacterIds.length > 0) {
@@ -5456,23 +6927,23 @@ KHÔNG ĐƯỢC phép tự sáng tạo khuôn mặt/vóc dáng/trang phục khá
   const deterministicMatches: number[] = [];
   validRefs.forEach((ref, idx) => {
     const aliases = extractCharacterAliases(ref.name || '');
-    const matched = aliases.some((al) => {
+    const aliasMatched = aliases.some((al) => {
       if (al.length <= 2) {
         return new RegExp(`(?:^|\\s)${escapeRegexLiteral(al)}(?:$|\\s|:)`, 'i').test(sceneCorpus);
       }
       return sceneCorpus.includes(al);
     });
-    if (matched) deterministicMatches.push(idx);
+    const slotMatched = new RegExp(
+      `(?:^|\\b)(?:char|character|nhan\\s*vat|nv)[_\\s#-]*${idx + 1}(?:\\b|$)`,
+      'i'
+    ).test(sceneCorpus);
+    if (aliasMatched || slotMatched) deterministicMatches.push(idx);
   });
 
-  // Use Gemini semantic matcher when 2+ character refs exist and text matching might miss aliases/pronouns
+  // Use Gemini semantic matcher only when 0 deterministic character matches succeeded
   let selectedIndices: number[] = deterministicMatches;
   const shouldAskSemanticMapper =
-    hasAnyGeminiTtsKey() &&
-    (deterministicMatches.length === 0 ||
-      (deterministicMatches.length < validRefs.length &&
-        (allMentionedHint ||
-          Boolean(params.charactersInScene && params.charactersInScene.split(/[,;&+/]|\bvà\b|\bwith\b|\band\b/i).length > deterministicMatches.length))));
+    hasAnyGeminiTtsKey() && deterministicMatches.length === 0;
 
   if (shouldAskSemanticMapper) {
     try {
@@ -5519,7 +6990,7 @@ YÊU CẦU: Trả về JSON dạng {"matchedIndices": [0, ...]} liệt kê CHỈ
               }),
             [800]
           ),
-        { label: 'Ánh xạ nhân vật phân cảnh' }
+        { label: 'Ánh xạ nhân vật phân cảnh', distributeKeys: true }
       );
       const parsed = parseAiBlueprintJsonSafe((resp.text || '{}').trim());
       if (Array.isArray(parsed?.matchedIndices)) {
@@ -5569,6 +7040,12 @@ export async function generateStudioImage(params: {
   sceneSummary?: string;
   costume?: string;
   cameraAngle?: string;
+  cameraMovement?: string;
+  cameraEquipment?: string;
+  lighting?: string;
+  shotStyle?: string;
+  continuityNote?: string;
+  videoTimeline?: string;
   vfxNotes?: string;
   selectedCharacterIds?: string[];
   characterRefs?: StudioCharacterRefInput[];
@@ -5580,44 +7057,64 @@ export async function generateStudioImage(params: {
   const aspectRatio = params.aspectRatio || (params.mode === 'character' ? '1:1' : '16:9');
   const styleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
 
-  const sceneNarrativeAnchor =
-    params.mode === 'scene'
-      ? [
-          params.sceneSummary?.trim()
-            ? `MAIN SCENE CONTENT & PLOT EVENT TO DEPICT (HIGHEST PRIORITY — strictly illustrate this exact narrative moment): ${params.sceneSummary.trim()}.`
-            : '',
-          params.actionDetail?.trim() ? `Exact Character Action & Pose: ${params.actionDetail.trim()}.` : '',
-          params.charactersInScene?.trim() ? `Characters Appearing: ${params.charactersInScene.trim()}.` : '',
-          params.settingDetail?.trim() ? `Scene Setting & Location: ${params.settingDetail.trim()}.` : '',
-        ]
-          .filter(Boolean)
-          .join(' ')
-      : '';
+  const cleanSceneSetting = (params.settingDetail || params.settingBible || '').trim();
+  const cleanAction = (params.actionDetail || '').trim();
+  const cleanSummary = (params.sceneSummary || '').trim();
+  const cleanCamera = (params.cameraAngle || '').trim();
+  const cleanLighting = (params.lighting || '').trim();
+  const cleanEquipment = (params.cameraEquipment || '').trim();
+  const cleanShotStyle = (params.shotStyle || '').trim();
+  const cleanContinuity = (params.continuityNote || '').trim();
+  const openingTimelineBeat = extractOpeningTimelineBeat(params.videoTimeline);
+  const cleanRawPrompt = (params.prompt || '').trim();
+  const isAlreadyCompiledPrompt =
+    /^Visual\s+Style\s+Reference\s*:/i.test(cleanRawPrompt) ||
+    /Detailed\s+Image\s+Prompt(?:\s*\([^)]*\))?\s*:/i.test(cleanRawPrompt);
+
+  // Extract concise visual body if params.prompt was already compiled by compileConsistentScenePrompt,
+  // preventing 3x duplication of bibles/setting/action that caused 1188-char Muse2API truncation.
+  const extractCoreSceneVisual = (raw: string): string => {
+    if (!raw) return '';
+    if (!isAlreadyCompiledPrompt) return raw;
+    const detailMatch = raw.match(/Detailed\s+Image\s+Prompt(?:\s*\([^)]*\))?\s*:\s*([\s\S]*?)(?=\.\s*(?:Camera\s+Angle|Lighting|Shot\s+Style|Continuity|Character\s+Reference|Locked\s+Character|Environment\s+Reference|Visual\s+Style|Costume\s+Reference|$))/i);
+    if (detailMatch?.[1]?.trim()) return detailMatch[1].trim();
+    return raw
+      .replace(/Per-Character\s+5-Part\s+Sync\s+Profiles\s*:[^.]*\./gi, '')
+      .replace(/Visual\s+Style\s+Reference\s*:[^.]*\./gi, '')
+      .replace(/Locked\s+Costume\s+in\s+Scene[^:]*:[^.]*\./gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .slice(0, 520);
+  };
+  const coreSceneVisual = extractCoreSceneVisual(cleanRawPrompt);
 
   const styleBlock = [
-    `Art & Video Style Directive (STRICTLY ENFORCE): ${styleMeta.promptDirective}.`,
-    styleMeta.learnedStyle?.characterRendering
-      ? `Learned Character Design Proportions & Linework: ${styleMeta.learnedStyle.characterRendering}.`
+    `Style: ${styleMeta.promptDirective}.`,
+    cleanShotStyle ? `Shot Style: ${cleanShotStyle}.` : '',
+    cleanLighting
+      ? `Lighting: ${cleanLighting}.`
+      : styleMeta.learnedStyle?.lightingStyle
+      ? `Lighting: ${styleMeta.learnedStyle.lightingStyle}.`
       : '',
-    styleMeta.learnedStyle?.lightingStyle
-      ? `Learned Lighting & Atmosphere: ${styleMeta.learnedStyle.lightingStyle}.`
+    cleanEquipment ? `Camera & Lens: ${cleanEquipment}.` : '',
+    params.visualStyleBible?.trim() && !isAlreadyCompiledPrompt
+      ? `Color & Tone: ${params.visualStyleBible.trim().slice(0, 140)}.`
       : '',
-    params.visualStyleBible?.trim() ? `Visual Style & Color Palette: ${params.visualStyleBible.trim()}.` : '',
   ]
     .filter(Boolean)
     .join(' ');
 
   const bibleTailBlock = [
-    params.characterBible?.trim()
-      ? `Locked Character Reference (MUST keep exact facial features, hair, proportions consistent): ${params.characterBible.trim()}.`
+    !params.characterRefs?.length && params.characterBible?.trim()
+      ? `Character: ${params.characterBible.trim().slice(0, 180)}.`
       : '',
-    params.costumeBible?.trim()
-      ? allowFreeCostumeChange
-        ? `Costume Guidance (adapt outfit strictly as directed by scene prompt while keeping character face, hair & physique identical): ${params.costumeBible.trim()}.`
-        : `Locked Costume Reference (STRICT 100% LOCK — DO NOT alter outfit, colors, sleeves, outerwear, or accessories): ${params.costumeBible.trim()}.`
+    params.costumeBible?.trim() && allowFreeCostumeChange
+      ? `Costume Guidance: ${params.costumeBible.trim().slice(0, 120)}.`
       : '',
-    params.settingBible?.trim() ? `Locked Environment Reference: ${params.settingBible.trim()}.` : '',
-    params.continuityBible?.trim() ? `Story Continuity Rule: ${params.continuityBible.trim()}.` : '',
+    params.settingBible?.trim() &&
+    params.settingBible.trim() !== cleanSceneSetting
+      ? `Environment Continuity: ${params.settingBible.trim().slice(0, 140)}.`
+      : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -5640,14 +7137,74 @@ export async function generateStudioImage(params: {
     let basePrompt = '';
     if (params.mode === 'character') {
       basePrompt = `${styleBlock} ${bibleTailBlock} Create a clean, consistent studio character turnaround / portrait reference sheet suitable for reusing identically across all video scenes. Character description: ${params.prompt}. Neutral clean studio lighting, soft even key light, uncluttered neutral backdrop, crisp framing, no overlaid watermarks, subtitles, or UI text.`;
-    } else if (refs.length > 0) {
-      const refNames = refs.map((r, i) => `#${i + 1}: ${r.name || `Nhân vật ${i + 1}`}`).join(', ');
-      const lockClause = allowFreeCostumeChange
-        ? `strictly preserving the exact character identities, faces, hairstyles, hair colors, body proportions & distinguishing marks of ALL attached character reference photos (${refNames}) while adapting outfits strictly as directed by the scene prompt`
-        : `strictly preserving the exact character identities, faces, hairstyles, hair colors, body proportions, AND exact outfits, garment colors & accessories of ALL attached character reference photos (${refNames}) with ZERO unauthorized wardrobe changes`;
-      basePrompt = `${sceneNarrativeAnchor} ${mapping} Create a single clean full-bleed cinematic still frame depicting the EXACT Main Scene Content above while ${lockClause}. ${styleBlock} Detailed visual instructions: ${params.prompt}. ${bibleTailBlock} STRICT NO-TEXT POLICY: Pure full-bleed image with zero overlaid text, zero scene numbering labels, zero titles, zero subtitles, zero speech bubbles, zero panel borders, and zero watermarks — only depict natural in-scene text if explicitly requested by the script.`;
     } else {
-      basePrompt = `${sceneNarrativeAnchor} Create a single clean full-bleed cinematic still frame depicting the EXACT Main Scene Content above. ${styleBlock} Detailed visual instructions: ${params.prompt}. ${bibleTailBlock} STRICT NO-TEXT POLICY: Pure full-bleed image with zero overlaid text, zero scene numbering labels, zero titles, zero subtitles, zero speech bubbles, zero panel borders, and zero watermarks — only depict natural in-scene text if explicitly requested by the script.`;
+      // Balanced, high-signal OPENING KEYFRAME (t=0.0s) prompt order (fits comfortably inside Muse2API budget):
+      // 1. Concise Character Identity + Replace-Backdrop anchor
+      // 2. EXPLICIT OPENING KEYFRAME (t=0.0s — EXACT START OF SHOT) anchor so image AI NEVER jumps to mid-scene climax or ending pose
+      // 3. Rich Environment & Background IMMEDIATELY NEXT
+      // 4. Starting Moment / Initial Pose at t=0.0s (prioritizing videoTimeline beat #1 + start-focused imagePrompt/action)
+      // 5. Camera Framing, Lighting, Continuity Start, Style & clean full-bleed photograph footer
+      const identityLead =
+        refs.length > 0
+          ? allowFreeCostumeChange
+            ? mapping.replace(/&\s*original\s+outfit/i, '(adapt outfit strictly as described in scene while keeping face, hair & body shape identical)')
+            : mapping
+          : '';
+
+      const focusedCoreVisual = extractOpeningKeyframeFocus(coreSceneVisual);
+      const focusedAction = extractOpeningKeyframeFocus(cleanAction);
+      const focusedSummary = extractOpeningKeyframeFocus(cleanSummary);
+      const openingCoreVisual = focusedCoreVisual.openingText;
+      const openingAction = focusedAction.openingText;
+      const openingSummary = focusedSummary.openingText;
+
+      const openingFrameLead =
+        'OPENING STARTING KEYFRAME (t=0.0s — EXACT BEGINNING OF SHOT): Capture ONLY the exact initial starting location, starting position, and starting pose right when the shot begins at 0.0s, BEFORE any subsequent jump, mid-air movement, transition, or ending pose happens.';
+
+      const openingMomentPrimary =
+        openingTimelineBeat ||
+        (focusedCoreVisual.hadTrajectoryArc ? openingCoreVisual : '') ||
+        (focusedAction.hadTrajectoryArc ? openingAction : '') ||
+        (focusedSummary.hadTrajectoryArc ? openingSummary : '');
+
+      const settingAlreadyInVisual =
+        cleanSceneSetting &&
+        openingCoreVisual.toLowerCase().includes(cleanSceneSetting.slice(0, 28).toLowerCase());
+      const actionAlreadyInVisual =
+        openingAction &&
+        (openingCoreVisual.toLowerCase().includes(openingAction.slice(0, 28).toLowerCase()) ||
+          openingMomentPrimary.toLowerCase().includes(openingAction.slice(0, 28).toLowerCase()));
+      const summaryAlreadyInVisual =
+        openingSummary &&
+        (openingCoreVisual.toLowerCase().includes(openingSummary.slice(0, 28).toLowerCase()) ||
+          openingAction.toLowerCase().includes(openingSummary.slice(0, 28).toLowerCase()) ||
+          openingMomentPrimary.toLowerCase().includes(openingSummary.slice(0, 28).toLowerCase()));
+      const coreAlreadyMatchesOpening =
+        openingMomentPrimary &&
+        openingCoreVisual &&
+        openingMomentPrimary.toLowerCase().includes(openingCoreVisual.slice(0, 32).toLowerCase());
+
+      const sceneSegments = [
+        identityLead,
+        openingFrameLead,
+        cleanSceneSetting ? `Environment & Background (render richly in full detail): ${cleanSceneSetting}.` : '',
+        openingMomentPrimary ? `Starting Moment at t=0.0s (depict this exact initial position & pose): ${openingMomentPrimary}.` : '',
+        cleanCamera ? `Opening Camera Framing: ${cleanCamera}.` : '',
+        openingAction && !actionAlreadyInVisual ? `Initial Pose at Start of Shot: ${openingAction}.` : '',
+        openingSummary && !summaryAlreadyInVisual && !openingMomentPrimary
+          ? `Opening Scene State: ${openingSummary}.`
+          : '',
+        openingCoreVisual && !coreAlreadyMatchesOpening
+          ? settingAlreadyInVisual
+            ? `Opening Frame Composition: ${openingCoreVisual}.`
+            : `Opening Frame Visual Details: ${openingCoreVisual}.`
+          : '',
+        cleanContinuity ? `Continuity Start Anchor: ${cleanContinuity.slice(0, 140)}.` : '',
+        styleBlock,
+        bibleTailBlock,
+        'Single clean full-bleed cinematic opening photograph at t=0.0s with rich environmental depth and natural scene lighting; zero overlaid text, labels, borders, or watermarks.',
+      ].filter(Boolean);
+      basePrompt = sceneSegments.join(' ');
     }
     const styled =
       params.mode === 'scene' && params.videoStyle === 'cinematic_filmmaking'
@@ -5676,7 +7233,7 @@ export async function generateStudioImage(params: {
     const finalMusePrompt = buildScenePrompt(selectedRefs, mappingDirective);
     const museExtraGuard =
       params.mode === 'scene'
-        ? 'PURE FULL-BLEED CINEMATIC STILL FRAME (NOT a storyboard panel or comic layout). STRICT TEXT POLICY: Never render, print, stamp, or overlay any unrequested text, numbers, scene numbering labels, headers, titles, subtitles, captions, speech bubbles, panel borders, or watermarks onto the image. Only render natural diegetic text on physical objects (signs, banners, papers, screens) when explicitly requested by the script prompt.'
+        ? 'Render the EXACT OPENING STARTING FRAME (t=0.0s — initial starting location and starting pose at the very start of the scene before subsequent movement or ending unfolds). Full-bleed cinematic scene frame with rich environmental background (replace the plain studio backdrop of the character reference completely), preserve exact character face, body proportions & outfit, no overlaid text or watermarks.'
         : 'Clean studio character portrait reference with zero overlaid titles, labels, captions, or watermarks.';
     const res = await generateImageViaMuse2Api({
       prompt: finalMusePrompt,
@@ -5685,6 +7242,7 @@ export async function generateStudioImage(params: {
       referenceImages: selectedRefs.map((r) => r.dataUrl),
       extra: museExtraGuard,
       accountId: params.museAccountId,
+      isSceneKeyframe: params.mode === 'scene',
     });
     return { dataUrl: res.dataUrl, model: 'muse-image (Muse2API)' };
   }
@@ -5717,7 +7275,7 @@ export async function generateStudioImage(params: {
       const charName = (ref.name || `Nhân vật #${idx + 1}`).trim();
       const charDesc = ref.description?.trim() ? ` (${ref.description.trim()})` : '';
       parts.push({
-        text: `[Ảnh tham chiếu #${idx + 1} -> Nhân vật "${charName}"${charDesc}]`,
+        text: `[Reference Photo #${idx + 1} — Character "${charName}"${charDesc}: use ONLY for this character's exact face, hairstyle, body proportions & original outfit; COMPLETELY IGNORE this photo's plain background and standing pose — place this exact character into the new scene environment & action described below]`,
       });
       parts.push({
         inlineData: {
@@ -5842,14 +7400,7 @@ export async function analyzeCharactersFivePartProfiles(params: {
   }
 
   const styleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
-  const provider: AiProviderId =
-    params.aiProvider === 'openai' ||
-    params.aiProvider === 'meta' ||
-    params.aiProvider === 'muse2api' ||
-    params.aiProvider === 'xingchi' ||
-    params.aiProvider === 'alibaba'
-      ? params.aiProvider
-      : 'gemini';
+  const provider: AiProviderId = normalizeAiProvider(params.aiProvider, 'gemini');
 
   const charRosterText = list
     .map(
@@ -5903,7 +7454,30 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO MẪU:
     });
   };
 
-  if (provider === 'muse2api') {
+  if (provider === 'local_offline') {
+    try {
+      const imgsBase64 = list
+        .map((c) => {
+          const p = c.dataUrl ? parseDataUrlToBuffer(c.dataUrl) : null;
+          return p ? p.buffer.toString('base64') : '';
+        })
+        .filter(Boolean);
+      const localRes = await callLocalOllamaChat({
+        systemPrompt:
+          'Bạn là Đạo diễn thiết kế nhân vật. Luôn trả về duy nhất 1 JSON object hợp lệ với mảng profiles chứa đủ tất cả nhân vật theo id.',
+        userPrompt: analysisInstruction,
+        jsonMode: true,
+        numCtx: 4096,
+        temperature: 0.35,
+        imagesBase64: imgsBase64,
+        timeoutMs: 150_000,
+      });
+      usedModel = `Ollama (${localRes.model})`;
+      ingestParsed(parseAiBlueprintJsonSafe(localRes.text));
+    } catch {
+      // Fall through cleanly to Gemini/fallback below if Ollama is unavailable
+    }
+  } else if (provider === 'muse2api') {
     const st = await getMuse2ApiStatus().catch(() => null);
     if (st?.ready) {
       usedModel = 'muse-spark (Muse2API)';
@@ -5984,7 +7558,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO MẪU:
     });
     parts.push({ text: analysisInstruction });
 
-    const candidateModels = prioritizeGeminiCandidateModels(['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    const candidateModels = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
     for (const model of candidateModels) {
       try {
         const { result: resp } = await executeWithGeminiKeyFailover(
@@ -6192,16 +7766,29 @@ export async function generateSceneVideoWithOmniFlash(params: {
       dialogue: params.dialogue,
     });
 
+  const isMuseEngine = params.engine === 'muse2api';
   const lockPhrase = allowFreeCostumeChange
-    ? 'keep the EXACT same person(s), face, facial structure, age, ethnicity, hair, and physique identical (never swap to a stranger)'
-    : 'keep the EXACT same person(s), face, facial structure, age, ethnicity, hair, physique, AND exact main outfit identical (never swap to a stranger or change main clothing)';
+    ? isMuseEngine
+      ? 'keeping the exact same person, facial features, age, ethnicity, hairstyle, and body proportions consistent across every camera angle and head turn'
+      : 'keep 100% IDENTICAL person(s), exact facial geometry (eyes, nose, lips, jawline), age, ethnicity, hairstyle, and exact body shape/proportions across every frame, camera angle, and head turn (ZERO face morphing, ZERO stranger swap)'
+    : isMuseEngine
+    ? 'keeping the exact same person, facial features, age, ethnicity, hairstyle, body proportions, and original outfit consistent across every camera angle and head turn'
+    : 'keep 100% IDENTICAL person(s), exact facial geometry (eyes, nose, lips, jawline), age, ethnicity, hairstyle, exact body shape/proportions/silhouette, AND exact original outfit & colors across every frame, camera angle, and head turn (ZERO face morphing, ZERO stranger swap, ZERO clothing change)';
 
-  // CRITICAL: Put FIRST-FRAME LOCK + IMAGE ROLE MAP at CHARACTER 0 so Muse2API (1440-char cap) and Omni Flash NEVER truncate or bury the identity lock!
+  // CRITICAL: Put visual anchor + IMAGE ROLE MAP at CHARACTER 0 so Muse2API (1440-char cap) and Omni Flash NEVER truncate or bury the identity lock!
+  // For Muse2API (conversational agent), use cooperative direct continuation wording instead of confrontational "FIRST-FRAME LOCK / NEVER / DO NOT" banners
+  // which cause Muse.ai to refuse generation and chat back in Chinese if Image #1's pose differs slightly from the script opening.
   const firstFrameLockLead = hasSceneKeyframe
-    ? strictSingleFrameLock
-      ? `FIRST-FRAME LOCK (STRICT PURE IMAGE-TO-VIDEO): Image #1 is the EXACT starting frame (t=0.0s). Animate DIRECTLY from Image #1 with natural continuous motion, ${lockPhrase}. Preserve the EXACT face, hairstyle, clothing, lighting, camera framing, and environment already shown in Image #1 — DO NOT invent or substitute a different actor, DO NOT cut away to a new face.`
-      : `FIRST-FRAME LOCK (CRITICAL): Image #1 is the EXACT starting frame (t=0.0s). Animate DIRECTLY from Image #1 with seamless continuous motion, ${lockPhrase}. Preserve the exact subject face, hair, outfit, lighting, and setting from Image #1 — NEVER replace the character with a stranger, NEVER redesign face/clothes, NEVER cut to a studio portrait. ${mappingDirective}`
-    : `CHARACTER IDENTITY LOCK (CRITICAL): ${lockPhrase}. ${mappingDirective}`;
+    ? isMuseEngine
+      ? strictSingleFrameLock
+        ? `Animate directly and smoothly from Image #1's actual composition and pose, continuing the motion naturally through the scene below while ${lockPhrase}. Adapt seamlessly from whatever pose Image #1 already shows and preserve its lighting and environment.`
+        : `Animate directly and smoothly from Image #1's actual composition and pose, continuing the motion naturally through the scene below while ${lockPhrase}. Adapt seamlessly from whatever pose Image #1 already shows, keeping the scene environment and character identity consistent. ${mappingDirective}`
+      : strictSingleFrameLock
+      ? `FIRST-FRAME LOCK (STRICT PURE IMAGE-TO-VIDEO): Image #1 is the EXACT starting frame (t=0.0s). Animate DIRECTLY from Image #1 with natural continuous motion, ${lockPhrase}. Preserve the EXACT face, hairstyle, body shape, clothing, lighting, camera framing, and environment already shown in Image #1 — DO NOT invent or substitute a different actor, DO NOT morph the face during motion.`
+      : `FIRST-FRAME LOCK (CRITICAL): Image #1 is the EXACT starting frame (t=0.0s). Animate DIRECTLY from Image #1 with seamless continuous motion, ${lockPhrase}. Preserve the exact subject face, body proportions, hair, outfit, lighting, and setting from Image #1 — NEVER replace the character with a stranger, NEVER morph face/body/clothes, NEVER cut to a studio portrait. ${mappingDirective}`
+    : isMuseEngine
+    ? `Keep character identity consistent throughout the shot, ${lockPhrase}. ${mappingDirective}`
+    : `CHARACTER FACE, BODY SHAPE & OUTFIT LOCK (CRITICAL): ${lockPhrase}. ${mappingDirective}`;
 
   const resolvedMusicDirective =
     String(params.musicDirective || '').trim() ||
@@ -6248,6 +7835,8 @@ export async function generateSceneVideoWithOmniFlash(params: {
     params.costumeBible?.trim()
       ? allowFreeCostumeChange
         ? `Costume Guidance: ${params.costumeBible.trim()}.`
+        : isMuseEngine
+        ? `Original Outfit: ${params.costumeBible.trim()}.`
         : `STRICT COSTUME LOCK: ${params.costumeBible.trim()}.`
       : '',
     params.settingBible?.trim() ? `Environment Reference: ${params.settingBible.trim()}.` : '',
@@ -6257,7 +7846,11 @@ export async function generateSceneVideoWithOmniFlash(params: {
     .join(' ');
 
   const baseVideoPrompt = hasSceneKeyframe
-    ? `${priorityLeadLines} Motion details: ${params.prompt}. ${trailingBibles} Smooth real-time physics, consistent face from start to end, strictly NO on-screen text, NO subtitles, NO captions, NO overlaid titles or watermarks.`
+    ? isMuseEngine
+      ? `${priorityLeadLines} Motion details: ${params.prompt}. ${trailingBibles} Smooth real-time physics, consistent character face and outfit from start to end, clean full-bleed cinematic video without overlaid text or watermarks.`
+      : `${priorityLeadLines} Motion details: ${params.prompt}. ${trailingBibles} Smooth real-time physics, consistent face from start to end, strictly NO on-screen text, NO subtitles, NO captions, NO overlaid titles or watermarks.`
+    : isMuseEngine
+    ? `${priorityLeadLines} High-definition cohesive video scene with continuous real-time action: ${params.prompt}. ${trailingBibles} Cohesive lighting, clean full-bleed cinematic video without overlaid text or watermarks.`
     : `${priorityLeadLines} High-definition cohesive video scene with continuous real-time action: ${params.prompt}. ${trailingBibles} Cohesive lighting, strictly NO on-screen text, NO subtitles, NO captions, NO overlaid titles or watermarks.`;
 
   const styledVideoPrompt =
@@ -6282,6 +7875,9 @@ export async function generateSceneVideoWithOmniFlash(params: {
     allowFreeCostumeChange,
   }).prompt;
 
+  let museRegionFallbackNote = '';
+  let useQwenFallbackFromMuse = false;
+
   if (params.engine === 'muse2api') {
     // CRITICAL FOR MUSE2API (muse-video / Seedance):
     // When a verified scene keyframe exists, passing ONLY the scene keyframe (or strictly Image #1 first) avoids portrait-jump & stranger morphing.
@@ -6297,43 +7893,71 @@ export async function generateSceneVideoWithOmniFlash(params: {
         ...museCharExtraRefs,
       ])
     );
-    const { buffer, mimeType, ext } = await generateVideoBufferViaMuse2Api({
-      prompt: promptText,
-      aspectRatio: params.aspectRatio === '9:16' ? '9:16' : '16:9',
-      durationSec: Math.min(10, clampedDur),
-      referenceImageDataUrl: museRefList[0],
-      referenceImages: museRefList,
-      accountId: params.museAccountId,
-    });
+    try {
+      const { buffer, mimeType, ext } = await generateVideoBufferViaMuse2Api({
+        prompt: promptText,
+        aspectRatio: params.aspectRatio === '9:16' ? '9:16' : '16:9',
+        durationSec: Math.min(10, clampedDur),
+        referenceImageDataUrl: museRefList[0],
+        referenceImages: museRefList,
+        extra: hasSceneKeyframe
+          ? '直接生成连续视频，不要回复文字。Start naturally from Image #1 actual current pose and framing, continue smoothly into the motion, keep character face, body proportions and outfit consistent, clean full-bleed video with no overlaid text.'
+          : '直接生成连续视频，不要回复文字。Keep character face, body proportions and outfit consistent, clean full-bleed video with no overlaid text.',
+        accountId: params.museAccountId,
+      });
 
-    const assetId = `musevid_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    const outPath = path.join(STUDIO_ASSETS_DIR, `${assetId}${ext}`);
-    fs.writeFileSync(outPath, buffer);
-    const [probedDur, hasAudio] = await Promise.all([
-      probeDurationSeconds(outPath, STUDIO_ASSETS_DIR),
-      probeHasAudioStream(outPath, STUDIO_ASSETS_DIR),
-    ]);
-    const finalDur = probedDur || Math.min(10, clampedDur);
+      const assetId = `musevid_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const outPath = path.join(STUDIO_ASSETS_DIR, `${assetId}${ext}`);
+      fs.writeFileSync(outPath, buffer);
+      const [probedDur, hasAudio] = await Promise.all([
+        probeDurationSeconds(outPath, STUDIO_ASSETS_DIR),
+        probeHasAudioStream(outPath, STUDIO_ASSETS_DIR),
+      ]);
+      const finalDur = probedDur || Math.min(10, clampedDur);
 
-    studioAssets.set(assetId, {
-      assetId,
-      filePath: outPath,
-      fileName: `${assetId}${ext}`,
-      mimeType,
-      durationSec: finalDur,
-      createdAt: Date.now(),
-    });
+      studioAssets.set(assetId, {
+        assetId,
+        filePath: outPath,
+        fileName: `${assetId}${ext}`,
+        mimeType,
+        durationSec: finalDur,
+        createdAt: Date.now(),
+      });
 
-    return {
-      assetId,
-      previewUrl: `/api/studio/assets/${assetId}`,
-      durationSec: Math.round(finalDur * 10) / 10,
-      hasAudio,
-      model: 'muse-video (Muse2API)',
-    };
+      return {
+        assetId,
+        previewUrl: `/api/studio/assets/${assetId}`,
+        durationSec: Math.round(finalDur * 10) / 10,
+        hasAudio,
+        model: 'muse-video (Muse2API)',
+      };
+    } catch (museErr: any) {
+      if (isMuseVideoRegionOrAccountBlockedError(museErr)) {
+        const hasGeminiBackup = Boolean(
+          params.geminiApiKey?.trim() || hasAnyEnabledGeminiAccount() || process.env.GEMINI_API_KEY?.trim()
+        );
+        const hasQwenBackup = getAlibabaModelStudioStatus().configured;
+        if (hasGeminiBackup) {
+          console.warn(
+            `[Studio Video] Muse2API bị chặn 403 tạo video theo khu vực — tự động chuyển sang Gemini Omni Flash (giữ nguyên Ảnh Bước 1)...`
+          );
+          museRegionFallbackNote = ' (Tự chuyển từ Muse2API do chặn 403 khu vực)';
+        } else if (hasQwenBackup) {
+          console.warn(
+            `[Studio Video] Muse2API bị chặn 403 tạo video theo khu vực — tự động chuyển sang Alibaba Qwen Video (giữ nguyên Ảnh Bước 1)...`
+          );
+          museRegionFallbackNote = ' (Tự chuyển từ Muse2API do chặn 403 khu vực)';
+          useQwenFallbackFromMuse = true;
+        } else {
+          throw museErr;
+        }
+      } else {
+        throw museErr;
+      }
+    }
   }
 
-  if (params.engine === 'qwen') {
+  if (params.engine === 'qwen' || useQwenFallbackFromMuse) {
     const qwenDur = Math.min(10, clampedDur);
     const firstFrameDataUrl = params.sceneImageDataUrl || attachedCharRefs[0]?.dataUrl;
     const { buffer, mimeType, ext, model: qwenModel } = await generateVideoBufferViaAlibabaQwen({
@@ -6366,7 +7990,7 @@ export async function generateSceneVideoWithOmniFlash(params: {
       previewUrl: `/api/studio/assets/${assetId}`,
       durationSec: Math.round(finalDur * 10) / 10,
       hasAudio,
-      model: `${qwenModel} (Alibaba Qwen)`,
+      model: `${qwenModel} (Alibaba Qwen)${museRegionFallbackNote}`,
     };
   }
 
@@ -6380,7 +8004,7 @@ export async function generateSceneVideoWithOmniFlash(params: {
     if (parsed) {
       inputParts.push({
         type: 'text',
-        text: '[IMAGE #1 — MANDATORY EXACT STARTING FRAME (t=0.0s)]: Begin the video verbatim from this exact keyframe image. Keep the exact person(s), face, hair, clothing, lighting, and setting from IMAGE #1 throughout the clip — animate natural movement and dialogue directly from IMAGE #1 without replacing the actor.',
+        text: '[IMAGE #1 — MANDATORY EXACT STARTING FRAME (t=0.0s)]: Begin the video verbatim from this exact keyframe image. Keep 100% IDENTICAL person(s), exact facial geometry (eyes/nose/lips/jawline), hairstyle, body shape/proportions, outfit, lighting, and setting from IMAGE #1 across every frame and camera angle — animate natural movement and dialogue directly from IMAGE #1 with ZERO face morphing or actor swap.',
       });
       inputParts.push({
         type: 'image',
@@ -6398,8 +8022,8 @@ export async function generateSceneVideoWithOmniFlash(params: {
       inputParts.push({
         type: 'text',
         text: hasSceneKeyframe
-          ? `[IMAGE #${imgIdx} — CHARACTER IDENTITY ANCHOR ONLY for "${charName}" (NOT AN ENDING FRAME — DO NOT CUT TO THIS BACKGROUND)]: Use ONLY to keep "${charName}"'s face, hairstyle, and outfit 100% consistent while animating IMAGE #1.`
-          : `[IMAGE #${imgIdx} — CHARACTER REFERENCE for "${charName}"]: Reproduce "${charName}"'s exact face, hairstyle, physique, and outfit in the scene.`,
+          ? `[IMAGE #${imgIdx} — STRICT FACE, BODY SHAPE & OUTFIT ANCHOR for "${charName}" (NOT AN ENDING FRAME — DO NOT CUT TO THIS BACKGROUND)]: Use ONLY to keep "${charName}"'s exact face geometry, eyes/nose/lips, hairstyle, body proportions & original outfit 100% identical while animating IMAGE #1 (zero face drift during movement or head turns).`
+          : `[IMAGE #${imgIdx} — STRICT CHARACTER REFERENCE for "${charName}"]: Reproduce "${charName}"'s 100% exact face geometry, hairstyle, body shape/proportions, and original outfit in the scene — zero face morphing or stranger swap.`,
       });
       inputParts.push({
         type: 'image',
@@ -6486,9 +8110,47 @@ export async function generateSceneVideoWithOmniFlash(params: {
       previewUrl: `/api/studio/assets/${assetId}`,
       durationSec: Math.round(finalDur * 10) / 10,
       hasAudio,
-      model: 'gemini-omni-1.2-flash',
+      model: `gemini-omni-1.2-flash${museRegionFallbackNote}`,
     };
   } catch (err: any) {
+    // If Gemini fallback itself fails and Alibaba Qwen is configured, try Qwen as final backup before erroring
+    if (museRegionFallbackNote && getAlibabaModelStudioStatus().configured) {
+      try {
+        const qwenDur = Math.min(10, clampedDur);
+        const firstFrameDataUrl = params.sceneImageDataUrl || attachedCharRefs[0]?.dataUrl;
+        const { buffer, mimeType, ext, model: qwenModel } = await generateVideoBufferViaAlibabaQwen({
+          prompt: promptText,
+          aspectRatio: params.aspectRatio,
+          durationSec: qwenDur,
+          firstFrameDataUrl,
+        });
+        const assetId = `qwenvid_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const outPath = path.join(STUDIO_ASSETS_DIR, `${assetId}${ext}`);
+        fs.writeFileSync(outPath, buffer);
+        const [probedDur, hasAudio] = await Promise.all([
+          probeDurationSeconds(outPath, STUDIO_ASSETS_DIR),
+          probeHasAudioStream(outPath, STUDIO_ASSETS_DIR),
+        ]);
+        const finalDur = probedDur || qwenDur;
+        studioAssets.set(assetId, {
+          assetId,
+          filePath: outPath,
+          fileName: `${assetId}${ext}`,
+          mimeType,
+          durationSec: finalDur,
+          createdAt: Date.now(),
+        });
+        return {
+          assetId,
+          previewUrl: `/api/studio/assets/${assetId}`,
+          durationSec: Math.round(finalDur * 10) / 10,
+          hasAudio,
+          model: `${qwenModel} (Alibaba Qwen · Tự chuyển từ Muse2API 403)`,
+        };
+      } catch {
+        // fall through to formatted error below
+      }
+    }
     throw new Error(formatGeminiError(err));
   }
 }
@@ -6999,7 +8661,7 @@ export async function detectOfflineTtsEngine(): Promise<OfflineTtsEngineInfo> {
   return cachedOfflineTts;
 }
 
-export async function listVieNeuVoices(): Promise<{
+export async function listVieNeuVoices(forceRefresh = false): Promise<{
   available: boolean;
   engine: string;
   engineId?: OfflineTtsEngineId;
@@ -7007,6 +8669,9 @@ export async function listVieNeuVoices(): Promise<{
   sampleRate?: number;
   voices: VieNeuVoiceItem[];
 }> {
+  if (forceRefresh) {
+    cachedVieNeuVoices = null;
+  }
   const detected = await detectOfflineTtsEngine();
   if (detected.engineId !== 'vieneu') {
     return {
@@ -7035,9 +8700,9 @@ export async function listVieNeuVoices(): Promise<{
 
   const res = await spawnPromise(
     pySpec.cmd,
-    [...pySpec.prefixArgs, getVieNeuScriptPath(), '--mode', 'v3nano', '--list-voices'],
+    [...pySpec.prefixArgs, getVieNeuScriptPath(), '--mode', 'v3turbo', '--list-voices'],
     process.cwd(),
-    90_000
+    180_000
   );
   const parsed = parseLastJsonObject(res.stdout);
   if (res.code === 0 && parsed?.ok && Array.isArray(parsed.voices)) {
@@ -7049,8 +8714,8 @@ export async function listVieNeuVoices(): Promise<{
       .filter((v: VieNeuVoiceItem) => Boolean(v.id));
 
     cachedVieNeuVoices = {
-      mode: String(parsed.mode || 'v3nano'),
-      sampleRate: Number(parsed.sampleRate || 24000),
+      mode: String(parsed.mode || 'v3turbo'),
+      sampleRate: Number(parsed.sampleRate || 48000),
       voices,
     };
 
@@ -7072,7 +8737,7 @@ export async function listVieNeuVoices(): Promise<{
   };
 }
 
-async function synthesizeOfflineVoiceBatchVieNeu(
+export async function synthesizeOfflineVoiceBatchVieNeu(
   items: { index: number; text: string; out: string; voice?: string }[],
   defaultVoice?: string
 ): Promise<Map<number, boolean>> {
@@ -7098,12 +8763,12 @@ async function synthesizeOfflineVoiceBatchVieNeu(
       'utf8'
     );
 
-    const args = [...pySpec.prefixArgs, getVieNeuScriptPath(), '--mode', 'v3nano', '--batch-json', batchPath];
+    const args = [...pySpec.prefixArgs, getVieNeuScriptPath(), '--mode', 'v3turbo', '--batch-json', batchPath];
     if (defaultVoice?.trim()) {
       args.push('--voice', defaultVoice.trim());
     }
 
-    const res = await spawnPromise(pySpec.cmd, args, process.cwd(), Math.max(120_000, items.length * 35_000));
+    const res = await spawnPromise(pySpec.cmd, args, process.cwd(), Math.max(180_000, items.length * 35_000));
     const parsed = parseLastJsonObject(res.stdout);
     const results = Array.isArray(parsed?.results) ? parsed.results : [];
 
@@ -7124,7 +8789,7 @@ async function synthesizeOfflineVoiceBatchVieNeu(
   return statusMap;
 }
 
-async function synthesizeOfflineVoiceWav(
+export async function synthesizeOfflineVoiceWav(
   text: string,
   outWavPath: string,
   preferredVoice?: string
@@ -7148,7 +8813,7 @@ async function synthesizeOfflineVoiceWav(
           ...pySpec.prefixArgs,
           getVieNeuScriptPath(),
           '--mode',
-          'v3nano',
+          'v3turbo',
           '--text-file',
           txtPath,
           '--out',
@@ -7389,9 +9054,9 @@ export async function installAndWarmupVieNeu(): Promise<{
 
   let warmRes = await spawnPromise(
     pySpec.cmd,
-    [...pySpec.prefixArgs, scriptPath, '--mode', 'v3nano', '--warmup'],
+    [...pySpec.prefixArgs, scriptPath, '--mode', 'v3turbo', '--warmup'],
     process.cwd(),
-    360_000
+    420_000
   );
   let parsed = parseLastJsonObject(warmRes.stdout);
 
@@ -7409,9 +9074,9 @@ export async function installAndWarmupVieNeu(): Promise<{
       }
       warmRes = await spawnPromise(
         pySpec.cmd,
-        [...pySpec.prefixArgs, scriptPath, '--mode', 'v3nano', '--warmup'],
+        [...pySpec.prefixArgs, scriptPath, '--mode', 'v3turbo', '--warmup'],
         process.cwd(),
-        360_000
+        420_000
       );
       parsed = parseLastJsonObject(warmRes.stdout);
     }
@@ -7423,13 +9088,13 @@ export async function installAndWarmupVieNeu(): Promise<{
 
   resetOfflineTtsCache();
   await detectOfflineTtsEngine();
-  const voiceData = await listVieNeuVoices();
+  const voiceData = await listVieNeuVoices(true);
 
   return {
     ok: true,
-    engine: voiceData.engine || 'VieNeu-TTS (Tiếng Việt Offline · ONNX)',
+    engine: voiceData.engine || 'VieNeu-TTS v3 Turbo (Tiếng Việt Offline · ONNX)',
     voicesCount: voiceData.voices.length || Number(parsed.voicesCount || 0),
-    message: `Đã cài đặt và nạp sẵn VieNeu-TTS (${voiceData.voices.length || parsed.voicesCount || 11} giọng tiếng Việt Offline).`,
+    message: `Đã cài đặt và nạp sẵn VieNeu-TTS ${voiceData.mode || 'v3turbo'} (${voiceData.voices.length || parsed.voicesCount || 23} giọng tiếng Việt Offline).`,
   };
 }
 
@@ -7700,7 +9365,7 @@ function collectGeminiTtsCandidateKeys(): TtsCandidateKey[] {
     keys.push({ accountId, label, apiKey });
   };
 
-  for (const acc of listHealthyGeminiWorkerAccounts({ includeChairman: true })) {
+  for (const acc of listHealthyGeminiWorkerAccounts({ includeChairman: true, rotate: true })) {
     add(acc.apiKey, acc.label || acc.id, acc.id);
   }
   const chairman = resolveChairmanGeminiAccount();
@@ -8908,32 +10573,58 @@ async function runDerivativePipeline(
     }
   }
 
-  // Step 1a-extra: In storyboard_motion mode, generate images ONLY for scenes that do NOT yet have a Step 2 image or video
-  if (visualMode === 'storyboard_motion') {
+  // Step 1a-extra: Generate identity-locked scene keyframe images BEFORE video generation when:
+  // (a) visualMode === 'storyboard_motion', OR
+  // (b) AI video mode ('gemini_omni' | 'muse2api_video' | 'qwen_video') WITH locked characterRefs and missing scene keyframes,
+  //     so every scene runs as Keyframe-Locked Image-to-Video (locking exact face, body shape & outfit at t=0.0s) instead of raw T2V!
+  const isAiVideoMode =
+    visualMode === 'gemini_omni' || visualMode === 'muse2api_video' || visualMode === 'qwen_video';
+  const hasLockedCharacterRefs = (params.characterRefs?.length || 0) > 0;
+  const shouldPreGenerateMissingKeyframes =
+    visualMode === 'storyboard_motion' || (isAiVideoMode && hasLockedCharacterRefs);
+
+  if (shouldPreGenerateMissingKeyframes) {
+    const isStoryboardOnly = visualMode === 'storyboard_motion';
     const imgEngine = resolveDefaultImageEngineForVisualMode(visualMode);
+    let canRunKeyframeImageEngine = true;
+    if (!isStoryboardOnly) {
+      if (imgEngine === 'muse2api') {
+        const museSt = await getMuse2ApiStatus().catch(() => null);
+        canRunKeyframeImageEngine = Boolean(museSt?.ready);
+      } else if (imgEngine === 'qwen') {
+        canRunKeyframeImageEngine = Boolean(getAlibabaModelStudioStatus().configured);
+      }
+    }
     const customStyleHint = blueprint.videoStyle === 'custom' ? blueprint.visualStyleBible || '' : '';
     const allowFreeCostumeChange = blueprint.allowFreeCostumeChange === true;
     for (let i = 0; i < scenes.length; i += 1) {
       const sc = scenes[i];
       if (sceneCustomImages.has(i) || sceneOmniVideos.has(i)) {
-        touchScene(i, {
-          status: 'running',
-          progress: Math.max(job.scenes[i]?.progress || 0, 55),
-          stageLabel: sceneOmniVideos.has(i)
-            ? 'Đã có video sẵn — chờ dựng & ghép MP4'
-            : 'Dùng ảnh từ Bước 2 — chờ dựng chuyển động MP4',
-        });
+        if (isStoryboardOnly) {
+          touchScene(i, {
+            status: 'running',
+            progress: Math.max(job.scenes[i]?.progress || 0, 55),
+            stageLabel: sceneOmniVideos.has(i)
+              ? 'Đã có video sẵn — chờ dựng & ghép MP4'
+              : 'Dùng ảnh từ Bước 2 — chờ dựng chuyển động MP4',
+          });
+        }
         continue;
       }
-      job.stepLabel = `Đang tạo ảnh phân cảnh ${i + 1}/${scenes.length}...`;
-      job.progress = 10 + Math.round(((i + 1) / scenes.length) * 26);
+      if (!canRunKeyframeImageEngine) continue;
+      job.stepLabel = isStoryboardOnly
+        ? `Đang tạo ảnh phân cảnh ${i + 1}/${scenes.length}...`
+        : `Đang tạo ảnh khung khóa khuôn mặt & trang phục cho cảnh ${i + 1}/${scenes.length}...`;
+      job.progress = 8 + Math.round(((i + 1) / scenes.length) * (isStoryboardOnly ? 26 : 12));
       touchScene(i, {
         status: 'running',
         imageStatus: 'running',
-        progress: 20,
+        progress: isStoryboardOnly ? 20 : 18,
         error: undefined,
         failedStage: undefined,
-        stageLabel: 'Đang tạo ảnh phân cảnh AI...',
+        stageLabel: isStoryboardOnly
+          ? 'Đang tạo ảnh phân cảnh AI...'
+          : 'Đang khóa khuôn mặt & trang phục (tạo ảnh khung đầu)...',
       });
       try {
         const consistentPrompt = compileConsistentScenePrompt({
@@ -8974,6 +10665,12 @@ async function runDerivativePipeline(
             sceneSummary: sc.sceneSummary,
             costume: sc.costume,
             cameraAngle: sc.cameraAngle,
+            cameraMovement: sc.cameraMovement,
+            cameraEquipment: sc.cameraEquipment,
+            lighting: sc.lighting,
+            shotStyle: sc.shotStyle,
+            continuityNote: sc.continuityNote,
+            videoTimeline: sc.videoTimeline,
             vfxNotes: sc.vfxNotes,
             selectedCharacterIds: sc.selectedCharacterIds,
             characterRefs: params.characterRefs,
@@ -8991,21 +10688,34 @@ async function runDerivativePipeline(
           imageStatus: 'completed',
           imageSource: 'generated',
           imagePreviewUrl: `/api/derivative/jobs/${job.jobId}/scene-image/${i}?t=${Date.now()}`,
-          progress: 55,
+          progress: isStoryboardOnly ? 55 : 34,
           error: undefined,
           failedStage: undefined,
-          stageLabel: 'Đã tạo ảnh phân cảnh · chờ dựng chuyển động MP4',
+          stageLabel: isStoryboardOnly
+            ? 'Đã tạo ảnh phân cảnh · chờ dựng chuyển động MP4'
+            : 'Đã khóa ảnh khung đầu (mặt/dáng/trang phục) · chờ dựng video AI',
         });
       } catch (imgErr: any) {
         const errMsg = formatGeminiError(imgErr);
-        touchScene(i, {
-          status: 'error',
-          imageStatus: 'error',
-          failedStage: 'image',
-          error: errMsg,
-          stageLabel: 'Lỗi tạo ảnh phân cảnh',
-        });
-        job.warnings.push(`Phân cảnh #${i + 1}: Lỗi tạo ảnh (${errMsg}).`);
+        if (isStoryboardOnly) {
+          touchScene(i, {
+            status: 'error',
+            imageStatus: 'error',
+            failedStage: 'image',
+            error: errMsg,
+            stageLabel: 'Lỗi tạo ảnh phân cảnh',
+          });
+          job.warnings.push(`Phân cảnh #${i + 1}: Lỗi tạo ảnh (${errMsg}).`);
+        } else {
+          // For AI video modes, log a soft warning and proceed to Step 1b with direct characterRefs
+          touchScene(i, {
+            imageStatus: 'error',
+            stageLabel: 'Chưa tạo được ảnh khung đầu — sẽ dựng video trực tiếp kèm ảnh nhân vật',
+          });
+          job.warnings.push(
+            `Phân cảnh #${i + 1}: Không tạo được ảnh khóa khung đầu (${errMsg}), chuyển sang dựng video kèm ảnh nhân vật.`
+          );
+        }
       }
     }
   }
@@ -10325,6 +12035,12 @@ export async function retryDerivativeJobScene(
         sceneSummary: sc.sceneSummary,
         costume: sc.costume,
         cameraAngle: sc.cameraAngle,
+        cameraMovement: sc.cameraMovement,
+        cameraEquipment: sc.cameraEquipment,
+        lighting: sc.lighting,
+        shotStyle: sc.shotStyle,
+        continuityNote: sc.continuityNote,
+        videoTimeline: sc.videoTimeline,
         vfxNotes: sc.vfxNotes,
         selectedCharacterIds: sc.selectedCharacterIds,
         characterRefs: params.characterRefs,

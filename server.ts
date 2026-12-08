@@ -20,6 +20,23 @@ import {
   VideoPlatform,
 } from './server/trending';
 import {
+  applyBatchLocalizationToVideo,
+  normalizeBatchLocalizationConfig,
+} from './server/batchLocalization';
+import {
+  CPU_ENCODE_THREADS,
+  detectAvailableHwH264Encoder,
+  getHwH264CodecArgs,
+  withFfmpegEncodeLock,
+} from './server/ffmpegUtils';
+import {
+  detectLocalAiStatus,
+  installLocalAsrOcrPackages,
+  pullOllamaModel,
+  resolveBestLocalOllamaModel,
+} from './server/localAi';
+import type { BatchLocalizationConfig } from './src/types/bilibili';
+import {
   AiProviderId,
   analyzeCharactersFivePartProfiles,
   analyzeSampleVideoAndLearnStyle,
@@ -59,8 +76,12 @@ import {
   listStudioLibraryVideos,
   listStudioProjectProfiles,
   listVieNeuVoices,
+  MotionPreservationMode,
+  ReferenceMotionTimeline,
+  ReferenceVideoAnalysisMode,
   resumeDerivativeJobPipeline,
   retryDerivativeJobScene,
+  saveLearnedVideoStyle,
   saveStudioCharacterLibraryItem,
   saveStudioProjectProfile,
   saveUploadedStudioAudio,
@@ -68,7 +89,9 @@ import {
   saveUploadedStudioVideoFromDisk,
   searchPublicFreeMusicFromWikimedia,
   startDerivativeVideoJob,
+  StudioCharacterRefMetaInput,
   StudioCreationMode,
+  StudioGeminiTextModel,
   StudioScriptMode,
   StudioVideoStyle,
   synthesizeGeminiVoicePreview,
@@ -388,6 +411,258 @@ function extractSpaceMid(urlStr: string): string | null {
   return match ? match[1] : null;
 }
 
+interface BiliListTarget {
+  kind: 'season' | 'series' | 'favlist' | 'auto';
+  mid?: string;
+  listId: string;
+}
+
+function extractBiliListTarget(urlStr: string): BiliListTarget | null {
+  try {
+    const normalized = /^https?:\/\//i.test(urlStr) ? urlStr : `https://${urlStr}`;
+    const u = new URL(normalized);
+    const host = u.hostname.toLowerCase();
+    if (!host.includes('bilibili.com')) return null;
+
+    // 1. https://space.bilibili.com/[vi/]11997177/lists/4423430?type=season|series
+    const spaceListsMatch = u.pathname.match(/^\/(?:[a-z]{2,5}\/)?(\d+)\/lists\/(\d+)/i);
+    if (spaceListsMatch) {
+      const mid = spaceListsMatch[1];
+      const listId = spaceListsMatch[2];
+      const typeParam = (u.searchParams.get('type') || '').toLowerCase();
+      const kind: BiliListTarget['kind'] =
+        typeParam === 'season' ? 'season' : typeParam === 'series' ? 'series' : 'auto';
+      return { kind, mid, listId };
+    }
+
+    // 2. https://space.bilibili.com/[vi/]11997177/channel/collectiondetail?sid=4423430
+    const colMatch = u.pathname.match(/^\/(?:[a-z]{2,5}\/)?(\d+)\/channel\/collectiondetail/i);
+    if (colMatch) {
+      const sid = u.searchParams.get('sid') || '';
+      if (/^\d+$/.test(sid)) {
+        return { kind: 'season', mid: colMatch[1], listId: sid };
+      }
+    }
+
+    // 3. https://space.bilibili.com/[vi/]11997177/channel/seriesdetail?sid=123456
+    const seriesMatch = u.pathname.match(/^\/(?:[a-z]{2,5}\/)?(\d+)\/channel\/seriesdetail/i);
+    if (seriesMatch) {
+      const sid = u.searchParams.get('sid') || '';
+      if (/^\d+$/.test(sid)) {
+        return { kind: 'series', mid: seriesMatch[1], listId: sid };
+      }
+    }
+
+    // 4. https://space.bilibili.com/[vi/]11997177/favlist?fid=123456
+    const favMatch = u.pathname.match(/^\/(?:[a-z]{2,5}\/)?(\d+)\/favlist/i);
+    if (favMatch) {
+      const fid = u.searchParams.get('fid') || '';
+      if (/^\d+$/.test(fid)) {
+        return { kind: 'favlist', mid: favMatch[1], listId: fid };
+      }
+    }
+
+    // 5. https://www.bilibili.com/list/ml123456
+    const mlMatch = u.pathname.match(/^\/list\/ml(\d+)/i);
+    if (mlMatch) {
+      return { kind: 'favlist', listId: mlMatch[1] };
+    }
+
+    // 6. https://www.bilibili.com/list/11997177?sid=4423430&...
+    const webListMatch = u.pathname.match(/^\/list\/(\d+)/i);
+    if (webListMatch) {
+      const sid = u.searchParams.get('sid') || '';
+      if (/^\d+$/.test(sid)) {
+        const typeParam = (u.searchParams.get('type') || '').toLowerCase();
+        const kind: BiliListTarget['kind'] =
+          typeParam === 'series' ? 'series' : typeParam === 'season' ? 'season' : 'auto';
+        return { kind, mid: webListMatch[1], listId: sid };
+      }
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
+const DEFAULT_BILI_QUALITIES = [
+  { qn: 120, label: '4K (2160P)' },
+  { qn: 116, label: '1080P60' },
+  { qn: 80, label: '1080P' },
+  { qn: 64, label: '720P' },
+  { qn: 32, label: '480P' },
+  { qn: 16, label: '360P' },
+];
+
+async function fetchBiliAuthorName(mid: string | undefined, sessdata?: string): Promise<string> {
+  if (!mid) return 'Bilibili Creator';
+  try {
+    const cardJson = await fetchBiliJson(
+      `https://api.bilibili.com/x/web-interface/card?mid=${encodeURIComponent(mid)}`,
+      sessdata
+    );
+    const name = String(cardJson?.data?.card?.name || '').trim();
+    if (name) return name;
+  } catch {
+    // fallback to UID
+  }
+  return `UID ${mid}`;
+}
+
+async function fetchBiliListVideos(
+  target: BiliListTarget,
+  sessdata?: string
+): Promise<{ items: any[]; listTitle: string }> {
+  const collected: any[] = [];
+  let listTitle = '';
+
+  const pushArchive = (a: any, authorName: string, suffix: string) => {
+    const bvidVal = a?.bvid || a?.bv_id;
+    if (!bvidVal) return;
+    collected.push({
+      id: `${bvidVal}_${suffix}_${crypto.randomBytes(3).toString('hex')}`,
+      bvid: bvidVal,
+      aid: Number(a?.aid || a?.id || 0),
+      cid: 0,
+      page: 1,
+      totalPages: Number(a?.page || 1),
+      title: String(a?.title || bvidVal),
+      partTitle: '',
+      author: String(a?.upper?.name || a?.author || authorName || 'Bilibili Creator'),
+      duration: Number(a?.duration || 0),
+      views: Number(a?.stat?.view ?? a?.cnt_info?.play ?? a?.play ?? 0),
+      pubdate: Number(a?.pubdate || a?.pubtime || a?.ctime || 0),
+      pic: String(a?.pic || a?.cover || '').replace(/^http:/, 'https:'),
+      sourceUrl: `https://www.bilibili.com/video/${bvidVal}`,
+      availableQualities: DEFAULT_BILI_QUALITIES,
+    });
+  };
+
+  if (target.kind === 'favlist') {
+    const ps = 20;
+    const maxPages = 25;
+    for (let pn = 1; pn <= maxPages; pn += 1) {
+      const favJson = await fetchBiliJson(
+        `https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(
+          target.listId
+        )}&pn=${pn}&ps=${ps}&platform=web`,
+        sessdata
+      );
+      if (favJson.code !== 0 || !favJson.data) {
+        if (pn === 1) {
+          throw new Error(favJson.message || 'Không thể lấy danh sách từ mục yêu thích (Favlist) Bilibili này.');
+        }
+        break;
+      }
+      if (!listTitle && favJson.data?.info?.title) {
+        listTitle = String(favJson.data.info.title).trim();
+      }
+      const medias: any[] = Array.isArray(favJson.data.medias) ? favJson.data.medias : [];
+      if (medias.length === 0) break;
+      for (const m of medias) {
+        if (m?.attr === 9 || !m?.bvid) continue; // skip deleted/invalid items
+        pushArchive(m, m?.upper?.name || 'Bilibili Creator', 'fav');
+      }
+      if (!favJson.data.has_more) break;
+    }
+    return { items: collected, listTitle };
+  }
+
+  const authorName = await fetchBiliAuthorName(target.mid, sessdata);
+
+  const tryFetchSeason = async (): Promise<boolean> => {
+    const pageSize = 30;
+    const maxPages = 20; // up to 600 videos per season list
+    let total = 0;
+    let foundAny = false;
+
+    for (let pn = 1; pn <= maxPages; pn += 1) {
+      const apiUrl = `https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?mid=${encodeURIComponent(
+        target.mid || '0'
+      )}&season_id=${encodeURIComponent(
+        target.listId
+      )}&sort_reverse=false&page_num=${pn}&page_size=${pageSize}`;
+      const json = await fetchBiliJson(apiUrl, sessdata);
+      if (json.code !== 0 || !json.data) {
+        if (pn === 1 && target.kind === 'season') {
+          throw new Error(json.message || 'Không thể lấy danh sách phim (Season) từ Bilibili.');
+        }
+        break;
+      }
+      if (!listTitle) {
+        const rawTitle = String(json.data?.meta?.title || json.data?.meta?.name || '').trim();
+        listTitle = rawTitle.replace(/^合集[·•:\s]+/, '').trim();
+      }
+      const archives: any[] = Array.isArray(json.data.archives) ? json.data.archives : [];
+      total = Number(json.data?.page?.total ?? json.data?.meta?.total ?? archives.length);
+      if (archives.length === 0) break;
+      foundAny = true;
+
+      for (const a of archives) {
+        pushArchive(a, authorName, 'season');
+      }
+      if (pn * pageSize >= total || archives.length < pageSize) break;
+    }
+    return foundAny;
+  };
+
+  const tryFetchSeries = async (): Promise<boolean> => {
+    const pageSize = 30;
+    const maxPages = 20;
+    let total = 0;
+    let foundAny = false;
+
+    try {
+      const metaJson = await fetchBiliJson(
+        `https://api.bilibili.com/x/series/series?series_id=${encodeURIComponent(target.listId)}`,
+        sessdata
+      );
+      const rawName = String(metaJson?.data?.meta?.name || '').trim();
+      if (rawName) listTitle = rawName;
+    } catch {
+      // non-fatal
+    }
+
+    for (let pn = 1; pn <= maxPages; pn += 1) {
+      const apiUrl = `https://api.bilibili.com/x/series/archives?mid=${encodeURIComponent(
+        target.mid || '0'
+      )}&series_id=${encodeURIComponent(
+        target.listId
+      )}&only_normal=true&sort=desc&pn=${pn}&ps=${pageSize}`;
+      const json = await fetchBiliJson(apiUrl, sessdata);
+      if (json.code !== 0 || !json.data) {
+        if (pn === 1 && target.kind === 'series') {
+          throw new Error(json.message || 'Không thể lấy danh sách phim (Series) từ Bilibili.');
+        }
+        break;
+      }
+      const archives: any[] = Array.isArray(json.data.archives) ? json.data.archives : [];
+      total = Number(json.data?.page?.total ?? archives.length);
+      if (archives.length === 0) break;
+      foundAny = true;
+
+      for (const a of archives) {
+        pushArchive(a, authorName, 'series');
+      }
+      if (pn * pageSize >= total || archives.length < pageSize) break;
+    }
+    return foundAny;
+  };
+
+  if (target.kind === 'season') {
+    await tryFetchSeason();
+  } else if (target.kind === 'series') {
+    await tryFetchSeries();
+  } else {
+    const okSeason = await tryFetchSeason();
+    if (!okSeason) {
+      await tryFetchSeries();
+    }
+  }
+
+  return { items: collected, listTitle };
+}
+
 function parseLengthToSeconds(lengthStr: string): number {
   if (!lengthStr) return 0;
   const parts = lengthStr.split(':').map((n) => parseInt(n, 10) || 0);
@@ -420,6 +695,7 @@ interface JobState {
   fileName: string;
   filePath?: string;
   rawCacheKey?: string;
+  stepLabel?: string;
   error?: string;
   createdAt: number;
 }
@@ -672,6 +948,29 @@ function extractBiliIdentifier(urlStr: string): { bvid?: string; aid?: number; p
   };
 }
 
+function scoreBiliMirrorUrl(url: string): number {
+  const lower = url.toLowerCase();
+  // Priority 0: International overseas Akamai / AliOV mirrors (rarely return HTTP 567)
+  if (lower.includes('akamaized') || lower.includes('mirrorakam') || lower.includes('aliov')) {
+    return 0;
+  }
+  // Priority 3: Mainland PCDN / MCDN / ISP edge nodes (frequently block foreign/cloud IPs with HTTP 567)
+  if (
+    lower.includes('mcdn.bilivideo') ||
+    lower.includes('.pcdn.') ||
+    lower.includes('szbdyd.com') ||
+    /^https?:\/\/\d+\.\d+\.\d+\.\d+/i.test(lower)
+  ) {
+    return 3;
+  }
+  // Priority 1: Standard UPOS .bilivideo.com mirrors
+  if (lower.includes('upos-') && lower.includes('.bilivideo.com')) {
+    return 1;
+  }
+  // Priority 2: Other mirrors (.bilivideo.cn, etc.)
+  return 2;
+}
+
 function getCandidateUrls(streamObj: any): string[] {
   if (!streamObj) return [];
   const raw: string[] = [];
@@ -683,13 +982,44 @@ function getCandidateUrls(streamObj: any): string[] {
       if (typeof b === 'string' && b) raw.push(b);
     }
   }
-  const unique = Array.from(new Set(raw));
-  // Prioritize international Akamai mirrors over mainland COS/OSS mirrors that return HTTP 567
-  return unique.sort((a, b) => {
-    const aAkam = a.includes('akamaized') || a.includes('mirrorakam') ? 0 : 1;
-    const bAkam = b.includes('akamaized') || b.includes('mirrorakam') ? 0 : 1;
-    return aAkam - bAkam;
-  });
+
+  const deduped = Array.from(new Set(raw.filter(Boolean))).sort(
+    (a, b) => scoreBiliMirrorUrl(a) - scoreBiliMirrorUrl(b)
+  );
+
+  // If no international Akamai/AliOV mirror was returned for an /upgcxcode/ UPOS path,
+  // append synthetic overseas mirror hosts at the tail as low-risk fallbacks.
+  const hasOverseas = deduped.some((u) => scoreBiliMirrorUrl(u) === 0);
+  if (!hasOverseas) {
+    const uposSample = deduped.find((u) => u.includes('/upgcxcode/'));
+    if (uposSample) {
+      try {
+        const parsed = new URL(uposSample);
+        for (const fallbackHost of ['upos-hz-mirrorakam.akamaized.net', 'upos-sz-mirroraliov.bilivideo.com']) {
+          if (parsed.hostname !== fallbackHost) {
+            const alt = new URL(uposSample);
+            alt.hostname = fallbackHost;
+            deduped.push(alt.toString());
+          }
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    }
+  }
+
+  return Array.from(new Set(deduped));
+}
+
+function isPoisonedMirrorStatus(status: number): boolean {
+  return status === 403 || status === 404 || status === 410 || status === 451 || status === 567;
+}
+
+function buildBinaryStreamHeaders(headers: Record<string, string>): Record<string, string> {
+  return {
+    ...headers,
+    Accept: '*/*',
+  };
 }
 
 async function downloadSingleStreamWithRetry(
@@ -699,9 +1029,14 @@ async function downloadSingleStreamWithRetry(
   onProgress: (downloaded: number, total: number, speed: number) => void
 ): Promise<void> {
   let lastError: Error | null = null;
+  const deadMirrors = new Set<string>();
+  const streamHeaders = buildBinaryStreamHeaders(headers);
 
   for (let round = 0; round < Math.max(2, candidates.length * 2); round++) {
-    const url = candidates[round % candidates.length];
+    const activeUrls = candidates.filter((u) => !deadMirrors.has(u));
+    if (activeUrls.length === 0) break;
+
+    const url = activeUrls[round % activeUrls.length];
     const controller = new AbortController();
     let stallTimer: ReturnType<typeof setTimeout> | null = null;
     const resetStallTimer = () => {
@@ -711,11 +1046,16 @@ async function downloadSingleStreamWithRetry(
 
     try {
       resetStallTimer();
-      const res = await fetch(url, { headers, signal: controller.signal });
+      const res = await fetch(url, { headers: streamHeaders, signal: controller.signal });
       if (!res.ok || !res.body) {
+        if (isPoisonedMirrorStatus(res.status)) {
+          deadMirrors.add(url);
+        }
         lastError = new Error(`HTTP ${res.status} khi tải luồng dữ liệu`);
         if (res.body) await res.body.cancel().catch(() => {});
         if (stallTimer) clearTimeout(stallTimer);
+        if (isPoisonedMirrorStatus(res.status)) continue;
+        await new Promise((r) => setTimeout(r, Math.min(2000, 400 * (round + 1))));
         continue;
       }
 
@@ -773,16 +1113,21 @@ async function downloadFileWithProgress(
     throw new Error('Không có đường dẫn tải dữ liệu hợp lệ');
   }
 
-  // Probe whether CDN supports byte-range requests so long videos can download via 4 parallel connections
+  const streamHeaders = buildBinaryStreamHeaders(headers);
+
+  // Probe mirrors: collect healthy 206/200 mirrors and evict HTTP 567/403/410/451 mirrors immediately
   let totalSize = 0;
   let supportsRange = false;
-  let workingCandidates = [...candidates];
+  const healthyRangeMirrors: string[] = [];
+  const healthyFullMirrors: string[] = [];
+  const deadMirrors = new Set<string>();
+  let lastProbeError: Error | null = null;
 
   for (const url of candidates) {
     try {
       const probe = await fetch(url, {
-        headers: { ...headers, Range: 'bytes=0-0' },
-        signal: AbortSignal.timeout(15_000),
+        headers: { ...streamHeaders, Range: 'bytes=0-0' },
+        signal: AbortSignal.timeout(12_000),
       });
       if (probe.body) {
         await probe.body.cancel().catch(() => {});
@@ -793,26 +1138,47 @@ async function downloadFileWithProgress(
         if (m) {
           const parsedTotal = Number(m[1]);
           if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
-            totalSize = parsedTotal;
+            if (totalSize === 0) totalSize = parsedTotal;
             supportsRange = true;
-            // Prioritize working mirror first
-            workingCandidates = [url, ...candidates.filter((c) => c !== url)];
-            break;
+            healthyRangeMirrors.push(url);
+            if (healthyRangeMirrors.length >= 2) break;
+            continue;
           }
         }
+        healthyFullMirrors.push(url);
       } else if (probe.ok) {
         const cl = Number(probe.headers.get('content-length') || 0);
-        if (cl > 0) totalSize = cl;
-        break;
+        if (cl > 0 && totalSize === 0) totalSize = cl;
+        healthyFullMirrors.push(url);
+      } else if (isPoisonedMirrorStatus(probe.status)) {
+        deadMirrors.add(url);
+        lastProbeError = new Error(`HTTP ${probe.status} khi tải luồng dữ liệu`);
+      } else {
+        lastProbeError = new Error(`HTTP ${probe.status} khi tải luồng dữ liệu`);
       }
-    } catch {
-      // try next mirror
+    } catch (err: any) {
+      lastProbeError = err instanceof Error ? err : new Error(String(err));
     }
+  }
+
+  const workingCandidates = [
+    ...healthyRangeMirrors,
+    ...healthyFullMirrors.filter((u) => !healthyRangeMirrors.includes(u)),
+    ...candidates.filter(
+      (u) =>
+        !deadMirrors.has(u) &&
+        !healthyRangeMirrors.includes(u) &&
+        !healthyFullMirrors.includes(u)
+    ),
+  ];
+
+  if (workingCandidates.length === 0) {
+    throw lastProbeError || new Error('HTTP 567 khi tải luồng dữ liệu');
   }
 
   const MIN_PARALLEL_SIZE = 4 * 1024 * 1024; // 4 MiB
   if (!supportsRange || totalSize < MIN_PARALLEL_SIZE) {
-    return downloadSingleStreamWithRetry(workingCandidates, destPath, headers, onProgress);
+    return downloadSingleStreamWithRetry(workingCandidates, destPath, streamHeaders, onProgress);
   }
 
   const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks
@@ -841,6 +1207,8 @@ async function downloadFileWithProgress(
   };
 
   const fh = await fs.promises.open(destPath, 'w');
+  let chunkPipelineFailed = false;
+  let chunkFailureError: Error | null = null;
   try {
     await fh.truncate(totalSize);
 
@@ -848,10 +1216,15 @@ async function downloadFileWithProgress(
       const expectedTotal = chunk.end - chunk.start + 1;
       let lastErr: Error | null = null;
 
-      for (let attempt = 0; attempt < 5; attempt++) {
+      for (let attempt = 0; attempt < 6; attempt++) {
         if (chunkReceived[chunk.index] >= expectedTotal) return;
+        const activeMirrors = workingCandidates.filter((u) => !deadMirrors.has(u));
+        if (activeMirrors.length === 0) {
+          throw lastErr || new Error('HTTP 567 khi tải luồng dữ liệu');
+        }
+
         const resumeStart = chunk.start + chunkReceived[chunk.index];
-        const mirrorUrl = workingCandidates[(chunk.index + attempt) % workingCandidates.length];
+        const mirrorUrl = activeMirrors[(chunk.index + attempt) % activeMirrors.length];
         const controller = new AbortController();
         let stallTimer: ReturnType<typeof setTimeout> | null = null;
         const resetStall = () => {
@@ -866,15 +1239,24 @@ async function downloadFileWithProgress(
           resetStall();
           const res = await fetch(mirrorUrl, {
             headers: {
-              ...headers,
+              ...streamHeaders,
               Range: `bytes=${resumeStart}-${chunk.end}`,
             },
             signal: controller.signal,
           });
 
           if (res.status !== 206 || !res.body) {
+            if (isPoisonedMirrorStatus(res.status)) {
+              deadMirrors.add(mirrorUrl);
+            }
             if (res.body) await res.body.cancel().catch(() => {});
-            throw new Error(`HTTP ${res.status} khi tải đoạn #${chunk.index + 1}`);
+            const err = new Error(`HTTP ${res.status} khi tải luồng dữ liệu (đoạn #${chunk.index + 1})`);
+            lastErr = err;
+            if (isPoisonedMirrorStatus(res.status)) {
+              await new Promise((r) => setTimeout(r, 150));
+              continue;
+            }
+            throw err;
           }
 
           const reader = res.body.getReader();
@@ -904,7 +1286,7 @@ async function downloadFileWithProgress(
         } catch (err: any) {
           if (stallTimer) clearTimeout(stallTimer);
           lastErr = err instanceof Error ? err : new Error(String(err));
-          await new Promise((r) => setTimeout(r, Math.min(3000, 500 * (attempt + 1))));
+          await new Promise((r) => setTimeout(r, Math.min(2500, 450 * (attempt + 1))));
         }
       }
 
@@ -922,8 +1304,19 @@ async function downloadFileWithProgress(
     );
 
     emitProgress(true);
+  } catch (err: any) {
+    chunkPipelineFailed = true;
+    chunkFailureError = err instanceof Error ? err : new Error(String(err));
   } finally {
     await fh.close();
+  }
+
+  if (chunkPipelineFailed) {
+    const remainingHealthy = workingCandidates.filter((u) => !deadMirrors.has(u));
+    if (remainingHealthy.length > 0) {
+      return downloadSingleStreamWithRetry(remainingHealthy, destPath, streamHeaders, onProgress);
+    }
+    throw chunkFailureError || new Error('HTTP 567 khi tải luồng dữ liệu');
   }
 }
 
@@ -964,101 +1357,7 @@ function runFfmpeg(args: string[]): Promise<void> {
   });
 }
 
-type HwH264Encoder = 'h264_nvenc' | 'h264_amf' | 'h264_qsv';
-
-const CPU_ENCODE_THREADS = Math.max(2, Math.min(8, Math.floor(os.cpus().length * 0.65) || 2));
-
-// Serialize heavy video re-encodes so concurrent downloads don't fight over 1 iGPU/VCN or peg CPU at 99%
-let ffmpegEncodeQueueTail: Promise<void> = Promise.resolve();
-function withFfmpegEncodeLock<T>(task: () => Promise<T>): Promise<T> {
-  const prev = ffmpegEncodeQueueTail;
-  let release!: () => void;
-  ffmpegEncodeQueueTail = new Promise<void>((res) => {
-    release = res;
-  });
-  return prev.then(task).finally(() => release());
-}
-
-function getHwH264CodecArgs(encoder: HwH264Encoder): string[] {
-  if (encoder === 'h264_amf') {
-    return [
-      '-c:v',
-      'h264_amf',
-      '-usage',
-      'transcoding',
-      '-quality',
-      'balanced',
-      '-rc',
-      'cqp',
-      '-qp_i',
-      '19',
-      '-qp_p',
-      '21',
-      '-bf',
-      '0',
-      '-pix_fmt',
-      'yuv420p',
-    ];
-  }
-  if (encoder === 'h264_nvenc') {
-    return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '20', '-b:v', '0', '-pix_fmt', 'yuv420p'];
-  }
-  // h264_qsv
-  return ['-c:v', 'h264_qsv', '-preset', 'faster', '-global_quality', '20', '-pix_fmt', 'yuv420p'];
-}
-
-let detectedHwEncoderPromise: Promise<HwH264Encoder | null> | null = null;
-
-function detectAvailableHwH264Encoder(): Promise<HwH264Encoder | null> {
-  if (detectedHwEncoderPromise) return detectedHwEncoderPromise;
-
-  detectedHwEncoderPromise = (async () => {
-    const candidates: HwH264Encoder[] = ['h264_nvenc', 'h264_amf', 'h264_qsv'];
-    for (const enc of candidates) {
-      const ok = await new Promise<boolean>((resolve) => {
-        const proc = spawn(
-          'ffmpeg',
-          [
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            '-f',
-            'lavfi',
-            '-i',
-            'color=c=black:s=256x256:d=0.1',
-            '-frames:v',
-            '1',
-            ...getHwH264CodecArgs(enc),
-            '-f',
-            'null',
-            '-',
-          ],
-          { stdio: ['ignore', 'ignore', 'ignore'] }
-        );
-        const timer = setTimeout(() => {
-          proc.kill('SIGKILL');
-          resolve(false);
-        }, 6000);
-        proc.on('close', (code) => {
-          clearTimeout(timer);
-          resolve(code === 0);
-        });
-        proc.on('error', () => {
-          clearTimeout(timer);
-          resolve(false);
-        });
-      });
-      if (ok) {
-        console.log(`[FFmpeg] Hardware acceleration enabled: ${enc} (CPU fallback threads=${CPU_ENCODE_THREADS})`);
-        return enc;
-      }
-    }
-    console.log(`[FFmpeg] No GPU encoder detected, using libx264 CPU (threads=${CPU_ENCODE_THREADS})`);
-    return null;
-  })();
-
-  return detectedHwEncoderPromise;
-}
+// Hardware acceleration, encode serialization lock & CPU thread cap are shared from ./server/ffmpegUtils
 
 async function runH264EncodeWithFallback(
   prefixArgs: string[],
@@ -1151,7 +1450,63 @@ function probeHasAudio(filePath: string): Promise<boolean> {
       out += c.toString();
     });
     proc.on('close', (code) => {
-      resolve(code === 0 && out.trim().length > 0);
+      if (code !== 0 || out.trim().length === 0) {
+        resolve(false);
+        return;
+      }
+      // Confirm at least a few audio samples actually decode so empty/broken audio headers do not crash AAC encoders with EOF (-22)
+      const dec = spawn(
+        'ffmpeg',
+        [
+          '-v',
+          'error',
+          '-i',
+          filePath,
+          '-map',
+          '0:a:0',
+          '-t',
+          '2',
+          '-ar',
+          '44100',
+          '-ac',
+          '2',
+          '-f',
+          's16le',
+          'pipe:1',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let totalBytes = 0;
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => {
+        try {
+          dec.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish(totalBytes > 0);
+      }, 10_000);
+      dec.stdout.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.length;
+        if (totalBytes >= 4096) {
+          try {
+            dec.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finish(true);
+        }
+      });
+      dec.on('close', (decCode) => {
+        finish(totalBytes > 0 && (decCode === 0 || totalBytes >= 256));
+      });
+      dec.on('error', () => finish(false));
     });
     proc.on('error', () => resolve(false));
   });
@@ -3679,7 +4034,7 @@ async function renderVideoWithFfmpeg(opts: {
         await runH264EncodeWithFallback(
           [...inputs, '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2'],
           [
-            ...(hasAudioStream ? ['-c:a', 'aac', '-b:a', '192k'] : ['-an']),
+            ...(hasAudioStream ? ['-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k'] : ['-an']),
             '-max_muxing_queue_size',
             '4096',
           ],
@@ -3757,13 +4112,13 @@ async function renderVideoWithFfmpeg(opts: {
   if (hasAudioStream) {
     if (transform.hasSpeed) {
       filterParts.push(
-        `[${audioInputIdx}:a]asetpts=PTS-STARTPTS,${buildAtempoFilter(transform.speed)}[aout]`
+        `[${audioInputIdx}:a]asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0,${buildAtempoFilter(transform.speed)},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]`
       );
       audioMapAndCodecArgs.push('-map', '[aout]');
       if (format === 'webm') {
         audioMapAndCodecArgs.push('-c:a', 'libopus');
       } else {
-        audioMapAndCodecArgs.push('-c:a', 'aac', '-b:a', '192k');
+        audioMapAndCodecArgs.push('-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k');
       }
     } else {
       audioMapAndCodecArgs.push('-map', `${audioInputIdx}:a`);
@@ -3773,6 +4128,8 @@ async function renderVideoWithFfmpeg(opts: {
         audioMapAndCodecArgs.push('-c:a', 'copy');
       }
     }
+  } else {
+    audioMapAndCodecArgs.push('-an');
   }
 
   const filterComplex = filterParts.join(';');
@@ -3810,9 +4167,215 @@ async function renderVideoWithFfmpeg(opts: {
   }
 }
 
+async function maybeApplyBatchLocalization(params: {
+  job: JobState;
+  jobId: string;
+  finalPath: string;
+  preLocSourcePath?: string;
+  format: 'mp4' | 'mkv' | 'webm' | 'mp3' | 'm4a';
+  title: string;
+  localization?: Partial<BatchLocalizationConfig>;
+  tempFiles: string[];
+  tempDirs: string[];
+}): Promise<void> {
+  const {
+    job,
+    jobId,
+    finalPath,
+    preLocSourcePath,
+    format,
+    title,
+    localization,
+    tempFiles,
+    tempDirs,
+  } = params;
+  if (format === 'mp3' || format === 'm4a') return;
+  if (!localization?.enabled) return;
+
+  const normalized = normalizeBatchLocalizationConfig(localization);
+  if (!normalized.enabled) return;
+
+  const workDir = path.join(DOWNLOAD_DIR, `${jobId}_loc_work`);
+  tempDirs.push(workDir);
+
+  let inputVideoPath = preLocSourcePath;
+  if (!inputVideoPath) {
+    const preLocPath = path.join(DOWNLOAD_DIR, `${jobId}_preloc.${format}`);
+    tempFiles.push(preLocPath);
+    await fs.promises.rename(finalPath, preLocPath);
+    inputVideoPath = preLocPath;
+  }
+
+  job.status = 'processing';
+  job.speedBytesPerSec = 0;
+
+  await applyBatchLocalizationToVideo({
+    inputVideoPath,
+    outputVideoPath: finalPath,
+    format,
+    videoTitle: title,
+    config: normalized,
+    workDir,
+    onProgress: (pct, stepLabel) => {
+      job.progress = Math.max(job.progress, Math.min(99, Math.round(pct)));
+      job.stepLabel = stepLabel;
+    },
+  });
+}
+
+function prioritizeBiliDashVideos(videos: any[], targetQn: number): any[] {
+  if (!Array.isArray(videos) || videos.length === 0) return [];
+  const exactOrLower = videos
+    .filter((v) => (v.id || 0) <= targetQn)
+    .sort(
+      (a, b) =>
+        (b.id || 0) - (a.id || 0) ||
+        ((b.codecid === 7 ? 1 : 0) - (a.codecid === 7 ? 1 : 0)) ||
+        (b.bandwidth || 0) - (a.bandwidth || 0)
+    );
+  const higherFallback = videos
+    .filter((v) => (v.id || 0) > targetQn)
+    .sort(
+      (a, b) =>
+        (a.id || 0) - (b.id || 0) ||
+        ((b.codecid === 7 ? 1 : 0) - (a.codecid === 7 ? 1 : 0)) ||
+        (b.bandwidth || 0) - (a.bandwidth || 0)
+    );
+  return [...exactOrLower, ...higherFallback];
+}
+
+async function downloadBilibiliViaYtDlpFallback(opts: {
+  job: JobState;
+  jobId: string;
+  targetUrl: string;
+  targetQn: number;
+  format: 'mp4' | 'mkv' | 'webm' | 'mp3' | 'm4a';
+  isAudioOnly: boolean;
+  biliCookieHeader?: string;
+  cacheDir: string;
+}): Promise<string> {
+  const { job, jobId, targetUrl, targetQn, format, isAudioOnly, biliCookieHeader, cacheDir } = opts;
+  const ytDlpBin = await ensureYtDlpPath();
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const stem = `ytbili_${jobId.slice(0, 8)}`;
+  const rawPrefix = path.join(cacheDir, stem);
+
+  const qnToHeight: Record<number, number> = {
+    120: 2160,
+    116: 1080,
+    112: 1080,
+    80: 1080,
+    64: 720,
+    32: 480,
+    16: 360,
+  };
+  const maxH = qnToHeight[targetQn] || 1080;
+  const hFilter = maxH > 0 ? `[height<=${maxH}]` : '';
+  const formatSelector = isAudioOnly
+    ? 'bestaudio/best'
+    : format === 'mp4'
+    ? `bestvideo[vcodec^=avc1]${hFilter}+bestaudio[ext=m4a]/bestvideo${hFilter}+bestaudio/best${hFilter}/best`
+    : `bestvideo${hFilter}+bestaudio/best${hFilter}/best`;
+
+  const args: string[] = [
+    '--no-playlist',
+    '--no-warnings',
+    '--newline',
+    '--concurrent-fragments',
+    '4',
+    '--retries',
+    '8',
+    '--fragment-retries',
+    '8',
+    '--socket-timeout',
+    '25',
+    '--retry-sleep',
+    '2',
+    '--add-header',
+    `User-Agent:${USER_AGENT}`,
+    '--add-header',
+    'Referer:https://www.bilibili.com/',
+    '--add-header',
+    'Origin:https://www.bilibili.com',
+    ...(biliCookieHeader ? ['--add-header', `Cookie:${biliCookieHeader}`] : []),
+    '-f',
+    formatSelector,
+    ...(!isAudioOnly ? ['--merge-output-format', 'mkv'] : []),
+    '-o',
+    `${rawPrefix}.%(ext)s`,
+    targetUrl,
+  ];
+
+  job.stepLabel = 'CDN trực tiếp chặn (HTTP 567), đang tải qua kênh dự phòng...';
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const proc = spawn(ytDlpBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderr = '';
+      let stdoutBuf = '';
+
+      proc.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString();
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() || '';
+        for (const line of lines) {
+          const pctMatch = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*([\d.]+)([KMG]i?B)/i);
+          if (pctMatch) {
+            const pct = parseFloat(pctMatch[1]);
+            const totalB = parseYtdlpSizeToBytes(pctMatch[2], pctMatch[3]);
+            job.progress = Math.min(78, Math.max(4, Math.round((pct / 100) * 78)));
+            if (totalB > 0) {
+              job.totalBytes = totalB;
+              job.downloadedBytes = Math.round((pct / 100) * totalB);
+            }
+          }
+          const spdMatch = line.match(/\bat\s+([\d.]+)([KMG]i?B)\/s/i);
+          if (spdMatch) {
+            job.speedBytesPerSec = parseYtdlpSizeToBytes(spdMatch[1], spdMatch[2]);
+          }
+        }
+      });
+
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+        if (stderr.length > 4000) stderr = stderr.slice(-4000);
+      });
+
+      proc.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`Lỗi tải dự phòng Bilibili (code ${code}): ${stderr.slice(-260).trim()}`));
+      });
+      proc.on('error', (err) => reject(err));
+    });
+  } catch (err) {
+    try {
+      for (const f of fs.readdirSync(cacheDir)) {
+        if (f.startsWith(stem)) {
+          fs.unlink(path.join(cacheDir, f), () => {});
+        }
+      }
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+
+  const matchedRaw = fs
+    .readdirSync(cacheDir)
+    .find((f) => f.startsWith(`${stem}.`) && !f.endsWith('.part') && !f.endsWith('.ytdl'));
+  if (!matchedRaw) {
+    throw new Error('Không tìm thấy tệp video sau khi tải qua kênh dự phòng');
+  }
+  const ext = path.extname(matchedRaw) || (isAudioOnly ? '.m4a' : '.mkv');
+  const stableRawPath = path.join(cacheDir, `source${ext}`);
+  fs.renameSync(path.join(cacheDir, matchedRaw), stableRawPath);
+  return stableRawPath;
+}
+
 async function processDownloadJob(
   jobId: string,
   params: {
+    sourceUrl?: string;
     bvid: string;
     cid: number;
     title: string;
@@ -3823,15 +4386,22 @@ async function processDownloadJob(
     sessdata?: string;
     customLogo?: CustomLogoParam;
     videoTransform?: VideoTransformParam;
+    localization?: Partial<BatchLocalizationConfig>;
   }
 ) {
   const job = jobs.get(jobId);
   if (!job) return;
 
   const tempFiles: string[] = [];
+  const tempDirs: string[] = [];
   const headers = await getBiliHeaders(params.sessdata);
   const transform = normalizeVideoTransform(params.videoTransform);
+  const normalizedLoc = params.localization?.enabled
+    ? normalizeBatchLocalizationConfig(params.localization)
+    : null;
+  const localizationActive = Boolean(normalizedLoc?.enabled && params.format !== 'mp3' && params.format !== 'm4a');
   let hasCachedRawSource = false;
+  let preLocSourcePath: string | undefined;
 
   try {
     job.status = 'downloading';
@@ -3872,6 +4442,110 @@ async function processDownloadJob(
     const avCacheKey = `bili_${params.bvid}_cid${resolvedCid}_qn${targetQn}_${isAudioOnly ? 'audio' : 'av'}`;
     const durlCacheKey = `bili_${params.bvid}_cid${resolvedCid}_qn${targetQn}_durl`;
 
+    const renderOrPrepareLocalization = async (opts: {
+      videoPath: string;
+      separateAudioPath?: string;
+      hasAudioStream: boolean;
+      widthHint?: number;
+      heightHint?: number;
+    }) => {
+      let delogoFilter: string | null = null;
+      const needsDims =
+        (params.watermark && params.watermark !== 'none') || Boolean(customLogoFile) || transform.hasZoom;
+
+      let dims: { width: number; height: number } | null = null;
+      if (needsDims) {
+        dims = await probeVideoDimensions(opts.videoPath);
+        if (!dims && opts.widthHint && opts.heightHint) {
+          dims = { width: opts.widthHint, height: opts.heightHint };
+        }
+        if (!dims && (customLogoFile || transform.hasZoom)) {
+          dims = { width: 1920, height: 1080 };
+        }
+      }
+
+      if (dims && params.watermark && params.watermark !== 'none') {
+        if (params.watermark === 'auto') {
+          delogoFilter = await detectWatermarkDelogoFilter(opts.videoPath, dims.width, dims.height);
+        } else {
+          delogoFilter = buildDelogoFilter(params.watermark, dims.width, dims.height);
+        }
+      }
+
+      const hasCustomOps =
+        Boolean(delogoFilter) ||
+        transform.hasMirror ||
+        transform.hasZoom ||
+        transform.hasSpeed ||
+        Boolean(customLogoFile);
+
+      // Avoid double transcoding when Batch Localization is active and no pre-filters are applied
+      if (localizationActive && !hasCustomOps) {
+        if (opts.separateAudioPath && opts.hasAudioStream) {
+          const fastMuxPath = path.join(DOWNLOAD_DIR, `${jobId}_preloc.mkv`);
+          tempFiles.push(fastMuxPath);
+          await runFfmpeg([
+            '-i',
+            opts.videoPath,
+            '-i',
+            opts.separateAudioPath,
+            '-c',
+            'copy',
+            '-max_muxing_queue_size',
+            '4096',
+            fastMuxPath,
+          ]);
+          preLocSourcePath = fastMuxPath;
+        } else {
+          preLocSourcePath = opts.videoPath;
+        }
+        return;
+      }
+
+      await renderVideoWithFfmpeg({
+        videoPath: opts.videoPath,
+        separateAudioPath: opts.separateAudioPath,
+        hasAudioStream: opts.hasAudioStream,
+        format: params.format as 'mp4' | 'mkv' | 'webm',
+        finalPath,
+        delogoFilter,
+        dims,
+        customLogoFile,
+        customLogo: params.customLogo,
+        transform,
+      });
+    };
+
+    const renderAudioOutput = async (sourcePath: string) => {
+      const afArgs = transform.hasSpeed
+        ? [
+            '-af',
+            `asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0,${buildAtempoFilter(transform.speed)},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo`,
+          ]
+        : [];
+      if (params.format === 'mp3') {
+        await runFfmpeg(['-i', sourcePath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath]);
+      } else if (transform.hasSpeed) {
+        await runFfmpeg([
+          '-i',
+          sourcePath,
+          '-vn',
+          ...afArgs,
+          '-c:a',
+          'aac',
+          '-ar',
+          '44100',
+          '-ac',
+          '2',
+          '-b:a',
+          '192k',
+          finalPath,
+        ]);
+      } else {
+        await runFfmpeg(['-i', sourcePath, '-vn', '-c:a', 'copy', finalPath]);
+      }
+    };
+
     // Check if completed raw source streams are already cached on disk (skip download on retry!)
     const cachedAv = readValidRawCache(avCacheKey);
     const cachedDurl = !cachedAv ? readValidRawCache(durlCacheKey) : null;
@@ -3884,15 +4558,7 @@ async function processDownloadJob(
       job.progress = 85;
       job.totalBytes = fs.statSync(audioPath).size;
       job.downloadedBytes = job.totalBytes;
-
-      const afArgs = transform.hasSpeed ? ['-af', `asetpts=PTS-STARTPTS,${buildAtempoFilter(transform.speed)}`] : [];
-      if (params.format === 'mp3') {
-        await runFfmpeg(['-i', audioPath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath]);
-      } else if (transform.hasSpeed) {
-        await runFfmpeg(['-i', audioPath, '-vn', ...afArgs, '-c:a', 'aac', '-b:a', '192k', finalPath]);
-      } else {
-        await runFfmpeg(['-i', audioPath, '-vn', '-c:a', 'copy', finalPath]);
-      }
+      await renderAudioOutput(audioPath);
     } else if (cachedAv && !isAudioOnly && cachedAv.meta.files.video) {
       job.rawCacheKey = avCacheKey;
       const videoPath = cachedAv.meta.files.video;
@@ -3904,40 +4570,12 @@ async function processDownloadJob(
         fs.statSync(videoPath).size + (audioPath && fs.existsSync(audioPath) ? fs.statSync(audioPath).size : 0);
       job.downloadedBytes = job.totalBytes;
 
-      let delogoFilter: string | null = null;
-      const needsDims =
-        (params.watermark && params.watermark !== 'none') || Boolean(customLogoFile) || transform.hasZoom;
-
-      let dims: { width: number; height: number } | null = null;
-      if (needsDims) {
-        dims = await probeVideoDimensions(videoPath);
-        if (!dims && cachedAv.meta.width && cachedAv.meta.height) {
-          dims = { width: cachedAv.meta.width, height: cachedAv.meta.height };
-        }
-        if (!dims && (customLogoFile || transform.hasZoom)) {
-          dims = { width: 1920, height: 1080 };
-        }
-      }
-
-      if (dims && params.watermark && params.watermark !== 'none') {
-        if (params.watermark === 'auto') {
-          delogoFilter = await detectWatermarkDelogoFilter(videoPath, dims.width, dims.height);
-        } else {
-          delogoFilter = buildDelogoFilter(params.watermark, dims.width, dims.height);
-        }
-      }
-
-      await renderVideoWithFfmpeg({
+      await renderOrPrepareLocalization({
         videoPath,
         separateAudioPath: audioPath && fs.existsSync(audioPath) ? audioPath : undefined,
         hasAudioStream: Boolean(audioPath && fs.existsSync(audioPath)),
-        format: params.format as 'mp4' | 'mkv' | 'webm',
-        finalPath,
-        delogoFilter,
-        dims,
-        customLogoFile,
-        customLogo: params.customLogo,
-        transform,
+        widthHint: cachedAv.meta.width,
+        heightHint: cachedAv.meta.height,
       });
     } else if (cachedDurl && cachedDurl.meta.files.raw) {
       job.rawCacheKey = durlCacheKey;
@@ -3951,82 +4589,39 @@ async function processDownloadJob(
       const hasAudioStream = await probeHasAudio(rawPath);
       if (isAudioOnly) {
         if (!hasAudioStream) throw new Error('Video này không có luồng âm thanh');
-        const afArgs = transform.hasSpeed ? ['-af', `asetpts=PTS-STARTPTS,${buildAtempoFilter(transform.speed)}`] : [];
-        if (params.format === 'mp3') {
-          await runFfmpeg(['-i', rawPath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath]);
-        } else if (transform.hasSpeed) {
-          await runFfmpeg(['-i', rawPath, '-vn', ...afArgs, '-c:a', 'aac', '-b:a', '192k', finalPath]);
-        } else {
-          await runFfmpeg(['-i', rawPath, '-vn', '-c:a', 'copy', finalPath]);
-        }
+        await renderAudioOutput(rawPath);
       } else {
-        let delogoFilter: string | null = null;
-        let dims: { width: number; height: number } | null = null;
-        const needsDims =
-          (params.watermark && params.watermark !== 'none') || Boolean(customLogoFile) || transform.hasZoom;
-
-        if (needsDims) {
-          dims = await probeVideoDimensions(rawPath);
-          if (!dims && (customLogoFile || transform.hasZoom)) {
-            dims = { width: 1920, height: 1080 };
-          }
-          if (dims && params.watermark && params.watermark !== 'none') {
-            if (params.watermark === 'auto') {
-              delogoFilter = await detectWatermarkDelogoFilter(rawPath, dims.width, dims.height);
-            } else {
-              delogoFilter = buildDelogoFilter(params.watermark, dims.width, dims.height);
-            }
-          }
-        }
-
-        await renderVideoWithFfmpeg({
+        await renderOrPrepareLocalization({
           videoPath: rawPath,
           hasAudioStream,
-          format: params.format as 'mp4' | 'mkv' | 'webm',
-          finalPath,
-          delogoFilter,
-          dims,
-          customLogoFile,
-          customLogo: params.customLogo,
-          transform,
         });
       }
     } else {
-      // Try DASH first for best quality & separate audio stream (fnval=4048 & try_look=1 unlocks up to 1080P for guests)
+      // Tier 1: DASH playurl (try multiple video/audio streams across ranked CDN mirrors)
+      // Tier 2: Legacy single-file durl playurl (fnval=1 & platform=html5 fallback)
+      // Tier 3: yt-dlp Bilibili extractor fallback if CDN mirrors all return HTTP 567
       const playUrlApi = `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(
         params.bvid
       )}&cid=${resolvedCid}&qn=${targetQn}&fnval=4048&fourk=1&try_look=1`;
 
       const playJson = await fetchBiliJson(playUrlApi, params.sessdata);
-
       if (playJson.code !== 0 || !playJson.data) {
         throw new Error(playJson.message || 'Không thể lấy luồng video từ Bilibili');
       }
 
       const data = playJson.data;
+      let directErr: any = null;
+      let resolvedSource:
+        | { kind: 'av'; videoPath: string; audioPath?: string; width?: number; height?: number }
+        | { kind: 'audio'; audioPath: string }
+        | { kind: 'raw'; rawPath: string }
+        | null = null;
 
       if (data.dash && (data.dash.video?.length || data.dash.audio?.length)) {
-        const videos: any[] = data.dash.video || [];
-        const audios: any[] = data.dash.audio || [];
-
-        // Pick best matching video stream <= targetQn (or closest), sorted by highest bandwidth
-        const sortedVideos = [...videos].sort(
-          (a, b) => b.id - a.id || (b.bandwidth || 0) - (a.bandwidth || 0)
+        const candidateVideos = prioritizeBiliDashVideos(data.dash.video || [], targetQn);
+        const candidateAudios = [...(data.dash.audio || [])].sort(
+          (a, b) => (b.bandwidth || 0) - (a.bandwidth || 0)
         );
-        let selectedVideo =
-          sortedVideos.find((v) => v.id === targetQn) ||
-          sortedVideos.find((v) => v.id <= targetQn) ||
-          sortedVideos[sortedVideos.length - 1];
-
-        // Prefer highest-bandwidth AVC (codec id 7) when multiple streams share same quality for MP4 compatibility
-        if (selectedVideo) {
-          const sameIdStreams = sortedVideos.filter((v) => v.id === selectedVideo.id);
-          const avc = sameIdStreams.find((v) => v.codecid === 7);
-          if (avc) selectedVideo = avc;
-        }
-
-        const selectedAudio =
-          audios.length > 0 ? [...audios].sort((a, b) => b.bandwidth - a.bandwidth)[0] : null;
 
         const cacheDir = getRawCacheDir(avCacheKey);
         job.rawCacheKey = avCacheKey;
@@ -4034,191 +4629,247 @@ async function processDownloadJob(
         const audioPath = path.join(cacheDir, 'audio.m4s');
         const videoPath = path.join(cacheDir, 'video.m4s');
 
-        if (isAudioOnly) {
-          const audioUrls = getCandidateUrls(selectedAudio);
-          if (audioUrls.length === 0) throw new Error('Video này không có luồng âm thanh tách rời');
-          const audioPart = path.join(cacheDir, `audio_${jobId.slice(0, 8)}.part`);
-          tempFiles.push(audioPart);
-
-          await downloadFileWithProgress(audioUrls, audioPart, headers, (dl, total, speed) => {
-            job.downloadedBytes = dl;
-            job.totalBytes = total;
-            job.speedBytesPerSec = speed;
-            job.progress = total > 0 ? Math.min(78, Math.round((dl / total) * 78)) : 40;
-          });
-
-          fs.renameSync(audioPart, audioPath);
-          writeRawCacheMeta(avCacheKey, { files: { audio: audioPath } });
-          hasCachedRawSource = true;
-
-          job.status = 'processing';
-          job.progress = 85;
-
-          const afArgs = transform.hasSpeed ? ['-af', `asetpts=PTS-STARTPTS,${buildAtempoFilter(transform.speed)}`] : [];
-          if (params.format === 'mp3') {
-            await runFfmpeg(['-i', audioPath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath]);
-          } else if (transform.hasSpeed) {
-            await runFfmpeg(['-i', audioPath, '-vn', ...afArgs, '-c:a', 'aac', '-b:a', '192k', finalPath]);
+        try {
+          if (isAudioOnly) {
+            if (candidateAudios.length === 0) {
+              throw new Error('Video này không có luồng âm thanh tách rời');
+            }
+            let downloadedAudio = false;
+            for (const audStream of candidateAudios.slice(0, 4)) {
+              const audioUrls = getCandidateUrls(audStream);
+              if (audioUrls.length === 0) continue;
+              const audioPart = path.join(cacheDir, `audio_${jobId.slice(0, 8)}.part`);
+              tempFiles.push(audioPart);
+              try {
+                await downloadFileWithProgress(audioUrls, audioPart, headers, (dl, total, speed) => {
+                  job.downloadedBytes = dl;
+                  job.totalBytes = total;
+                  job.speedBytesPerSec = speed;
+                  job.progress = total > 0 ? Math.min(78, Math.round((dl / total) * 78)) : 40;
+                });
+                fs.renameSync(audioPart, audioPath);
+                downloadedAudio = true;
+                break;
+              } catch (err) {
+                directErr = err;
+                if (fs.existsSync(audioPart)) fs.unlink(audioPart, () => {});
+              }
+            }
+            if (!downloadedAudio) {
+              throw directErr || new Error('Không thể tải luồng âm thanh');
+            }
+            writeRawCacheMeta(avCacheKey, { files: { audio: audioPath } });
+            hasCachedRawSource = true;
+            resolvedSource = { kind: 'audio', audioPath };
           } else {
-            await runFfmpeg(['-i', audioPath, '-vn', '-c:a', 'copy', finalPath]);
-          }
-        } else {
-          const videoUrls = getCandidateUrls(selectedVideo);
-          const audioUrls = getCandidateUrls(selectedAudio);
-          if (videoUrls.length === 0) throw new Error('Không tìm thấy luồng hình ảnh phù hợp');
+            let pickedVideoStream: any = null;
+            let downloadedVideo = false;
+            for (const vidStream of candidateVideos.slice(0, 5)) {
+              const videoUrls = getCandidateUrls(vidStream);
+              if (videoUrls.length === 0) continue;
+              const videoPart = path.join(cacheDir, `video_${jobId.slice(0, 8)}.part`);
+              tempFiles.push(videoPart);
+              try {
+                await downloadFileWithProgress(videoUrls, videoPart, headers, (dl, total, speed) => {
+                  job.downloadedBytes = dl;
+                  job.totalBytes = total;
+                  job.speedBytesPerSec = speed;
+                  job.progress = total > 0 ? Math.min(60, Math.round((dl / total) * 60)) : 30;
+                });
+                fs.renameSync(videoPart, videoPath);
+                pickedVideoStream = vidStream;
+                downloadedVideo = true;
+                break;
+              } catch (err) {
+                directErr = err;
+                if (fs.existsSync(videoPart)) fs.unlink(videoPart, () => {});
+              }
+            }
+            if (!downloadedVideo) {
+              throw directErr || new Error('Không tìm thấy luồng hình ảnh phù hợp');
+            }
 
-          const videoPart = path.join(cacheDir, `video_${jobId.slice(0, 8)}.part`);
-          tempFiles.push(videoPart);
-          await downloadFileWithProgress(videoUrls, videoPart, headers, (dl, total, speed) => {
-            job.downloadedBytes = dl;
-            job.totalBytes = total;
-            job.speedBytesPerSec = speed;
-            job.progress = total > 0 ? Math.min(60, Math.round((dl / total) * 60)) : 30;
-          });
-          fs.renameSync(videoPart, videoPath);
+            const cachedFiles: Record<string, string> = { video: videoPath };
+            let hasDownloadedAudio = false;
+            if (candidateAudios.length > 0) {
+              for (const audStream of candidateAudios.slice(0, 4)) {
+                const audioUrls = getCandidateUrls(audStream);
+                if (audioUrls.length === 0) continue;
+                const audioPart = path.join(cacheDir, `audio_${jobId.slice(0, 8)}.part`);
+                tempFiles.push(audioPart);
+                try {
+                  await downloadFileWithProgress(audioUrls, audioPart, headers, (dl, total, speed) => {
+                    job.speedBytesPerSec = speed;
+                    const audioPct = total > 0 ? Math.round((dl / total) * 20) : 10;
+                    job.progress = Math.min(80, 60 + audioPct);
+                  });
+                  fs.renameSync(audioPart, audioPath);
+                  cachedFiles.audio = audioPath;
+                  hasDownloadedAudio = true;
+                  break;
+                } catch (err) {
+                  directErr = err;
+                  if (fs.existsSync(audioPart)) fs.unlink(audioPart, () => {});
+                }
+              }
+              if (!hasDownloadedAudio) {
+                throw directErr || new Error('Không thể tải luồng âm thanh của video');
+              }
+            }
 
-          const cachedFiles: Record<string, string> = { video: videoPath };
-          if (audioUrls.length > 0) {
-            const audioPart = path.join(cacheDir, `audio_${jobId.slice(0, 8)}.part`);
-            tempFiles.push(audioPart);
-            await downloadFileWithProgress(audioUrls, audioPart, headers, (dl, total, speed) => {
-              job.speedBytesPerSec = speed;
-              const audioPct = total > 0 ? Math.round((dl / total) * 20) : 10;
-              job.progress = Math.min(80, 60 + audioPct);
+            writeRawCacheMeta(avCacheKey, {
+              files: cachedFiles,
+              width: Number(pickedVideoStream?.width) || undefined,
+              height: Number(pickedVideoStream?.height) || undefined,
             });
-            fs.renameSync(audioPart, audioPath);
-            cachedFiles.audio = audioPath;
+            hasCachedRawSource = true;
+            resolvedSource = {
+              kind: 'av',
+              videoPath,
+              audioPath: hasDownloadedAudio ? audioPath : undefined,
+              width: Number(pickedVideoStream?.width) || undefined,
+              height: Number(pickedVideoStream?.height) || undefined,
+            };
           }
-
-          writeRawCacheMeta(avCacheKey, {
-            files: cachedFiles,
-            width: Number(selectedVideo?.width) || undefined,
-            height: Number(selectedVideo?.height) || undefined,
-          });
-          hasCachedRawSource = true;
-
-          job.status = 'processing';
-          job.progress = 85;
-
-          let delogoFilter: string | null = null;
-          const needsDims =
-            (params.watermark && params.watermark !== 'none') || Boolean(customLogoFile) || transform.hasZoom;
-
-          let dims: { width: number; height: number } | null = null;
-          if (needsDims) {
-            dims = await probeVideoDimensions(videoPath);
-            if (!dims && selectedVideo?.width && selectedVideo?.height) {
-              dims = { width: Number(selectedVideo.width), height: Number(selectedVideo.height) };
-            }
-            if (!dims && (customLogoFile || transform.hasZoom)) {
-              dims = { width: 1920, height: 1080 };
-            }
-          }
-
-          if (dims && params.watermark && params.watermark !== 'none') {
-            if (params.watermark === 'auto') {
-              delogoFilter = await detectWatermarkDelogoFilter(videoPath, dims.width, dims.height);
-            } else {
-              delogoFilter = buildDelogoFilter(params.watermark, dims.width, dims.height);
-            }
-          }
-
-          await renderVideoWithFfmpeg({
-            videoPath,
-            separateAudioPath: audioUrls.length > 0 ? audioPath : undefined,
-            hasAudioStream: audioUrls.length > 0,
-            format: params.format as 'mp4' | 'mkv' | 'webm',
-            finalPath,
-            delogoFilter,
-            dims,
-            customLogoFile,
-            customLogo: params.customLogo,
-            transform,
-          });
+        } catch (dashErr) {
+          directErr = dashErr;
         }
-      } else if (data.durl?.length) {
-        const durlCandidates = getCandidateUrls(data.durl[0]);
+      }
+
+      // Legacy durl fallback (when playurl returned durl OR when DASH mirrors all returned HTTP 567)
+      if (!resolvedSource) {
+        const durlStreams: any[] = [];
+        if (Array.isArray(data.durl) && data.durl.length > 0) {
+          durlStreams.push(data.durl[0]);
+        } else {
+          const fallbackQueries = [
+            `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(
+              params.bvid
+            )}&cid=${resolvedCid}&qn=${Math.min(targetQn, 80)}&fnval=1&try_look=1`,
+            `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(
+              params.bvid
+            )}&cid=${resolvedCid}&qn=64&fnval=1&platform=html5&high_quality=1`,
+          ];
+          for (const durlApi of fallbackQueries) {
+            try {
+              const dJson = await fetchBiliJson(durlApi, params.sessdata);
+              if (dJson?.code === 0 && Array.isArray(dJson?.data?.durl) && dJson.data.durl.length > 0) {
+                durlStreams.push(dJson.data.durl[0]);
+              }
+            } catch {
+              // ignore API probe error
+            }
+          }
+        }
+
+        if (durlStreams.length > 0) {
+          const cacheDir = getRawCacheDir(durlCacheKey);
+          job.rawCacheKey = durlCacheKey;
+          fs.mkdirSync(cacheDir, { recursive: true });
+          const rawPath = path.join(cacheDir, 'raw.mp4');
+
+          for (const dItem of durlStreams) {
+            const durlCandidates = getCandidateUrls(dItem);
+            if (durlCandidates.length === 0) continue;
+            const rawPart = path.join(cacheDir, `raw_${jobId.slice(0, 8)}.part`);
+            tempFiles.push(rawPart);
+            try {
+              await downloadFileWithProgress(durlCandidates, rawPart, headers, (dl, total, speed) => {
+                job.downloadedBytes = dl;
+                job.totalBytes = total;
+                job.speedBytesPerSec = speed;
+                job.progress = total > 0 ? Math.min(80, Math.round((dl / total) * 80)) : 40;
+              });
+              fs.renameSync(rawPart, rawPath);
+              writeRawCacheMeta(durlCacheKey, { files: { raw: rawPath } });
+              hasCachedRawSource = true;
+              resolvedSource = { kind: 'raw', rawPath };
+              break;
+            } catch (dErr) {
+              directErr = dErr;
+              if (fs.existsSync(rawPart)) fs.unlink(rawPart, () => {});
+            }
+          }
+        }
+      }
+
+      // Final download fallback via yt-dlp when direct CDN mirrors block all streams (e.g. HTTP 567)
+      if (!resolvedSource) {
         const cacheDir = getRawCacheDir(durlCacheKey);
         job.rawCacheKey = durlCacheKey;
-        fs.mkdirSync(cacheDir, { recursive: true });
-        const rawPath = path.join(cacheDir, 'raw.mp4');
-        const rawPart = path.join(cacheDir, `raw_${jobId.slice(0, 8)}.part`);
-        tempFiles.push(rawPart);
+        const targetBiliUrl = params.sourceUrl || `https://www.bilibili.com/video/${params.bvid}`;
+        try {
+          const rawPath = await downloadBilibiliViaYtDlpFallback({
+            job,
+            jobId,
+            targetUrl: targetBiliUrl,
+            targetQn,
+            format: params.format,
+            isAudioOnly,
+            biliCookieHeader: headers['Cookie'],
+            cacheDir,
+          });
+          writeRawCacheMeta(durlCacheKey, { files: { raw: rawPath } });
+          hasCachedRawSource = true;
+          resolvedSource = { kind: 'raw', rawPath };
+        } catch (ytErr: any) {
+          throw directErr || ytErr || new Error('Không có luồng phát khả dụng cho video này');
+        }
+      }
 
-        await downloadFileWithProgress(durlCandidates, rawPart, headers, (dl, total, speed) => {
-          job.downloadedBytes = dl;
-          job.totalBytes = total;
-          job.speedBytesPerSec = speed;
-          job.progress = total > 0 ? Math.min(80, Math.round((dl / total) * 80)) : 40;
+      job.status = 'processing';
+      job.progress = 85;
+      job.stepLabel = undefined;
+
+      if (resolvedSource.kind === 'audio') {
+        await renderAudioOutput(resolvedSource.audioPath);
+      } else if (resolvedSource.kind === 'av') {
+        await renderOrPrepareLocalization({
+          videoPath: resolvedSource.videoPath,
+          separateAudioPath: resolvedSource.audioPath,
+          hasAudioStream: Boolean(resolvedSource.audioPath),
+          widthHint: resolvedSource.width,
+          heightHint: resolvedSource.height,
         });
-
-        fs.renameSync(rawPart, rawPath);
-        writeRawCacheMeta(durlCacheKey, { files: { raw: rawPath } });
-        hasCachedRawSource = true;
-
-        job.status = 'processing';
-        job.progress = 85;
-
-        const hasAudioStream = await probeHasAudio(rawPath);
-
+      } else {
+        const hasAudioStream = await probeHasAudio(resolvedSource.rawPath);
         if (isAudioOnly) {
           if (!hasAudioStream) {
             throw new Error('Video này không có luồng âm thanh');
           }
-          const afArgs = transform.hasSpeed ? ['-af', `asetpts=PTS-STARTPTS,${buildAtempoFilter(transform.speed)}`] : [];
-          if (params.format === 'mp3') {
-            await runFfmpeg(['-i', rawPath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath]);
-          } else if (transform.hasSpeed) {
-            await runFfmpeg(['-i', rawPath, '-vn', ...afArgs, '-c:a', 'aac', '-b:a', '192k', finalPath]);
-          } else {
-            await runFfmpeg(['-i', rawPath, '-vn', '-c:a', 'copy', finalPath]);
-          }
+          await renderAudioOutput(resolvedSource.rawPath);
         } else {
-          let delogoFilter: string | null = null;
-          let dims: { width: number; height: number } | null = null;
-          const needsDims =
-            (params.watermark && params.watermark !== 'none') || Boolean(customLogoFile) || transform.hasZoom;
-
-          if (needsDims) {
-            dims = await probeVideoDimensions(rawPath);
-            if (!dims && (customLogoFile || transform.hasZoom)) {
-              dims = { width: 1920, height: 1080 };
-            }
-            if (dims && params.watermark && params.watermark !== 'none') {
-              if (params.watermark === 'auto') {
-                delogoFilter = await detectWatermarkDelogoFilter(rawPath, dims.width, dims.height);
-              } else {
-                delogoFilter = buildDelogoFilter(params.watermark, dims.width, dims.height);
-              }
-            }
-          }
-
-          await renderVideoWithFfmpeg({
-            videoPath: rawPath,
+          await renderOrPrepareLocalization({
+            videoPath: resolvedSource.rawPath,
             hasAudioStream,
-            format: params.format as 'mp4' | 'mkv' | 'webm',
-            finalPath,
-            delogoFilter,
-            dims,
-            customLogoFile,
-            customLogo: params.customLogo,
-            transform,
           });
         }
-      } else {
-        throw new Error('Không có luồng phát khả dụng cho video này');
       }
     }
+
+    await maybeApplyBatchLocalization({
+      job,
+      jobId,
+      finalPath,
+      preLocSourcePath,
+      format: params.format,
+      title: params.partTitle ? `${params.title} - ${params.partTitle}` : params.title,
+      localization: params.localization,
+      tempFiles,
+      tempDirs,
+    });
 
     const stat = fs.statSync(finalPath);
     job.filePath = finalPath;
     job.fileSize = stat.size;
     job.progress = 100;
+    job.stepLabel = undefined;
     job.status = 'completed';
     // FFmpeg succeeded: immediately remove raw temporary video/audio files from C:\Temp\bili-downloads\raw_cache
     cleanupRawCacheIfUnused(job.rawCacheKey, jobId);
   } catch (err: any) {
     job.status = 'error';
+    job.stepLabel = undefined;
     const rawMsg = err?.message || 'Lỗi không xác định trong quá trình tải';
     job.error = hasCachedRawSource
       ? `Đã giữ lại video gốc đã tải (bấm Thử lại để xuất lại không cần tải lại từ đầu): ${rawMsg}`
@@ -4227,6 +4878,11 @@ async function processDownloadJob(
     for (const tmp of tempFiles) {
       if (fs.existsSync(tmp)) {
         fs.unlink(tmp, () => {});
+      }
+    }
+    for (const dir of tempDirs) {
+      if (fs.existsSync(dir)) {
+        fs.rm(dir, { recursive: true, force: true }, () => {});
       }
     }
   }
@@ -4245,6 +4901,7 @@ async function processYouTubeDownloadJob(
     ytCookies?: string;
     customLogo?: CustomLogoParam;
     videoTransform?: VideoTransformParam;
+    localization?: Partial<BatchLocalizationConfig>;
   }
 ) {
   const job = jobs.get(jobId);
@@ -4259,6 +4916,7 @@ async function processYouTubeDownloadJob(
       : effectivePlatform.charAt(0).toUpperCase() + effectivePlatform.slice(1);
 
   const tempFiles: string[] = [];
+  const tempDirs: string[] = [];
   const transform = normalizeVideoTransform(params.videoTransform);
   let hasCachedRawSource = false;
 
@@ -4487,15 +5145,40 @@ async function processYouTubeDownloadJob(
 
     const finalPath = path.join(DOWNLOAD_DIR, `${jobId}.${params.format}`);
 
+    let preLocSourcePath: string | undefined;
+    const normalizedLocYt = params.localization?.enabled
+      ? normalizeBatchLocalizationConfig(params.localization)
+      : null;
+    const localizationActiveYt = Boolean(normalizedLocYt?.enabled && !isAudioOnly);
+
     if (isAudioOnly) {
       const hasAudio = await probeHasAudio(rawPath);
       if (!hasAudio) throw new Error(`Video ${platformDisplayName} này không có luồng âm thanh`);
       const codecs = await probeStreamCodecs(rawPath);
-      const afArgs = transform.hasSpeed ? ['-af', `asetpts=PTS-STARTPTS,${buildAtempoFilter(transform.speed)}`] : [];
+      const afArgs = transform.hasSpeed
+        ? [
+            '-af',
+            `asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0,${buildAtempoFilter(transform.speed)},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo`,
+          ]
+        : [];
       if (params.format === 'mp3') {
         await runFfmpeg(['-i', rawPath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath]);
       } else if (transform.hasSpeed || codecs.acodec !== 'aac') {
-        await runFfmpeg(['-i', rawPath, '-vn', ...afArgs, '-c:a', 'aac', '-b:a', '192k', finalPath]);
+        await runFfmpeg([
+          '-i',
+          rawPath,
+          '-vn',
+          ...afArgs,
+          '-c:a',
+          'aac',
+          '-ar',
+          '44100',
+          '-ac',
+          '2',
+          '-b:a',
+          '192k',
+          finalPath,
+        ]);
       } else {
         await runFfmpeg(['-i', rawPath, '-vn', '-c:a', 'copy', finalPath]);
       }
@@ -4522,34 +5205,60 @@ async function processYouTubeDownloadJob(
         }
       }
 
-      const forceMp4Transcode =
-        params.format === 'mp4' &&
-        ((codecs.vcodec !== 'h264' && codecs.vcodec !== 'hevc') ||
-          (hasAudioStream && codecs.acodec !== 'aac'));
+      const hasCustomOps =
+        Boolean(delogoFilter) ||
+        transform.hasMirror ||
+        transform.hasZoom ||
+        transform.hasSpeed ||
+        Boolean(customLogoFile);
 
-      await renderVideoWithFfmpeg({
-        videoPath: rawPath,
-        hasAudioStream,
-        format: params.format as 'mp4' | 'mkv' | 'webm',
-        finalPath,
-        delogoFilter,
-        dims,
-        customLogoFile,
-        customLogo: params.customLogo,
-        transform,
-        forceMp4Transcode,
-      });
+      if (localizationActiveYt && !hasCustomOps) {
+        // Skip redundant first transcode when Batch Localization will encode final output directly
+        preLocSourcePath = rawPath;
+      } else {
+        const forceMp4Transcode =
+          params.format === 'mp4' &&
+          ((codecs.vcodec !== 'h264' && codecs.vcodec !== 'hevc') ||
+            (hasAudioStream && codecs.acodec !== 'aac'));
+
+        await renderVideoWithFfmpeg({
+          videoPath: rawPath,
+          hasAudioStream,
+          format: params.format as 'mp4' | 'mkv' | 'webm',
+          finalPath,
+          delogoFilter,
+          dims,
+          customLogoFile,
+          customLogo: params.customLogo,
+          transform,
+          forceMp4Transcode,
+        });
+      }
     }
+
+    await maybeApplyBatchLocalization({
+      job,
+      jobId,
+      finalPath,
+      preLocSourcePath,
+      format: params.format,
+      title: params.title,
+      localization: params.localization,
+      tempFiles,
+      tempDirs,
+    });
 
     const stat = fs.statSync(finalPath);
     job.filePath = finalPath;
     job.fileSize = stat.size;
     job.progress = 100;
+    job.stepLabel = undefined;
     job.status = 'completed';
     // FFmpeg succeeded: immediately remove raw temporary source file from C:\Temp\bili-downloads\raw_cache
     cleanupRawCacheIfUnused(job.rawCacheKey, jobId);
   } catch (err: any) {
     job.status = 'error';
+    job.stepLabel = undefined;
     const rawMsg = err?.message || `Lỗi không xác định khi tải video ${platformDisplayName}`;
     job.error = hasCachedRawSource
       ? `Đã giữ lại video gốc đã tải (bấm Thử lại để xuất lại không cần tải lại từ đầu): ${rawMsg}`
@@ -4558,6 +5267,11 @@ async function processYouTubeDownloadJob(
     for (const tmp of tempFiles) {
       if (fs.existsSync(tmp)) {
         fs.unlink(tmp, () => {});
+      }
+    }
+    for (const dir of tempDirs) {
+      if (fs.existsSync(dir)) {
+        fs.rm(dir, { recursive: true, force: true }, () => {});
       }
     }
   }
@@ -5090,16 +5804,32 @@ async function startServer() {
 
     const ffmpegCheck = await checkBinVersion('ffmpeg', ['-version']);
     const offlineTtsCheck = await detectOfflineTtsEngine();
-    const muse2apiStatus = await getMuse2ApiStatus().catch(() => null);
+    const [muse2apiStatus, localOllamaStatus] = await Promise.all([
+      getMuse2ApiStatus().catch(() => null),
+      resolveBestLocalOllamaModel().catch(() => ({
+        reachable: false,
+        baseUrl: 'http://127.0.0.1:11434',
+        model: 'qwen2.5:3b',
+        models: [] as string[],
+      })),
+    ]);
 
     const geminiPool = getGeminiPoolSummary();
     const geminiConfigured = hasAnyEnabledGeminiAccount() || Boolean(process.env.GEMINI_API_KEY?.trim());
 
     res.json({
       aiProviders: {
+        local_offline: {
+          configured: Boolean(localOllamaStatus.reachable && localOllamaStatus.models.length > 0),
+          reachable: Boolean(localOllamaStatus.reachable),
+          model: localOllamaStatus.model || 'qwen2.5:3b',
+          models: localOllamaStatus.models || [],
+          baseUrl: localOllamaStatus.baseUrl || 'http://127.0.0.1:11434',
+          source: localOllamaStatus.reachable && localOllamaStatus.models.length > 0 ? 'ollama' : 'none',
+        },
         gemini: {
           configured: geminiConfigured,
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-3.1-flash-lite',
           ttsModel: 'gemini-3.8-flash-lite-tts',
           accountsCount: geminiPool.enabled,
           healthyAccounts: geminiPool.healthy,
@@ -5168,7 +5898,7 @@ async function startServer() {
         imageProModel: 'gemini-nano-banana-2.1',
         musicClipModel: 'lyria-3-clip-preview',
         musicProModel: 'lyria-3-pro-preview',
-        proScriptModel: 'gemini-4-argon',
+        proScriptModel: 'gemini-4-carbon',
       },
       brollProviders: {
         wikimedia: { configured: true, freeNoKey: true },
@@ -5188,11 +5918,13 @@ async function startServer() {
     try {
       const rawProvider = String(req.body?.provider || 'gemini');
       const provider: AiProviderId =
+        rawProvider === 'local_offline' ||
         rawProvider === 'openai' ||
         rawProvider === 'meta' ||
         rawProvider === 'muse2api' ||
         rawProvider === 'xingchi' ||
-        rawProvider === 'alibaba'
+        rawProvider === 'alibaba' ||
+        rawProvider === 'gemini'
           ? rawProvider
           : 'gemini';
       const result = await testAiProviderConnection(provider);
@@ -5421,6 +6153,36 @@ async function startServer() {
     }
   });
 
+  app.post('/api/studio/learned-styles', (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, any>;
+      const promptDirective = String(body.promptDirective || '').trim();
+      if (!promptDirective) {
+        return res.status(400).json({ error: 'Thiếu nội dung mô tả phong cách để lưu.' });
+      }
+      const saved = saveLearnedVideoStyle({
+        id: body.id ? String(body.id).trim() : undefined,
+        name: String(body.name || '').trim(),
+        sourceLabel: String(body.sourceLabel || 'Video mẫu').trim(),
+        sourceUrl: body.sourceUrl ? String(body.sourceUrl).trim() : undefined,
+        promptDirective,
+        visualToneVi: String(body.visualToneVi || promptDirective).trim(),
+        artStyleAndLinework: String(body.artStyleAndLinework || '').trim(),
+        colorPalette: String(body.colorPalette || '').trim(),
+        lightingStyle: String(body.lightingStyle || '').trim(),
+        cameraAndComposition: String(body.cameraAndComposition || '').trim(),
+        characterRendering: String(body.characterRendering || '').trim(),
+        sampleFrames: Array.isArray(body.sampleFrames) ? body.sampleFrames.slice(0, 4) : [],
+        usedProvider: body.usedProvider,
+        usedModel: body.usedModel,
+        createdAt: typeof body.createdAt === 'number' ? body.createdAt : undefined,
+      });
+      res.json({ style: saved, styles: listLearnedVideoStyles() });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Không thể lưu phong cách đã học.' });
+    }
+  });
+
   app.post('/api/studio/learned-styles/analyze', async (req, res) => {
     const tempCleanupPaths: string[] = [];
     try {
@@ -5429,7 +6191,9 @@ async function startServer() {
         localAssetId = '',
         styleName = '',
         aiProvider = 'gemini',
+        geminiModel,
         useProModel = false,
+        persist = true,
         ytCookies = '',
         sessdata = '',
       } = (req.body || {}) as {
@@ -5437,10 +6201,16 @@ async function startServer() {
         localAssetId?: string;
         styleName?: string;
         aiProvider?: AiProviderId;
+        geminiModel?: StudioGeminiTextModel;
         useProModel?: boolean;
+        persist?: boolean;
         ytCookies?: string;
         sessdata?: string;
       };
+      const resolvedGeminiModel: StudioGeminiTextModel | undefined =
+        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
+          ? geminiModel
+          : undefined;
 
       const trimmedUrl = String(sourceUrl || '').trim();
       const trimmedAssetId = String(localAssetId || '').trim();
@@ -5536,11 +6306,13 @@ async function startServer() {
       }
 
       const validProvider: AiProviderId =
+        aiProvider === 'local_offline' ||
         aiProvider === 'openai' ||
         aiProvider === 'meta' ||
         aiProvider === 'muse2api' ||
         aiProvider === 'xingchi' ||
-        aiProvider === 'alibaba'
+        aiProvider === 'alibaba' ||
+        aiProvider === 'gemini'
           ? aiProvider
           : 'gemini';
 
@@ -5550,7 +6322,9 @@ async function startServer() {
         sourceUrl: trimmedUrl || undefined,
         styleName: String(styleName || '').trim(),
         aiProvider: validProvider,
+        geminiModel: resolvedGeminiModel,
         useProModel: Boolean(useProModel),
+        persist: persist !== false,
       });
 
       res.json({ style, styles: listLearnedVideoStyles() });
@@ -5605,11 +6379,13 @@ async function startServer() {
         return res.status(400).json({ error: 'Vui lòng tải lên hoặc tạo ít nhất 1 nhân vật để phân tích.' });
       }
       const validProvider: AiProviderId =
+        aiProvider === 'local_offline' ||
         aiProvider === 'openai' ||
         aiProvider === 'meta' ||
         aiProvider === 'muse2api' ||
         aiProvider === 'xingchi' ||
-        aiProvider === 'alibaba'
+        aiProvider === 'alibaba' ||
+        aiProvider === 'gemini'
           ? aiProvider
           : 'gemini';
       const result = await analyzeCharactersFivePartProfiles({
@@ -5651,6 +6427,12 @@ async function startServer() {
         sceneSummary = '',
         costume = '',
         cameraAngle = '',
+        cameraMovement = '',
+        cameraEquipment = '',
+        lighting = '',
+        shotStyle = '',
+        continuityNote = '',
+        videoTimeline = '',
         vfxNotes = '',
         selectedCharacterIds,
         characterRefs = [],
@@ -5678,6 +6460,12 @@ async function startServer() {
         sceneSummary?: string;
         costume?: string;
         cameraAngle?: string;
+        cameraMovement?: string;
+        cameraEquipment?: string;
+        lighting?: string;
+        shotStyle?: string;
+        continuityNote?: string;
+        videoTimeline?: string;
         vfxNotes?: string;
         selectedCharacterIds?: string[];
         allowFreeCostumeChange?: boolean;
@@ -5722,6 +6510,12 @@ async function startServer() {
         sceneSummary: String(sceneSummary || ''),
         costume: String(costume || ''),
         cameraAngle: String(cameraAngle || ''),
+        cameraMovement: String(cameraMovement || ''),
+        cameraEquipment: String(cameraEquipment || ''),
+        lighting: String(lighting || ''),
+        shotStyle: String(shotStyle || ''),
+        continuityNote: String(continuityNote || ''),
+        videoTimeline: String(videoTimeline || ''),
         vfxNotes: String(vfxNotes || ''),
         selectedCharacterIds: Array.isArray(selectedCharacterIds) ? selectedCharacterIds : undefined,
         characterRefs: Array.isArray(characterRefs) ? characterRefs : [],
@@ -5918,8 +6712,12 @@ async function startServer() {
         characterSummary = '',
         characterRefsMeta = [],
         allowFreeCostumeChange = false,
+        referenceAnalysisMode = 'detailed_description',
+        motionPreservationMode = 'preserve_100',
+        motionTimeline = null,
         aiProvider = 'gemini',
         targetVideoEngine = 'muse2api',
+        geminiModel,
         useProModel = false,
       } = (req.body || {}) as {
         seedIdea?: string;
@@ -5941,17 +6739,27 @@ async function startServer() {
           syncProfile?: CharacterFivePartProfile;
         }[];
         allowFreeCostumeChange?: boolean;
+        referenceAnalysisMode?: ReferenceVideoAnalysisMode;
+        motionPreservationMode?: MotionPreservationMode;
+        motionTimeline?: ReferenceMotionTimeline | null;
         aiProvider?: AiProviderId;
         targetVideoEngine?: 'muse2api' | 'gemini' | 'qwen';
+        geminiModel?: StudioGeminiTextModel;
         useProModel?: boolean;
       };
+      const resolvedGeminiModel: StudioGeminiTextModel | undefined =
+        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
+          ? geminiModel
+          : undefined;
 
       const validProvider: AiProviderId =
+        aiProvider === 'local_offline' ||
         aiProvider === 'openai' ||
         aiProvider === 'meta' ||
         aiProvider === 'muse2api' ||
         aiProvider === 'xingchi' ||
-        aiProvider === 'alibaba'
+        aiProvider === 'alibaba' ||
+        aiProvider === 'gemini'
           ? aiProvider
           : 'gemini';
       const resolvedTargetVideoEngine: 'muse2api' | 'gemini' | 'qwen' =
@@ -5971,7 +6779,11 @@ async function startServer() {
         characterSummary: String(characterSummary || ''),
         characterRefsMeta: Array.isArray(characterRefsMeta) ? characterRefsMeta : [],
         allowFreeCostumeChange: Boolean(allowFreeCostumeChange),
+        referenceAnalysisMode: referenceAnalysisMode === 'motion_copy' ? 'motion_copy' : 'detailed_description',
+        motionPreservationMode: motionPreservationMode === 'creative_80_20' ? 'creative_80_20' : 'preserve_100',
+        motionTimeline: motionTimeline && Array.isArray(motionTimeline.scenes) ? motionTimeline : null,
         aiProvider: validProvider,
+        geminiModel: resolvedGeminiModel,
         useProModel: Boolean(useProModel),
       });
 
@@ -5997,23 +6809,33 @@ async function startServer() {
     try {
       const {
         videos = [],
+        analysisMode = 'detailed_description',
         outputLanguage = 'vi',
         videoStyle = 'cinematic',
         customStylePrompt = '',
         characterSummary = '',
+        characterRefsMeta = [],
         allowFreeCostumeChange = false,
         aiProvider = 'gemini',
+        geminiModel,
         useProModel = false,
       } = (req.body || {}) as {
         videos?: DerivativeSourceInput[];
+        analysisMode?: ReferenceVideoAnalysisMode;
         outputLanguage?: DerivativeOutputLanguage;
         videoStyle?: StudioVideoStyle;
         customStylePrompt?: string;
         characterSummary?: string;
+        characterRefsMeta?: StudioCharacterRefMetaInput[];
         allowFreeCostumeChange?: boolean;
         aiProvider?: AiProviderId;
+        geminiModel?: StudioGeminiTextModel;
         useProModel?: boolean;
       };
+      const resolvedGeminiModel: StudioGeminiTextModel | undefined =
+        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
+          ? geminiModel
+          : undefined;
 
       const safeVideos = Array.isArray(videos) ? videos.slice(0, 8) : [];
       if (safeVideos.length === 0) {
@@ -6023,22 +6845,27 @@ async function startServer() {
       }
 
       const validProvider: AiProviderId =
+        aiProvider === 'local_offline' ||
         aiProvider === 'openai' ||
         aiProvider === 'meta' ||
         aiProvider === 'muse2api' ||
         aiProvider === 'xingchi' ||
-        aiProvider === 'alibaba'
+        aiProvider === 'alibaba' ||
+        aiProvider === 'gemini'
           ? aiProvider
           : 'gemini';
 
       const result = await analyzeReferenceVideosToIdeaPrompt({
         videos: safeVideos,
+        analysisMode: analysisMode === 'motion_copy' ? 'motion_copy' : 'detailed_description',
         outputLanguage,
         videoStyle,
         customStylePrompt: String(customStylePrompt || ''),
         characterSummary: String(characterSummary || ''),
+        characterRefsMeta: Array.isArray(characterRefsMeta) ? characterRefsMeta : [],
         allowFreeCostumeChange: Boolean(allowFreeCostumeChange),
         aiProvider: validProvider,
+        geminiModel: resolvedGeminiModel,
         useProModel: Boolean(useProModel),
       });
 
@@ -6072,6 +6899,7 @@ async function startServer() {
         targetDuration = 'short',
         desiredSceneCount,
         outputLanguage = 'vi',
+        geminiModel,
         useProModel = false,
         characterSummary = '',
         characterRefsMeta = [],
@@ -6087,6 +6915,9 @@ async function startServer() {
         directFromSelectedIdea = false,
         selectedIdeaTitle = '',
         prePlannedIdeas,
+        referenceAnalysisMode = 'detailed_description',
+        motionPreservationMode = 'preserve_100',
+        motionTimeline = null,
         aiProvider = 'gemini',
         targetVideoEngine = 'muse2api',
       } = (req.body || {}) as {
@@ -6109,6 +6940,7 @@ async function startServer() {
         targetDuration?: 'short' | 'medium';
         desiredSceneCount?: number;
         outputLanguage?: DerivativeOutputLanguage;
+        geminiModel?: StudioGeminiTextModel;
         useProModel?: boolean;
         characterSummary?: string;
         characterRefsMeta?: {
@@ -6137,10 +6969,17 @@ async function startServer() {
           detail?: string;
           suggestedSetting?: string;
         }[];
+        referenceAnalysisMode?: ReferenceVideoAnalysisMode;
+        motionPreservationMode?: MotionPreservationMode;
+        motionTimeline?: ReferenceMotionTimeline | null;
         aiProvider?: AiProviderId;
       };
 
       const studioMode: StudioCreationMode = mode === 'creative' ? 'creative' : 'derivative';
+      const resolvedGeminiModel: StudioGeminiTextModel | undefined =
+        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
+          ? geminiModel
+          : undefined;
       const resolvedScriptMode: StudioScriptMode =
         scriptMode === 'independent_batch' ? 'independent_batch' : 'series';
       const resolvedProductionFormat: 'dialogue_film' | 'narration_story' =
@@ -6156,15 +6995,25 @@ async function startServer() {
       }
 
       const validProvider: AiProviderId =
+        aiProvider === 'local_offline' ||
         aiProvider === 'openai' ||
         aiProvider === 'meta' ||
         aiProvider === 'muse2api' ||
         aiProvider === 'xingchi' ||
-        aiProvider === 'alibaba'
+        aiProvider === 'alibaba' ||
+        aiProvider === 'gemini'
           ? aiProvider
           : 'gemini';
       const resolvedAspectRatio: DerivativeAspectRatio =
         aspectRatio === '16:9' ? '16:9' : aspectRatio === '1:1' ? '1:1' : '9:16';
+      const resolvedRefAnalysisMode: ReferenceVideoAnalysisMode =
+        referenceAnalysisMode === 'motion_copy' ? 'motion_copy' : 'detailed_description';
+      const resolvedMotionPreservation: MotionPreservationMode =
+        motionPreservationMode === 'creative_80_20' ? 'creative_80_20' : 'preserve_100';
+      const cleanMotionTimeline =
+        resolvedRefAnalysisMode === 'motion_copy' && motionTimeline && Array.isArray(motionTimeline.scenes)
+          ? motionTimeline
+          : null;
 
       if (resolvedScriptMode === 'independent_batch' && !directFromSelectedIdea) {
         const cleanPrePlanned = Array.isArray(prePlannedIdeas)
@@ -6205,6 +7054,7 @@ async function startServer() {
           customStylePrompt: String(customStylePrompt || ''),
           aspectRatio: resolvedAspectRatio,
           outputLanguage,
+          geminiModel: resolvedGeminiModel,
           useProModel: Boolean(useProModel),
           characterSummary: String(characterSummary || ''),
           characterRefsMeta: Array.isArray(characterRefsMeta) ? characterRefsMeta : [],
@@ -6216,6 +7066,9 @@ async function startServer() {
           customInstruction: String(customInstruction || ''),
           enableVoiceover: enableVoiceover !== false,
           allowFreeCostumeChange: Boolean(allowFreeCostumeChange),
+          referenceAnalysisMode: resolvedRefAnalysisMode,
+          motionPreservationMode: resolvedMotionPreservation,
+          motionTimeline: cleanMotionTimeline,
           aiProvider: validProvider,
           targetVideoEngine:
             targetVideoEngine === 'gemini' || targetVideoEngine === 'qwen' ? targetVideoEngine : 'muse2api',
@@ -6272,6 +7125,7 @@ async function startServer() {
             ? Math.max(1, Math.min(30, Math.round(desiredSceneCount)))
             : undefined,
         outputLanguage,
+        geminiModel: resolvedGeminiModel,
         useProModel: Boolean(useProModel),
         characterSummary: String(characterSummary || ''),
         characterRefsMeta: Array.isArray(characterRefsMeta) ? characterRefsMeta : [],
@@ -6283,6 +7137,9 @@ async function startServer() {
         customInstruction: String(customInstruction || ''),
         enableVoiceover: enableVoiceover !== false,
         allowFreeCostumeChange: Boolean(allowFreeCostumeChange),
+        referenceAnalysisMode: resolvedRefAnalysisMode,
+        motionPreservationMode: resolvedMotionPreservation,
+        motionTimeline: cleanMotionTimeline,
         targetVideoEngine:
           targetVideoEngine === 'gemini' || targetVideoEngine === 'qwen' ? targetVideoEngine : 'muse2api',
         aiProvider: validProvider,
@@ -6313,9 +7170,10 @@ async function startServer() {
     }
   });
 
-  app.get('/api/tts/offline/voices', async (_req, res) => {
+  app.get('/api/tts/offline/voices', async (req, res) => {
     try {
-      const data = await listVieNeuVoices();
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const data = await listVieNeuVoices(forceRefresh);
       res.json({ ok: true, ...data });
     } catch (err: any) {
       res.status(500).json({ ok: false, available: false, voices: [], error: err?.message || 'Không lấy được danh sách giọng VieNeu-TTS.' });
@@ -6328,6 +7186,49 @@ async function startServer() {
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'Không thể cài đặt thư viện VieNeu-TTS Offline.' });
+    }
+  });
+
+  app.get('/api/local-ai/status', async (req, res) => {
+    try {
+      const ollamaUrl = typeof req.query.ollamaUrl === 'string' ? req.query.ollamaUrl : undefined;
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const status = await detectLocalAiStatus(ollamaUrl, forceRefresh);
+      res.json({ ok: true, ...status });
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        readyForOffline: false,
+        error: err?.message || 'Không thể kiểm tra trạng thái AI Local.',
+      });
+    }
+  });
+
+  app.post('/api/local-ai/setup-python', async (_req, res) => {
+    try {
+      const result = await installLocalAsrOcrPackages();
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        error: err?.message || 'Không thể cài đặt faster-whisper và rapidocr-onnxruntime.',
+      });
+    }
+  });
+
+  app.post('/api/local-ai/pull-ollama', async (req, res) => {
+    try {
+      const { ollamaUrl = 'http://127.0.0.1:11434', model = 'qwen2.5:3b' } = (req.body || {}) as {
+        ollamaUrl?: string;
+        model?: string;
+      };
+      const result = await pullOllamaModel(ollamaUrl, model);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        error: err?.message || 'Không thể tải model về Ollama.',
+      });
     }
   });
 
@@ -7915,7 +8816,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Flow-Bridge-Token, X-Session-Id, X-Task-Code, X-File-Name, X-Mime-Type'
+      'Content-Type, Authorization, X-Flow-Bridge-Token, X-Session-Id, X-Task-Code, X-File-Name, X-Mime-Type, X-Upload-Id, X-Chunk-Index, X-Chunk-Total'
     );
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
@@ -7995,7 +8896,13 @@ async function startServer() {
     if (!verifyFlowBridgeToken(token)) {
       return res.status(401).json({ error: 'Bridge Token không hợp lệ.' });
     }
-    const job = claimNextFlowJobFromCenter(typeof req.body?.workerId === 'string' ? req.body.workerId : undefined);
+    const preferKind =
+      req.body?.preferKind === 'video' || req.body?.preferKind === 'image' ? req.body.preferKind : undefined;
+    const allowRecoverError = req.body?.allowRecoverError === true;
+    const job = claimNextFlowJobFromCenter(
+      typeof req.body?.workerId === 'string' ? req.body.workerId : undefined,
+      { preferKind, allowRecoverError }
+    );
     res.json({ ok: true, job });
   });
 
@@ -8009,12 +8916,46 @@ async function startServer() {
       const taskCode = decodeURIComponent(String(req.headers['x-task-code'] || '')).trim();
       const fileName = decodeURIComponent(String(req.headers['x-file-name'] || 'flow_output.mp4')).trim();
       const mimeType = String(req.headers['x-mime-type'] || req.headers['content-type'] || '').trim();
+      const uploadIdRaw = String(req.headers['x-upload-id'] || '').trim();
+      const chunkIndex = Number.parseInt(String(req.headers['x-chunk-index'] || ''), 10);
+      const chunkTotal = Number.parseInt(String(req.headers['x-chunk-total'] || ''), 10);
       const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
 
       if (!sessionId || !taskCode) {
         return res.status(400).json({ error: 'Thiếu X-Session-Id hoặc X-Task-Code.' });
       }
-      if (buffer.byteLength < 512) {
+
+      // Support chunked uploads (>6MB videos over Cloud Run's 32MB HTTP/1.1 body limit)
+      let finalBuffer = buffer;
+      if (uploadIdRaw && Number.isInteger(chunkIndex) && Number.isInteger(chunkTotal) && chunkTotal > 1) {
+        if (chunkIndex < 0 || chunkIndex >= chunkTotal || chunkTotal > 120) {
+          return res.status(400).json({ error: 'Chỉ số chunk upload không hợp lệ.' });
+        }
+        const safeUploadId = uploadIdRaw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+        if (!safeUploadId) {
+          return res.status(400).json({ error: 'X-Upload-Id không hợp lệ.' });
+        }
+        const chunkDir = path.join(process.cwd(), 'data', 'flow_bridge_chunks');
+        fs.mkdirSync(chunkDir, { recursive: true });
+        const partFile = path.join(chunkDir, `${safeUploadId}.part`);
+        if (chunkIndex === 0) {
+          fs.writeFileSync(partFile, buffer);
+        } else {
+          if (!fs.existsSync(partFile)) {
+            return res.status(400).json({ error: 'Phiên upload phân mảnh đã hết hạn, vui lòng gửi lại từ đầu.' });
+          }
+          fs.appendFileSync(partFile, buffer);
+        }
+
+        if (chunkIndex < chunkTotal - 1) {
+          return res.json({ ok: true, partial: true, receivedChunk: chunkIndex + 1, chunkTotal });
+        }
+
+        finalBuffer = fs.readFileSync(partFile);
+        fs.unlink(partFile, () => {});
+      }
+
+      if (finalBuffer.byteLength < 512) {
         return res.status(400).json({ error: 'Tệp kết quả từ Google Flow quá nhỏ hoặc rỗng.' });
       }
 
@@ -8023,13 +8964,87 @@ async function startServer() {
         taskCode,
         fileName,
         mimeType,
-        buffer,
+        buffer: finalBuffer,
         fromBridge: true,
         autoContinue: true,
       });
       res.json({ ok: true, task });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Không thể lưu kết quả từ Flow Auto-Bridge.' });
+    }
+  });
+
+  app.post('/api/flow-bridge/complete-url', async (req, res) => {
+    try {
+      const token = String(req.headers['x-flow-bridge-token'] || '');
+      if (!verifyFlowBridgeToken(token)) {
+        return res.status(401).json({ error: 'Bridge Token không hợp lệ.' });
+      }
+      const sessionId = String(req.body?.sessionId || '').trim();
+      const taskCode = String(req.body?.taskCode || '').trim();
+      const mediaUrl = String(req.body?.mediaUrl || '').trim();
+      const fileName = String(req.body?.fileName || 'flow_output.mp4').trim();
+      const fallbackMime = String(req.body?.mimeType || '').trim();
+
+      if (!sessionId || !taskCode || !mediaUrl) {
+        return res.status(400).json({ error: 'Thiếu sessionId, taskCode hoặc mediaUrl.' });
+      }
+
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(mediaUrl);
+      } catch {
+        return res.status(400).json({ error: 'URL media Google Flow không hợp lệ.' });
+      }
+      if (parsedUrl.protocol !== 'https:') {
+        return res.status(400).json({ error: 'Chỉ hỗ trợ tải media qua giao thức HTTPS.' });
+      }
+      const host = parsedUrl.hostname.toLowerCase();
+      const allowedGoogleCdn = [
+        'googleapis.com',
+        'googleusercontent.com',
+        'googlevideo.com',
+        'gvt1.com',
+        'gvt2.com',
+        'gstatic.com',
+        'ggpht.com',
+        'labs.google',
+        'flow.google',
+        'google.com',
+      ].some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+      if (!allowedGoogleCdn) {
+        return res.status(400).json({ error: `Miền tải media (${host}) không thuộc hệ thống Google Flow/CDN.` });
+      }
+
+      const dlRes = await fetch(parsedUrl.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+      });
+      if (!dlRes.ok) {
+        return res.status(400).json({ error: `Server không tải được media từ Google CDN (HTTP ${dlRes.status}).` });
+      }
+      const ct = String(dlRes.headers.get('content-type') || fallbackMime || '').toLowerCase();
+      if (ct.includes('text/html') || ct.includes('application/json')) {
+        return res.status(400).json({ error: `URL media yêu cầu đăng nhập (trả về ${ct}).` });
+      }
+      const arrBuf = await dlRes.arrayBuffer();
+      const buffer = Buffer.from(arrBuf);
+      if (buffer.byteLength < 2048) {
+        return res.status(400).json({ error: `Tệp media tải về quá nhỏ (${buffer.byteLength} bytes).` });
+      }
+
+      const task = await uploadFlowClipForTask({
+        sessionId,
+        taskCode,
+        fileName,
+        mimeType: ct.split(';')[0] || fallbackMime,
+        buffer,
+        fromBridge: true,
+        autoContinue: true,
+      });
+      res.json({ ok: true, task, byteLength: buffer.byteLength });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Server không thể tải video/ảnh từ URL Google Flow.' });
     }
   });
 
@@ -8270,6 +9285,27 @@ async function startServer() {
         }
 
         const resolvedUrl = await resolveShortUrl(trimmed);
+        const biliListTarget = extractBiliListTarget(resolvedUrl);
+
+        if (biliListTarget) {
+          const { items: listItems, listTitle } = await fetchBiliListVideos(
+            biliListTarget,
+            sessdata
+          );
+          if (listItems.length === 0) {
+            errors.push({
+              url: trimmed,
+              message: 'Danh sách phim Bilibili này trống hoặc không thể truy cập.',
+            });
+          } else {
+            items.push(...listItems);
+            if (listTitle) {
+              suggestedFolder = sanitizeFilename(listTitle);
+            }
+          }
+          continue;
+        }
+
         pickSuggestedFolder(resolvedUrl);
         const spaceMid = extractSpaceMid(resolvedUrl);
 
@@ -8505,6 +9541,7 @@ async function startServer() {
       ytCookies,
       customLogo,
       videoTransform,
+      localization,
     } = req.body as {
       platform?: VideoPlatform;
       sourceUrl?: string;
@@ -8519,6 +9556,7 @@ async function startServer() {
       ytCookies?: string;
       customLogo?: CustomLogoParam;
       videoTransform?: VideoTransformParam;
+      localization?: Partial<BatchLocalizationConfig>;
     };
 
     if (!bvid && !sourceUrl) {
@@ -8536,7 +9574,14 @@ async function startServer() {
       title,
       partTitle,
     });
-    const fileName = `${baseName}.${format}`;
+    const normalizedLoc = localization?.enabled
+      ? normalizeBatchLocalizationConfig(localization)
+      : null;
+    const locSuffix =
+      normalizedLoc?.enabled && format !== 'mp3' && format !== 'm4a'
+        ? `_DUB_${normalizedLoc.targetLanguage.toUpperCase()}`
+        : '';
+    const fileName = `${baseName}${locSuffix}.${format}`;
 
     jobs.set(jobId, {
       jobId,
@@ -8562,9 +9607,11 @@ async function startServer() {
         ytCookies,
         customLogo,
         videoTransform,
+        localization: normalizedLoc || undefined,
       });
     } else {
       processDownloadJob(jobId, {
+        sourceUrl,
         bvid,
         cid,
         title,
@@ -8575,6 +9622,7 @@ async function startServer() {
         sessdata,
         customLogo,
         videoTransform,
+        localization: normalizedLoc || undefined,
       });
     }
 
@@ -8596,6 +9644,7 @@ async function startServer() {
       totalBytes: job.totalBytes,
       fileSize: job.fileSize,
       fileName: job.fileName,
+      stepLabel: job.stepLabel,
       error: job.error,
     });
   });
@@ -9552,7 +10601,7 @@ async function startServer() {
   // Prevent intermittent browser NetworkError / ECONNRESET behind reverse proxies (Cloud Run LB keeps idle sockets 60s)
   httpServer.keepAliveTimeout = 65_000;
   httpServer.headersTimeout = 66_000;
-  httpServer.requestTimeout = 300_000;
+  httpServer.requestTimeout = 600_000;
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -9583,5 +10632,23 @@ async function startServer() {
   process.once('SIGINT', handleShutdown);
   process.once('SIGTERM', handleShutdown);
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server] Unhandled Promise Rejection (kept server alive):', reason);
+});
+
+process.on('uncaughtException', (err: any) => {
+  const code = String(err?.code || '');
+  if (
+    code === 'EPIPE' ||
+    code === 'ECONNRESET' ||
+    code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    code === 'ERR_STREAM_DESTROYED'
+  ) {
+    console.warn(`[Server] Non-fatal stream/socket error (${code}):`, err?.message || err);
+    return;
+  }
+  console.error('[Server] Uncaught Exception:', err);
+});
 
 startServer();

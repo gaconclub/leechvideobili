@@ -13,6 +13,11 @@ import {
   StudioQcReport,
   StudioVideoStyle,
 } from '../../types/bilibili';
+import {
+  fetchWithNetworkRetry,
+  formatFriendlyFetchError,
+  isTransientNetworkError,
+} from '../../utils/networkFetch';
 
 export const PRODUCTION_FORMAT_OPTIONS: {
   value: StudioProductionFormat;
@@ -585,18 +590,38 @@ export function compileScenePromptClient(params: {
     `${sc.cameraAngle || ''} ${sc.imagePrompt || ''} ${sc.videoPrompt || ''} ${sc.actionDetail || ''}`
   );
 
-  // 1. Style anchor (concise) + Scene core plot (sceneSummary) FIRST
+  // 1. Style anchor (concise) + Scene core plot (or opening frame t=0.0s for still keyframes)
   segments.push(
     styleMeta.learned
       ? `Learned Sample Video Style (${styleMeta.label}): ${styleMeta.learned.promptDirective}`
       : `Visual Style Reference: ${styleMeta.label} (${styleMeta.desc})`
   );
 
-  if (sc.sceneSummary?.trim()) {
-    segments.push(`Diễn biến chính của phân cảnh (BẮT BUỘC bám sát nội dung này): ${sc.sceneSummary.trim()}`);
-  }
-  if (mediaType === 'video' && sc.sceneTitle?.trim()) {
-    segments.push(`Tên phân cảnh: ${sc.sceneTitle.trim()}`);
+  if (mediaType === 'image') {
+    segments.push(
+      'OPENING STARTING KEYFRAME (t=0.0s — KHUNG HÌNH MỞ ĐẦU CẢNH): Chỉ vẽ chính xác vị trí và tư thế xuất phát ngay đầu cảnh tại 0.0s, trước khi hành động nhảy/di chuyển giữa cảnh hoặc trạng thái kết thúc diễn ra'
+    );
+    const firstTimelineLine = String(sc.videoTimeline || '')
+      .split(/\n+/)
+      .map((l) => l.trim())
+      .find(Boolean)
+      ?.replace(
+        /^(?:\[\s*)?(?:giây\s*)?\d+(?:[:.]\d+)?\s*(?:s|sec|giây)?\s*(?:[-–—~]|đến|to)\s*\d+(?:[:.]\d+)?\s*(?:s|sec|giây)?(?:\s*\])?\s*[:：\-–—]?\s*/i,
+        ''
+      )
+      .trim();
+    if (firstTimelineLine) {
+      segments.push(`Khoảnh khắc mở đầu (t=0.0s): ${firstTimelineLine}`);
+    } else if (sc.sceneSummary?.trim()) {
+      segments.push(`Khoảnh khắc bắt đầu phân cảnh: ${sc.sceneSummary.trim()}`);
+    }
+  } else {
+    if (sc.sceneSummary?.trim()) {
+      segments.push(`Diễn biến chính của phân cảnh (BẮT BUỘC bám sát nội dung này): ${sc.sceneSummary.trim()}`);
+    }
+    if (sc.sceneTitle?.trim()) {
+      segments.push(`Tên phân cảnh: ${sc.sceneTitle.trim()}`);
+    }
   }
 
   // 2. For VIDEO prompts: Per-second Timeline + Lip-Sync Character Dialogue + Native Video Background Music come IMMEDIATELY before trailing bibles
@@ -627,7 +652,11 @@ export function compileScenePromptClient(params: {
   }
 
   if (sc.actionDetail?.trim()) {
-    segments.push(`Hành động cụ thể: ${sc.actionDetail.trim()}`);
+    segments.push(
+      mediaType === 'image'
+        ? `Tư thế mở đầu cảnh (t=0.0s): ${sc.actionDetail.trim()}`
+        : `Hành động cụ thể: ${sc.actionDetail.trim()}`
+    );
   }
   if (sc.charactersInScene?.trim()) {
     segments.push(`Nhân vật trong cảnh: ${sc.charactersInScene.trim()}`);
@@ -1091,19 +1120,35 @@ export async function fetchStudioJsonWithAutoRetry<T>(
   onRetrying?: () => void,
   maxRetries = 1
 ): Promise<{ res: Response; data: T }> {
-  let res = await fetch(url, init);
-  let data = await parseJsonSafe<T>(res);
-  for (let attempt = 0; attempt < maxRetries; attempt += 1) {
-    const errStr = String((data as any)?.error || '');
-    if (res.ok || !(res.status === 503 || errStr.includes('503') || errStr.includes('truy cập cao'))) {
-      break;
+  const executeAttempt = async (): Promise<{ res: Response; data: T }> => {
+    const res = await fetchWithNetworkRetry(url, init, {
+      retries: 2,
+      baseDelayMs: 1200,
+      retryOnStatuses: [502, 504],
+      onRetry: () => onRetrying?.(),
+    });
+    const data = await parseJsonSafe<T>(res);
+    return { res, data };
+  };
+
+  try {
+    let { res, data } = await executeAttempt();
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      const errStr = String((data as any)?.error || '');
+      if (res.ok || !(res.status === 503 || errStr.includes('503') || errStr.includes('truy cập cao'))) {
+        break;
+      }
+      onRetrying?.();
+      await new Promise((r) => setTimeout(r, 2400));
+      ({ res, data } = await executeAttempt());
     }
-    onRetrying?.();
-    await new Promise((r) => setTimeout(r, 2400));
-    res = await fetch(url, init);
-    data = await parseJsonSafe<T>(res);
+    return { res, data };
+  } catch (err) {
+    if (isTransientNetworkError(err)) {
+      throw new Error(formatFriendlyFetchError(err, 'Không thể kết nối tới máy chủ Studio.'));
+    }
+    throw err;
   }
-  return { res, data };
 }
 
 const STUDIO_UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
@@ -1113,65 +1158,88 @@ export async function uploadMediaFileToStudio<T>(
   kind: 'video' | 'audio',
   onProgress?: (percent: number) => void
 ): Promise<T> {
-  if (file.size <= 3 * 1024 * 1024) {
-    const endpoint = kind === 'video' ? '/api/studio/upload-video' : '/api/studio/upload-audio';
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'x-file-name': encodeURIComponent(file.name),
+  try {
+    if (file.size <= 3 * 1024 * 1024) {
+      const endpoint = kind === 'video' ? '/api/studio/upload-video' : '/api/studio/upload-audio';
+      const res = await fetchWithNetworkRetry(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'x-file-name': encodeURIComponent(file.name),
+          },
+          body: file,
+        },
+        { retries: 2, baseDelayMs: 1000 }
+      );
+      const data = await parseJsonSafe<{ asset?: T; error?: string }>(res);
+      if (!res.ok || !data.asset) {
+        throw new Error(data.error || `Không thể tải lên "${file.name}" (HTTP ${res.status}).`);
+      }
+      onProgress?.(100);
+      return data.asset;
+    }
+
+    const initRes = await fetchWithNetworkRetry(
+      '/api/studio/uploads/init',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, fileName: file.name }),
       },
-      body: file,
-    });
-    const data = await parseJsonSafe<{ asset?: T; error?: string }>(res);
-    if (!res.ok || !data.asset) {
-      throw new Error(data.error || `Không thể tải lên "${file.name}" (HTTP ${res.status}).`);
+      { retries: 2, baseDelayMs: 1000 }
+    );
+    const initData = await parseJsonSafe<{ uploadId?: string; error?: string }>(initRes);
+    if (!initRes.ok || !initData.uploadId) {
+      throw new Error(initData.error || `Không thể khởi tạo tải lên "${file.name}".`);
+    }
+
+    const uploadId = initData.uploadId;
+    let offset = 0;
+    let chunkIndex = 0;
+    while (offset < file.size) {
+      const end = Math.min(file.size, offset + STUDIO_UPLOAD_CHUNK_SIZE);
+      const slice = file.slice(offset, end);
+      const chunkRes = await fetchWithNetworkRetry(
+        `/api/studio/uploads/${uploadId}/chunk?index=${chunkIndex}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: slice,
+        },
+        { retries: 2, baseDelayMs: 1000 }
+      );
+      const chunkData = await parseJsonSafe<{ ok?: boolean; error?: string }>(chunkRes);
+      if (!chunkRes.ok || !chunkData.ok) {
+        throw new Error(chunkData.error || `Lỗi tải đoạn #${chunkIndex + 1} của "${file.name}".`);
+      }
+      offset = end;
+      chunkIndex += 1;
+      onProgress?.(Math.min(95, Math.round((offset / file.size) * 95)));
+    }
+
+    const completeRes = await fetchWithNetworkRetry(
+      `/api/studio/uploads/${uploadId}/complete`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+      { retries: 2, baseDelayMs: 1000 }
+    );
+    const completeData = await parseJsonSafe<{ asset?: T; error?: string }>(completeRes);
+    if (!completeRes.ok || !completeData.asset) {
+      throw new Error(completeData.error || `Không thể xử lý tệp "${file.name}" sau khi tải lên.`);
     }
     onProgress?.(100);
-    return data.asset;
-  }
-
-  const initRes = await fetch('/api/studio/uploads/init', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind, fileName: file.name }),
-  });
-  const initData = await parseJsonSafe<{ uploadId?: string; error?: string }>(initRes);
-  if (!initRes.ok || !initData.uploadId) {
-    throw new Error(initData.error || `Không thể khởi tạo tải lên "${file.name}".`);
-  }
-
-  const uploadId = initData.uploadId;
-  let offset = 0;
-  let chunkIndex = 0;
-  while (offset < file.size) {
-    const end = Math.min(file.size, offset + STUDIO_UPLOAD_CHUNK_SIZE);
-    const slice = file.slice(offset, end);
-    const chunkRes = await fetch(`/api/studio/uploads/${uploadId}/chunk?index=${chunkIndex}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: slice,
-    });
-    const chunkData = await parseJsonSafe<{ ok?: boolean; error?: string }>(chunkRes);
-    if (!chunkRes.ok || !chunkData.ok) {
-      throw new Error(chunkData.error || `Lỗi tải đoạn #${chunkIndex + 1} của "${file.name}".`);
+    return completeData.asset;
+  } catch (err) {
+    if (isTransientNetworkError(err)) {
+      throw new Error(formatFriendlyFetchError(err, `Mất kết nối khi tải lên "${file.name}".`));
     }
-    offset = end;
-    chunkIndex += 1;
-    onProgress?.(Math.min(95, Math.round((offset / file.size) * 95)));
+    throw err;
   }
-
-  const completeRes = await fetch(`/api/studio/uploads/${uploadId}/complete`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
-  });
-  const completeData = await parseJsonSafe<{ asset?: T; error?: string }>(completeRes);
-  if (!completeRes.ok || !completeData.asset) {
-    throw new Error(completeData.error || `Không thể xử lý tệp "${file.name}" sau khi tải lên.`);
-  }
-  onProgress?.(100);
-  return completeData.asset;
 }
 
 export async function compressImageFileToDataUrl(file: File, maxDim = 1024): Promise<string> {

@@ -843,6 +843,57 @@ export const ProductionMonitorPanel: React.FC<ProductionMonitorPanelProps> = ({
 
                 {detailTab === 'scenes' ? (
                   <div className="space-y-3">
+                    {(() => {
+                      const storyTask = selectedSession.tasks.find((t) => t.taskCode.includes('-VID-STORY'));
+                      if (!storyTask) return null;
+                      const sm = taskStatusMeta(storyTask.status);
+                      return (
+                        <div className="rounded-xl border border-amber-500/35 bg-amber-500/5 p-3.5 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <Film className="w-4 h-4 text-amber-500" />
+                              <span className="text-xs font-bold text-slate-900 dark:text-white">
+                                Bước {storyTask.step} · {storyTask.title} ({storyTask.taskCode})
+                              </span>
+                              <span className={`px-1.5 py-0.5 text-[10px] font-bold rounded border ${sm.cls}`}>
+                                {storyTask.status === 'DANG_LAM' && (
+                                  <Loader2 className="w-2.5 h-2.5 inline mr-1 animate-spin" />
+                                )}
+                                {sm.label}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={
+                                selectedSession.status === 'DANG_CHAY' ||
+                                !canRunTask(selectedSession, storyTask) ||
+                                busyKey === `task_${selectedSession.sessionId}_${storyTask.taskCode}`
+                              }
+                              onClick={() => void handleRunTask(selectedSession.sessionId, storyTask.taskCode)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-slate-900 dark:bg-white/10 text-white hover:bg-cyan-600 cursor-pointer disabled:opacity-40"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>{storyTask.status === 'HOAN_THANH' ? 'Tạo lại' : 'Chạy Google Flow'}</span>
+                            </button>
+                          </div>
+                          {storyTask.resultSummary && (
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300">{storyTask.resultSummary}</p>
+                          )}
+                          {storyTask.errorReason && (
+                            <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-700 dark:text-rose-200">
+                              {storyTask.errorReason}
+                            </div>
+                          )}
+                          {storyTask.localOutputUrl && /\.(mp4|webm|mov)$/i.test(storyTask.localOutputUrl) && (
+                            <video
+                              src={storyTask.localOutputUrl}
+                              controls
+                              className="w-full max-h-[260px] rounded-lg bg-black object-contain"
+                            />
+                          )}
+                        </div>
+                      );
+                    })()}
                     {selectedSession.scenes.map((sc) => {
                       const imgTask = selectedSession.tasks.find(
                         (t) => t.taskCode.includes('-IMG-') && (t.sceneId === sc.sceneId || t.sceneIndex === sc.sceneIndex)
@@ -899,6 +950,7 @@ export const ProductionMonitorPanel: React.FC<ProductionMonitorPanelProps> = ({
                             </p>
                           )}
 
+                          {(imgTask || vidTask) && (
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                             {/* Step 1: Scene Image */}
                             {imgTask && imgMeta && (
@@ -1039,6 +1091,7 @@ export const ProductionMonitorPanel: React.FC<ProductionMonitorPanelProps> = ({
                               </div>
                             )}
                           </div>
+                          )}
                         </div>
                       );
                     })}

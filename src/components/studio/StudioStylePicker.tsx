@@ -131,14 +131,15 @@ export const StudioStylePicker: React.FC<StudioStylePickerProps> = ({
                     </button>
                     <button
                       type="button"
-                      title="Xóa phong cách đã học này"
+                      title="Xóa phong cách đã lưu này"
                       onClick={(e) => {
                         e.stopPropagation();
                         onDeleteLearnedStyle(st.id);
                       }}
-                      className="p-1.5 text-slate-400 hover:text-rose-500 rounded-md opacity-70 group-hover:opacity-100 transition cursor-pointer shrink-0"
+                      className="inline-flex items-center gap-1 px-1.5 py-1 text-[10px] font-medium text-rose-500/80 hover:text-rose-500 hover:bg-rose-500/10 rounded-md transition cursor-pointer shrink-0"
                     >
                       <Trash2 className="w-3 h-3" />
+                      <span>Xóa</span>
                     </button>
                   </div>
                 );

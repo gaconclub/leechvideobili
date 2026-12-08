@@ -102,6 +102,79 @@ export interface LockedCharacterProfileSeed {
 export const EXPLICIT_WARDROBE_CHANGE_REQUEST_RE =
   /(?:đổi\s*(?:trang\s*phục|đồ|áo|quần|váy|bộ\s*đồ|giáp)|thay\s*(?:trang\s*phục|đồ|áo|quần|váy|giáp|bộ\s*đồ)|mặc\s*(?:trang\s*phục|đồ|áo|quần|váy|giáp|đồng\s*phục)\s*(?:mới|khác)|sang\s*bộ\s*(?:đồ|váy|vest|áo)\s*khác|change\s+(?:outfit|clothes|costume|wardrobe)|new\s+outfit|different\s+(?:outfit|costume|clothes))/i;
 
+const SOURCE_VIDEO_WARDROBE_CLAUSE_PATTERNS: RegExp[] = [
+  /(?:^|[,;(]\s*)(?:đang\s+)?(?:mặc|diện|khoác(?:\s+trên\s+mình)?|trong\s+bộ(?:\s+trang\s+phục)?)\s+(?:chiếc\s+|bộ\s+|một\s+|những\s+)?(?:áo|quần|váy|đầm|vest|giáp|võ\s*phục|đồng\s*phục|trang\s*phục|đồ\s+(?:bộ|thể\s*thao|công\s*sở|ngủ|lính|cổ\s*trang|tây|bảo\s*hộ|ninja|tập|đen|trắng|chiến\s*đấu|sát\s*thủ|cosplay)|hoodie|jacket|sơ\s*mi|phông|khoác|blazer|suit|t-shirt|shirt|dress|coat|ninja|bodysuit|jumpsuit)[^.,;)\n]*/gi,
+  /(?:^|[,;(]\s*)(?:wearing|dressed\s+in|clad\s+in|in\s+(?:a|an|the)\s+(?:[a-z-]+\s+){0,2}(?:shirt|t-shirt|tee|jacket|coat|dress|skirt|pants|trousers|jeans|suit|hoodie|sweater|robe|uniform|outfit|costume|armor|clothes|top|blouse|blazer|vest|gown|hanfu|kimono|ninja|shinobi|bodysuit|jumpsuit|gi))\b[^.,;)\n]*/gi,
+  /(?:^|[,;(]\s*)(?:có\s+|với\s+)?(?:mái\s+tóc|kiểu\s+tóc|tóc\s+(?:dài|ngắn|xoăn|thẳng|vàng|đen|nâu|đỏ|bạch\s*kim|tím|xanh|buộc|búi|tết|ngang\s*vai)|khuôn\s+mặt\s+(?:tròn|vuông|trái\s*xoan|nhỏ|dài|góc\s*cạnh)|gương\s+mặt\s+(?:tròn|vuông|trái\s*xoan|nhỏ|dài|góc\s*cạnh)|vóc\s+dáng\s+(?:cao|thấp|gầy|mập|béo|mảnh\s*mai|đô\s*con|vạm\s*vỡ|nhỏ\s*nhắn)|dáng\s+người\s+(?:cao|thấp|gầy|mập|béo|mảnh\s*mai|đô\s*con|vạm\s*vỡ|nhỏ\s*nhắn))[^.,;)\n]*/gi,
+  /(?:^|[,;(]\s*)(?:with\s+)?(?:long|short|curly|straight|wavy|blonde|blond|brown|black|red|silver|white|dyed|ponytail|braided)\s+hair\b[^.,;)\n]*/gi,
+];
+
+/**
+ * Strips clothing, hair, face & physique clauses copied from a reference source video
+ * when library reference characters are locked, while preserving any clauses that match
+ * the locked library character's own identity/costume tokens.
+ */
+export function stripConflictingSourceWardrobePhrases(text: string, allowedIdentityOrCostumeText?: string): string {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+
+  const normalizeSimple = (val: string) =>
+    val
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const allowedNorm = normalizeSimple(allowedIdentityOrCostumeText || '');
+  const allowedTokens = new Set(
+    allowedNorm
+      .split(' ')
+      .filter(
+        (t) =>
+          t.length >= 3 &&
+          !['trang', 'phuc', 'mac', 'quan', 'ao', 'mau', 'cua', 'nhan', 'vat', 'theo', 'anh', 'tham', 'chieu', 'thu', 'vien', 'goc', 'khuon', 'mat', 'toc', 'voc', 'dang'].includes(
+            t
+          )
+      )
+  );
+
+  let out = raw;
+  for (const re of SOURCE_VIDEO_WARDROBE_CLAUSE_PATTERNS) {
+    out = out.replace(re, (match) => {
+      const mNorm = normalizeSimple(match);
+      // Keep explicit reference-library lock tags intact
+      if (
+        mNorm.includes('tham chieu') ||
+        mNorm.includes('thu vien') ||
+        mNorm.includes('trang phuc goc') ||
+        mNorm.includes('reference photo') ||
+        mNorm.includes('reference image') ||
+        mNorm.includes('original outfit')
+      ) {
+        return match;
+      }
+      if (allowedTokens.size >= 2) {
+        const matchTokens = mNorm.split(' ').filter((t) => t.length >= 3);
+        const overlap = matchTokens.filter((t) => allowedTokens.has(t)).length;
+        if (overlap >= 2) return match;
+      }
+      return '';
+    });
+  }
+
+  return out
+    .replace(/\(\s*\)/g, '')
+    .replace(/,\s*,+/g, ',')
+    .replace(/([.;:])\s*,+/g, '$1 ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;:])/g, '$1')
+    .replace(/^[,;\s]+/, '')
+    .trim();
+}
+
 export function buildReferenceCharacterLockRules(params: {
   allowFreeCostumeChange?: boolean;
   characters: LockedCharacterProfileSeed[];
@@ -287,9 +360,30 @@ export function compileProductionModelPrompt(params: {
     text = text
       .replace(new RegExp(`(?:Locked\\s+)?Costume\\s+Reference\\s*:\\s*${escaped}\\.?`, 'gi'), '')
       .replace(/Costume\s+in\s+Scene\s*:[^.]*\./gi, '');
-  } else if (isSceneMode && params.allowFreeCostumeChange !== true && params.costumeBible?.trim()) {
-    if (!text.toLowerCase().includes('strict costume lock') && !text.toLowerCase().includes('first-frame lock')) {
-      text = `${text} STRICT COSTUME LOCK: Keep face, hair, physique & main outfit (${params.costumeBible.trim().slice(0, 120)}) identical to reference; only script accessories (${ALLOWED_ACCESSORIES_LIST_EN}) may vary.`;
+  } else if (isSceneMode && params.allowFreeCostumeChange !== true) {
+    const lowerText = text.toLowerCase();
+    const alreadyHasIdentityLock =
+      lowerText.includes('strict costume lock') ||
+      lowerText.includes('first-frame lock') ||
+      lowerText.includes('strict identity') ||
+      lowerText.includes('character ref #') ||
+      lowerText.includes('character refs (') ||
+      lowerText.includes('keeping the exact same person') ||
+      lowerText.includes('keep character identity consistent');
+    if (params.costumeBible?.trim()) {
+      if (!alreadyHasIdentityLock) {
+        text =
+          params.targetEngine === 'muse2api'
+            ? `${text} Keep the reference character face, hairstyle, body proportions & original outfit (${params.costumeBible.trim().slice(0, 120)}) consistent.`
+            : `${text} STRICT IDENTITY & COSTUME LOCK: Preserve 100% exact face, facial features, hairstyle, body proportions & main outfit (${params.costumeBible.trim().slice(0, 120)}) from the reference photo; only script accessories (${ALLOWED_ACCESSORIES_LIST_EN}) may vary.`;
+      }
+    } else if (params.hasAttachedRefs) {
+      if (!alreadyHasIdentityLock) {
+        text =
+          params.targetEngine === 'muse2api'
+            ? `${text} Keep the attached reference character face, hairstyle, body proportions, and original outfit consistent throughout.`
+            : `${text} STRICT IDENTITY & OUTFIT LOCK: Reproduce 100% exact face, facial geometry, hairstyle, body shape/proportions, and original outfit from the attached reference photo(s) with ZERO face swap or wardrobe redesign.`;
+      }
     }
   }
 
@@ -422,6 +516,7 @@ export function auditAndNormalizeBlueprintServer<
   allowFreeCostumeChange?: boolean;
   lockedCostumeBible?: string;
   ideaOrScriptCorpus?: string;
+  isMotionCopy?: boolean;
 }): {
   scenes: TScene[];
   characterVoiceProfiles: TVoiceProfile[];
@@ -432,6 +527,7 @@ export function auditAndNormalizeBlueprintServer<
   const costumeLockWarnings: string[] = [];
   let autoFixedCount = 0;
   const allowFreeCostumeChange = Boolean(params.allowFreeCostumeChange);
+  const isMotionCopy = Boolean(params.isMotionCopy);
 
   const normalizedScenes = params.scenes.map((sc) => ({
     ...sc,
@@ -439,8 +535,7 @@ export function auditAndNormalizeBlueprintServer<
   }));
 
   const hasLockedCharacterRefs =
-    params.characterRefsMeta.some((c) => Boolean(c.syncProfile?.costume?.trim() || c.description?.trim())) ||
-    Boolean(params.lockedCostumeBible?.trim());
+    params.characterRefsMeta.length > 0 || Boolean(params.lockedCostumeBible?.trim());
 
   if (!allowFreeCostumeChange && hasLockedCharacterRefs && EXPLICIT_WARDROBE_CHANGE_REQUEST_RE.test(params.ideaOrScriptCorpus || '')) {
     const warnMsg =
@@ -576,30 +671,78 @@ export function auditAndNormalizeBlueprintServer<
           return cst ? `${c.name}: ${cst}` : '';
         })
         .filter(Boolean);
-      const canonicalSceneCostume =
+      const lockedNamesLabel = targetChars
+        .map((c) => String(c.name || '').trim())
+        .filter(Boolean)
+        .join(', ');
+      const explicitLockedCostume =
         lockedEntries.length > 0 ? lockedEntries.join(' | ') : String(params.lockedCostumeBible || '').trim();
+      const canonicalSceneCostume =
+        explicitLockedCostume ||
+        (lockedNamesLabel
+          ? `Giữ nguyên 100% trang phục gốc theo ảnh nhân vật tham chiếu trong thư viện (${lockedNamesLabel})`
+          : 'Giữ nguyên 100% trang phục gốc theo ảnh nhân vật tham chiếu trong thư viện');
+
+      // In motion_copy (or when library refs are locked), strip conflicting source-video wardrobe descriptions from prompts
+      if (isMotionCopy || params.characterRefsMeta.length > 0) {
+        const cleanedImage = stripConflictingSourceWardrobePhrases(sc.imagePrompt || '', explicitLockedCostume);
+        const cleanedVideo = stripConflictingSourceWardrobePhrases(sc.videoPrompt || '', explicitLockedCostume);
+        const cleanedAction = stripConflictingSourceWardrobePhrases(sc.actionDetail || '', explicitLockedCostume);
+        let strippedLeak = false;
+        if (cleanedImage && cleanedImage !== String(sc.imagePrompt || '').trim()) {
+          sc.imagePrompt = cleanedImage;
+          sc.visualNote = cleanedImage;
+          strippedLeak = true;
+        }
+        if (cleanedVideo && cleanedVideo !== String(sc.videoPrompt || '').trim()) {
+          sc.videoPrompt = cleanedVideo;
+          strippedLeak = true;
+        }
+        if (cleanedAction && cleanedAction !== String(sc.actionDetail || '').trim()) {
+          sc.actionDetail = cleanedAction;
+          strippedLeak = true;
+        }
+        if (strippedLeak) {
+          autoFixedCount += 1;
+          issues.push({
+            id: `motion_wardrobe_clean_${i + 1}`,
+            rule: 'costume_lock_violation',
+            severity: 'fixed',
+            sceneIndex: sc.sceneIndex,
+            message: `Scene ${String(sc.sceneIndex).padStart(2, '0')}: Đã loại bỏ mô tả quần áo từ video gốc để ưu tiên 100% trang phục gốc của nhân vật tham chiếu từ thư viện.`,
+          });
+        }
+      }
 
       if (canonicalSceneCostume) {
         const curCostume = String(sc.costume || '').trim();
         const normCur = normalizeMatch(curCostume);
-        const normLocked = normalizeMatch(canonicalSceneCostume);
+        const normLocked = normalizeMatch(explicitLockedCostume || canonicalSceneCostume);
         const lockedTokens = normLocked
           .split(/\s+/)
-          .filter((t) => t.length >= 3 && !['trang', 'phuc', 'mau', 'cua', 'nhan', 'vat', 'theo', 'anh', 'tham', 'chieu'].includes(t));
+          .filter((t) => t.length >= 3 && !['trang', 'phuc', 'mau', 'cua', 'nhan', 'vat', 'theo', 'anh', 'tham', 'chieu', 'giu', 'nguyen', 'thu', 'vien', 'goc'].includes(t));
         const matchedTokens = lockedTokens.filter((t) => normCur.includes(t));
         const tokenRatio = lockedTokens.length > 0 ? matchedTokens.length / lockedTokens.length : 1;
         const hasChangeCue = EXPLICIT_WARDROBE_CHANGE_REQUEST_RE.test(curCostume);
+        const missingLibraryRefNotice =
+          !explicitLockedCostume &&
+          curCostume.length > 0 &&
+          !normCur.includes('tham chieu') &&
+          !normCur.includes('thu vien');
 
-        if (!curCostume || hasChangeCue || (lockedTokens.length >= 2 && tokenRatio < 0.45)) {
+        if (!curCostume || hasChangeCue || missingLibraryRefNotice || (lockedTokens.length >= 2 && tokenRatio < 0.45)) {
           sc.costume = canonicalSceneCostume;
           const isMacro = isMacroOrInsertShot(`${sc.cameraAngle || ''} ${sc.imagePrompt || ''} ${sc.actionDetail || ''}`);
           if (!isMacro) {
-            const lockTag = `Trang phục cố định theo ảnh tham chiếu: ${canonicalSceneCostume}.`;
-            if (sc.imagePrompt && !normalizeMatch(sc.imagePrompt).includes(normLocked.slice(0, 24))) {
+            const lockTag = explicitLockedCostume
+              ? `Giữ nguyên 100% trang phục gốc theo nhân vật tham chiếu thư viện (${explicitLockedCostume}).`
+              : `Giữ nguyên 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu thư viện${lockedNamesLabel ? ` (${lockedNamesLabel})` : ''}.`;
+            const checkKey = explicitLockedCostume ? normLocked.slice(0, 24) : 'tham chieu thu vien';
+            if (sc.imagePrompt && !normalizeMatch(sc.imagePrompt).includes(checkKey)) {
               sc.imagePrompt = `${sc.imagePrompt.replace(/\.+$/, '')}. ${lockTag}`;
               sc.visualNote = sc.imagePrompt;
             }
-            if (sc.videoPrompt && !normalizeMatch(sc.videoPrompt).includes(normLocked.slice(0, 24))) {
+            if (sc.videoPrompt && !normalizeMatch(sc.videoPrompt).includes(checkKey)) {
               sc.videoPrompt = `${sc.videoPrompt.replace(/\.+$/, '')}. ${lockTag}`;
             }
           }
@@ -609,7 +752,7 @@ export function auditAndNormalizeBlueprintServer<
             rule: 'costume_lock_violation',
             severity: 'fixed',
             sceneIndex: sc.sceneIndex,
-            message: `Scene ${String(sc.sceneIndex).padStart(2, '0')}: Đã khóa lại đúng trang phục tham chiếu (${canonicalSceneCostume.slice(0, 80)}) do tùy chọn đổi trang phục đang TẮT.`,
+            message: `Scene ${String(sc.sceneIndex).padStart(2, '0')}: Đã khóa lại đúng trang phục gốc nhân vật tham chiếu thư viện (${canonicalSceneCostume.slice(0, 80)}).`,
           });
         }
       }

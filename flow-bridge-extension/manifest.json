@@ -1,16 +1,19 @@
 {
   "manifest_version": 3,
   "name": "Google Flow Auto-Bridge (Trung Tâm Điều Phối AI)",
-  "version": "1.4.0",
+  "version": "2.2.3",
   "description": "Cầu nối tự động tạo ảnh & video trên Google Flow (labs.google / flow.google) bằng tài khoản Chrome của bạn và gửi kết quả trực tiếp về Trung Tâm Điều Phối AI.",
   "permissions": [
     "storage",
     "alarms",
     "tabs",
     "scripting",
-    "activeTab"
+    "activeTab",
+    "webRequest",
+    "downloads"
   ],
   "host_permissions": [
+    "https://*/*",
     "https://labs.google/*",
     "https://*.labs.google/*",
     "https://labs.google.com/*",
@@ -23,6 +26,10 @@
     "https://*.googleusercontent.com/*",
     "https://*.googleapis.com/*",
     "https://storage.googleapis.com/*",
+    "https://*.googlevideo.com/*",
+    "https://*.gvt1.com/*",
+    "https://*.google.com/*",
+    "https://*.gstatic.com/*",
     "http://localhost/*",
     "http://127.0.0.1/*",
     "https://*.run.app/*"

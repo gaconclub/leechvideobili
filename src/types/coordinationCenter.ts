@@ -65,7 +65,11 @@ export interface CoordinationSceneSpec {
   costume: string;
   cameraAngle: string;
   cameraMovement: string;
+  cameraEquipment?: string;
   lighting: string;
+  shotStyle?: string;
+  continuityNote?: string;
+  sceneSummary?: string;
   vfxNotes: string;
   videoTimeline: string;
   imagePrompt: string;
