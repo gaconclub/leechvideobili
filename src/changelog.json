@@ -1,21 +1,10 @@
 [
   {
-    "version": "1.0.45",
+    "version": "1.0.46",
     "date": "08/12/2026",
-    "title": "Đồng bộ 28 bản cập nhật từ gaconclub/leechvideonew (Flow Bridge, Dịch/Thuyết minh hàng loạt, Ollama & Gemini 3.1/4)",
+    "title": "Create pull-from-leechvideobili.yml",
     "changes": [
-      "Việt hóa / thuyết minh video hàng loạt (Batch Localization + VieNeu v3turbo + ASR/OCR cục bộ)",
-      "Hỗ trợ AI offline qua Ollama và giải mã/xuất video tăng tốc phần cứng FFmpeg",
-      "Nâng cấp Google Flow Bridge Extension (Story Mode tổng hợp) và đồng bộ khóa trang phục nhân vật từ thư viện",
-      "Nâng cấp mô hình Gemini mặc định (gemini-3.1-flash-lite / gemini-4-carbon), xử lý quota và tăng độ ổn định mạng"
-    ]
-  },
-  {
-    "version": "1.0.44",
-    "date": "29/11/2026",
-    "title": "feat(extension): update Flow Bridge to v1.4.0",
-    "changes": [
-      "feat(extension): update Flow Bridge to v1.4.0"
+      "Create pull-from-leechvideobili.yml"
     ]
   },
   {

@@ -246,7 +246,7 @@ export function resetLocalAiCache(): void {
   cachedPyInspect = null;
 }
 
-export async function resolveLocalAiPython(forceRefresh = false): Promise<{
+async function resolveLocalAiPython(forceRefresh = false): Promise<{
   py: PythonCandidate | null;
   pythonVersion?: string;
   fasterWhisperInstalled: boolean;
