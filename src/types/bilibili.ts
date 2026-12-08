@@ -137,7 +137,7 @@ export const BATCH_DUB_LANGUAGES: { code: BatchDubLanguage; label: string; short
 
 export const DEFAULT_BATCH_LOCALIZATION: BatchLocalizationConfig = {
   enabled: false,
-  aiBrainMode: 'gemini',
+  aiBrainMode: 'hybrid',
   localOllamaUrl: 'http://127.0.0.1:11434',
   localOllamaModel: 'qwen2.5:3b',
   localWhisperModel: 'small',
@@ -151,7 +151,7 @@ export const DEFAULT_BATCH_LOCALIZATION: BatchLocalizationConfig = {
   aspectFitMode: 'blur_pad',
   targetLanguage: 'vi',
   translationStyle: 'natural_drama',
-  voiceEngine: 'gemini',
+  voiceEngine: 'vieneu',
   voiceName: 'Kore',
   vieneuVoiceId: '',
   voiceStylePrompt: '',

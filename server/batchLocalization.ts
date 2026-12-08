@@ -19,6 +19,7 @@ import {
   detectLocalAiStatus,
   detectSubtitleBoxOffline,
   normalizeOllamaUrl,
+  resolveLocalAiPython,
   runLocalAudioFirstOcrPipeline,
 } from './localAi';
 import {
@@ -204,14 +205,20 @@ export function normalizeBatchLocalizationConfig(
   const subtitleFontSizePercent = Number(Math.min(9.0, Math.max(2.5, rawPercent)).toFixed(1));
 
   const voiceEngine: BatchVoiceEngine =
-    raw?.voiceEngine === 'vieneu' ? 'vieneu' : 'gemini';
+    raw?.voiceEngine === 'vieneu'
+      ? 'vieneu'
+      : raw?.voiceEngine === 'gemini'
+      ? 'gemini'
+      : targetLanguage === 'vi'
+      ? 'vieneu'
+      : 'gemini';
 
   const validBrainModes: BatchAiBrainMode[] = ['gemini', 'hybrid', 'local'];
   const aiBrainMode: BatchAiBrainMode = validBrainModes.includes(
     raw?.aiBrainMode as BatchAiBrainMode
   )
     ? (raw!.aiBrainMode as BatchAiBrainMode)
-    : 'gemini';
+    : 'hybrid';
 
   const validWhisperModels: LocalWhisperModel[] = ['small', 'base', 'medium'];
   const localWhisperModel: LocalWhisperModel = validWhisperModels.includes(
@@ -541,7 +548,7 @@ async function detectChineseSubtitleRegion(
 
     const result = await runGeminiWithModelFallback<any>({
       models: ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
-      rounds: 2,
+      rounds: 1,
       baseBackoffMs: 1200,
       distributeKeys: true,
       label: 'batch-sub-detect',
@@ -776,7 +783,7 @@ async function repairUntranslatedSegmentsWithGemini(params: {
   const styleRule = STYLE_INSTRUCTIONS[config.translationStyle];
   onNotice?.(`Phát hiện ${missed.length} câu sót dịch, đang tự động dịch bù...`);
 
-  const BATCH_SIZE = 20;
+  const BATCH_SIZE = 45;
   for (let i = 0; i < missed.length; i += BATCH_SIZE) {
     const batch = missed.slice(i, i + BATCH_SIZE);
     const payload = batch.map((seg, idx) => ({
@@ -1058,7 +1065,7 @@ function mergeCompactDialogueSegmentsForTts(
     const clean = seg.translatedText.replace(/\s+/g, ' ').trim();
     if (!clean) continue;
     const prevGroup = rawGroups[rawGroups.length - 1];
-    if (prevGroup && prevGroup.length < 3) {
+    if (prevGroup && prevGroup.length < 4) {
       const lastSeg = prevGroup[prevGroup.length - 1];
       const firstSeg = prevGroup[0];
       const gap = seg.startSec - lastSeg.endSec;
@@ -1070,7 +1077,7 @@ function mergeCompactDialogueSegmentsForTts(
         seg.speakerGender === 'neutral' ||
         firstSeg.speakerGender === 'neutral';
 
-      if (compatibleSpeaker && gap <= 0.34 && combinedSpan <= 9.2 && combinedChars <= 185) {
+      if (compatibleSpeaker && gap <= 0.42 && combinedSpan <= 10.5 && combinedChars <= 210) {
         prevGroup.push(seg);
         continue;
       }
@@ -1602,14 +1609,15 @@ export async function applyBatchLocalizationToVideo(params: {
   const safeW = Math.max(2, Math.floor(media.width / 2) * 2);
   const safeH = Math.max(2, Math.floor(media.height / 2) * 2);
 
-  // 1. Resolve Chinese subtitle removal box — always measure per-video subtitle height automatically
+  // 1. Resolve Chinese subtitle removal box — prefer RapidOCR offline (0 Gemini quota) whenever available
   let removedBox: DetectedSubtitleBox | null = null;
   if (config.removeChineseSub && config.subRemoveMode !== 'none') {
     const compactFallbackH = 10;
+    const pyInfo = await resolveLocalAiPython(false);
     const detected =
-      config.aiBrainMode === 'local'
+      config.aiBrainMode === 'local' || pyInfo.rapidOcrInstalled
         ? await (async () => {
-            onProgress?.(84, 'RapidOCR (Offline) đang đo vị trí & chiều cao sub trên từng video...');
+            onProgress?.(84, 'RapidOCR (Offline) đang đo vị trí & chiều cao sub (tiết kiệm quota AI)...');
             return detectSubtitleBoxOffline({
               videoPath: inputVideoPath,
               durationSec: media.durationSec,
@@ -1653,8 +1661,8 @@ export async function applyBatchLocalizationToVideo(params: {
     const out: LocalizedDialogueSegment[] = [];
     if (!media.hasAudio) return out;
     onProgress?.(86, `Gemini AI đang nhận dạng lời thoại & dịch ngữ cảnh (${langMeta.nameVi})...`);
-    // Compact 210s (3.5 min) 16kHz mono 24k MP3 chunks: cuts 3-min videos down to 1 single request!
-    const CHUNK_SEC = 210;
+    // 420s (7 min) 16kHz mono 24k MP3 chunks: ~1.26 MB raw -> virtually all <7m videos cost 1 single Gemini call!
+    const CHUNK_SEC = 420;
     const totalChunks = Math.max(1, Math.ceil(media.durationSec / CHUNK_SEC));
 
     for (let c = 0; c < totalChunks; c += 1) {
@@ -2029,7 +2037,7 @@ export async function applyBatchLocalizationToVideo(params: {
       }
 
       // Automatic VieNeu-TTS safety net for Vietnamese whenever Gemini TTS fails or exhausts 429 quota (if installed)
-      if (failedUnits.length > 0 && config.targetLanguage === 'vi' && (config.aiBrainMode === 'hybrid' || hitHardQuota429)) {
+      if (failedUnits.length > 0 && config.targetLanguage === 'vi') {
         const offlineCheck = await detectOfflineTtsEngine();
         if (offlineCheck.available) {
           onProgress?.(

@@ -17,6 +17,7 @@ import {
   Cpu,
   Cloud,
   ShieldCheck,
+  Zap,
 } from 'lucide-react';
 import {
   BATCH_DUB_LANGUAGES,
@@ -600,6 +601,91 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
             <span className="ios-slider" />
           </label>
         </div>
+
+        {/* Option 1 Quota Saver Bar */}
+        {(() => {
+          const isQuotaSaverActive =
+            draft.targetLanguage === 'vi' &&
+            draft.voiceEngine === 'vieneu' &&
+            draft.aiBrainMode !== 'local';
+          return (
+            <div
+              className={`rounded-xl border px-4 py-3 space-y-2 transition ${
+                isQuotaSaverActive
+                  ? 'bg-emerald-500/10 border-emerald-500/35'
+                  : 'bg-amber-500/10 border-amber-500/30'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Zap
+                    className={`w-4 h-4 shrink-0 ${
+                      isQuotaSaverActive
+                        ? 'text-emerald-600 dark:text-emerald-300'
+                        : 'text-amber-600 dark:text-amber-300'
+                    }`}
+                  />
+                  <span className="text-xs font-bold text-slate-900 dark:text-white">
+                    {isQuotaSaverActive
+                      ? 'Chế độ Siêu tiết kiệm Gemini (~1 lượt/video · Tiết kiệm ~95%)'
+                      : 'Gợi ý tối ưu: Tiết kiệm ~95% lượt Gemini (còn ~1 lượt/video)'}
+                  </span>
+                </div>
+
+                {!isQuotaSaverActive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopPreviewAudio();
+                      setPreviewError('');
+                      setDraft((prev) => ({
+                        ...prev,
+                        aiBrainMode: 'hybrid',
+                        targetLanguage: 'vi',
+                        voiceEngine: 'vieneu',
+                      }));
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Bật tối ưu ngay</span>
+                  </button>
+                )}
+              </div>
+
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                Gemini AI chỉ nghe &amp; dịch ngữ cảnh 1 lượt cho video dưới 7 phút; giọng đọc tiếng Việt chuyển sang{' '}
+                <strong className="text-slate-800 dark:text-slate-100">VieNeu-TTS Offline</strong> (0 lượt API)
+                {localAiStatus?.rapidOcrInstalled
+                  ? ' và RapidOCR tự quét khung phụ đề miễn phí.'
+                  : '.'}
+              </p>
+
+              {!vieneuLoading && !vieneuAvailable && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={vieneuInstalling}
+                    onClick={handleInstallVieNeu}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {vieneuInstalling ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Download className="w-3 h-3" />
+                    )}
+                    <span>
+                      {vieneuInstalling ? 'Đang cài VieNeu-TTS...' : 'Cài VieNeu-TTS Offline (0 lượt API)'}
+                    </span>
+                  </button>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Cần cài 1 lần trên máy chủ để đọc giọng tiếng Việt offline.
+                  </span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Section 1: Aspect Ratio + Chinese Hardsub Removal + Live Preview */}
         <div className="rounded-xl bg-slate-50/70 dark:bg-[#0c1021]/70 border border-slate-200 dark:border-slate-400/20 p-4 space-y-4">
@@ -1370,6 +1456,25 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   className={fieldClass}
                 />
               </div>
+
+              {draft.targetLanguage === 'vi' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                  <span>
+                    Giọng Gemini TTS tốn ~40–60 lượt API/video nên rất nhanh hết quota. Nên dùng VieNeu-TTS để giữ ~1 lượt Gemini/video.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopPreviewAudio();
+                      setPreviewError('');
+                      setDraft((prev) => ({ ...prev, voiceEngine: 'vieneu' }));
+                    }}
+                    className="font-bold underline cursor-pointer whitespace-nowrap"
+                  >
+                    Đổi sang VieNeu-TTS
+                  </button>
+                </div>
+              )}
             </>
           )}
 

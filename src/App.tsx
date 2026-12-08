@@ -207,7 +207,23 @@ export default function App() {
     try {
       const raw = localStorage.getItem('bilibatch_localization_config');
       if (!raw) return DEFAULT_BATCH_LOCALIZATION;
-      return { ...DEFAULT_BATCH_LOCALIZATION, ...JSON.parse(raw) };
+      const merged: BatchLocalizationConfig = { ...DEFAULT_BATCH_LOCALIZATION, ...JSON.parse(raw) };
+      if (!localStorage.getItem('bilibatch_loc_quota_opt_v1')) {
+        let changed = false;
+        if (merged.targetLanguage === 'vi' && merged.voiceEngine === 'gemini') {
+          merged.voiceEngine = 'vieneu';
+          changed = true;
+        }
+        if (merged.aiBrainMode === 'gemini') {
+          merged.aiBrainMode = 'hybrid';
+          changed = true;
+        }
+        if (changed) {
+          localStorage.setItem('bilibatch_localization_config', JSON.stringify(merged));
+        }
+        localStorage.setItem('bilibatch_loc_quota_opt_v1', '1');
+      }
+      return merged;
     } catch {
       return DEFAULT_BATCH_LOCALIZATION;
     }
