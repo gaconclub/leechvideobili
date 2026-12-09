@@ -1284,6 +1284,9 @@ export function isMuseProxyOrNetworkError(err: any): boolean {
     raw.includes('econn') ||
     raw.includes('etimedout') ||
     raw.includes('页面加载超时') ||
+    raw.includes('参考图上传未确认') ||
+    raw.includes('ảnh tham chiếu chưa xác nhận') ||
+    raw.includes('未能取回生成结果') ||
     raw.includes('quá thời gian chờ khung nhập') ||
     raw.includes('mạng/proxy') ||
     raw.includes('/api/session 网络请求失败') ||
@@ -1675,7 +1678,8 @@ export async function generateVideoBufferViaMuse2Api(params: {
   if (currentProxyState.proxy) {
     triedProxyIds.add(currentProxyState.proxy.id);
   }
-  const canRotateProxy = getMuseProxyBindingConfig().mode === 'auto_non_vn';
+  const bindingMode = getMuseProxyBindingConfig().mode;
+  const canRotateProxy = bindingMode === 'auto_non_vn' || bindingMode === 'selected';
 
   const runWithProxySuccessMark = async (ultraCleanRetry: boolean, accId?: string) => {
     const res = await runVideoAttempt(ultraCleanRetry, accId);
@@ -1690,20 +1694,21 @@ export async function generateVideoBufferViaMuse2Api(params: {
   } catch (err: any) {
     let activeErr = err;
 
-    // 1) If current proxy itself timed out or was blocked 403 by region, rotate up to 2 fresh non-VN proxies first
+    // 1) If current proxy timed out, stalled uploading reference image, or was blocked 403 by region, rotate to fresh non-VN proxies
     if (
       canRotateProxy &&
       currentProxyState.proxy &&
       (isMuseVideoRegionOrAccountBlockedError(activeErr) || isMuseProxyOrNetworkError(activeErr))
     ) {
       markProxyMuseResult(currentProxyState.proxy.id, false, String(activeErr?.message || activeErr));
-      for (let pTry = 0; pTry < 2; pTry += 1) {
+      const maxProxyRotations = bindingMode === 'auto_non_vn' ? 2 : 1;
+      for (let pTry = 0; pTry < maxProxyRotations; pTry += 1) {
         const nextProxyState = await ensureMuseProxyForOperation('video', triedProxyIds);
         if (!nextProxyState.proxy) break;
         currentProxyState = nextProxyState;
         triedProxyIds.add(nextProxyState.proxy.id);
         console.warn(
-          `[Muse2API Video] Đổi sang proxy ${nextProxyState.proxy.countryCode} (${nextProxyState.proxyUrl}) để vượt lỗi vùng/mạng và thử tạo lại video...`
+          `[Muse2API Video] Proxy trước (${Array.from(triedProxyIds)[0]}) lỗi hoặc quá chậm — tự động chuyển sang proxy ${nextProxyState.proxy.countryCode} (${nextProxyState.proxyUrl}) để thử lại...`
         );
         try {
           return await runWithProxySuccessMark(false, initialAccountId);
