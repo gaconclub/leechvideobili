@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.50",
+    "version": "1.0.51",
     "date": "09/12/2026",
-    "title": "fix(engine): handle concurrent proxy switches and improve error retry logic",
+    "title": "fix(muse2api): improve proxy handling and reliability for image generation",
     "changes": [
-      "fix(engine): handle concurrent proxy switches and improve error retry logic"
+      "fix(muse2api): improve proxy handling and reliability for image generation"
     ]
   },
   {

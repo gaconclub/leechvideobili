@@ -446,7 +446,8 @@ class MuseEngine:
                     })()""")
                     if ready:
                         break
-                self._wait_ws_ready(self.page, timeout=18.0)
+            is_proxied = bool((getattr(self.cfg, "proxy_url", "") or "").strip())
+            self._wait_ws_ready(self.page, timeout=(22.0 if is_proxied else 15.0))
         except Exception:
             pass
 
@@ -725,7 +726,45 @@ class MuseEngine:
         "return JSON.stringify({v:ta?ta.value:'',btn:b?(b.disabled?2:1):0});})()"
     )
 
+    def _confirm_prompt_submitted(self, base_user_cnt: int, base_path: str, wait_sec: float = 4.0) -> str:
+        """确认消息确实已提交到 muse.ai 会话（用户气泡增加 / 输入框清空 / 出现停止按钮 / URL 跳转）。"""
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            try:
+                raw = self.page.js(
+                    "(function(){"
+                    "var ta=document.querySelector('textarea');"
+                    "var bs=[].slice.call(document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'));"
+                    "var u=0;for(var i=0;i<bs.length;i++){if(/chat-user-bubble/.test(bs[i].className||''))u++;}"
+                    "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
+                    "||document.querySelector('button[aria-label*=\"Stop\" i]')"
+                    "||document.querySelector('button[aria-label*=\"停止\"]'));"
+                    "return JSON.stringify({u:u,val:(ta?ta.value:'').trim().length,stop:stop,path:window.location.pathname||''});"
+                    "})()"
+                )
+                if raw:
+                    st = json.loads(raw)
+                    if st.get("u", 0) > base_user_cnt:
+                        return "user-bubble"
+                    if st.get("stop"):
+                        return "stop-button"
+                    if base_path and st.get("path") and st.get("path") != base_path:
+                        return "thread-nav"
+                    if st.get("val", 0) == 0:
+                        return "cleared"
+            except Exception:
+                pass
+            time.sleep(0.15)
+        return ""
+
     def _send(self, prompt: str):
+        is_proxied = bool((getattr(self.cfg, "proxy_url", "") or "").strip())
+        base_user_cnt = self._user_count()
+        try:
+            base_path = self.page.js("window.location.pathname || ''") or ""
+        except Exception:
+            base_path = ""
+
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
         try:
             self.page.js("""(function(){
@@ -754,7 +793,6 @@ class MuseEngine:
         time.sleep(0.1)
 
         # 触发 React 18 原型 setter 以及 input/change 事件以同步发送按钮状态
-        # （对于 DeepSeek/Codex 等 100KB+ 超长上下文，直接走原型 setter 仅需 <1s，避免 Input.insertText 逐字注入卡死）
         _SETTER_JS = (
             "(function(t){var ta=document.querySelector('textarea');"
             "if(!ta) return 0;"
@@ -769,44 +807,94 @@ class MuseEngine:
             self.page.send("Input.insertText", {"text": prompt})
             self.page.js(_SETTER_JS % json.dumps(prompt))
 
-        # 等待发送按钮就绪并点击
-        clicked = "no-button"
-        t_deadline = time.time() + 3.0
-        while time.time() < t_deadline:
-            res = self.page.js(
-                "(function(){var b=[...document.querySelectorAll('button,[role=button]')]"
-                ".filter(function(x){return x.offsetParent!==null;})"
-                ".find(function(x){return /发送|send/i.test(x.getAttribute('aria-label')||'')"
-                "||/发送|send/i.test(x.getAttribute('data-testid')||'')"
-                "||/send/i.test(x.innerText||'');});"
-                "if(!b)return 'no-button';"
-                "if(b.disabled)return 'disabled';"
-                "b.click();return 'clicked';})()")
-            if res == "clicked":
-                clicked = "clicked"
-                break
-            time.sleep(0.08)
+        _FIND_SEND_BTN_JS = """(function(){
+            var ta = document.querySelector('textarea');
+            var scope = (ta && ta.closest('form')) || null;
+            if (!scope && ta) {
+                var p = ta.parentElement;
+                for (var d = 0; d < 6 && p; d++) {
+                    if (p.querySelector && !p.querySelector('div[class*="hatch-chat-groupable-bubble"]')) scope = p;
+                    p = p.parentElement;
+                }
+            }
+            var root = scope || document;
+            var btns = Array.from(root.querySelectorAll('button,[role="button"]')).filter(function(x){
+                return x.offsetParent !== null;
+            });
+            var b = btns.find(function(x){
+                return /发送|send/i.test(x.getAttribute('aria-label')||'')
+                    || /发送|send/i.test(x.getAttribute('data-testid')||'')
+                    || /^\\s*send\\s*$/i.test(x.innerText||'');
+            }) || null;
+            if (!b && root !== document) {
+                b = Array.from(document.querySelectorAll('button,[role="button"]')).filter(function(x){
+                    return x.offsetParent !== null;
+                }).find(function(x){
+                    return /发送|send/i.test(x.getAttribute('aria-label')||'')
+                        || /发送|send/i.test(x.getAttribute('data-testid')||'');
+                }) || null;
+            }
+            if (!b) return JSON.stringify({state:'no-button'});
+            var disabled = !!b.disabled || b.getAttribute('aria-disabled') === 'true';
+            if (disabled) return JSON.stringify({state:'disabled'});
+            var r = b.getBoundingClientRect();
+            b.click();
+            return JSON.stringify({state:'clicked', x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2)});
+        })()"""
 
-        if clicked != "clicked":
-            # 兜底：Ctrl+Enter 或普通 Enter
-            for combo in ({"modifiers": 1}, {}):
-                for t in ("keyDown", "char", "keyUp"):
-                    params = {"type": t, "key": "Enter", "code": "Enter",
-                              "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
-                              "modifiers": combo.get("modifiers", 0)}
-                    if t == "char":
-                        params["text"] = "\r"
-                        params["unmodifiedText"] = "\r"
-                    self.page.send("Input.dispatchKeyEvent", params)
-                time.sleep(1.0)
-                try:
-                    if self.page.js("!(document.querySelector('textarea')||{value:''}).value"):
-                        clicked = "enter-sent"
-                        break
-                except Exception:
-                    pass
-        time.sleep(0.3)
-        return clicked
+        # 2. 等待发送按钮就绪并点击（代理环境下放宽等待时间至 12s）
+        btn_info = {}
+        t_deadline = time.time() + (12.0 if is_proxied else 6.0)
+        while time.time() < t_deadline:
+            try:
+                raw = self.page.js(_FIND_SEND_BTN_JS)
+                btn_info = json.loads(raw) if raw else {}
+                if btn_info.get("state") == "clicked":
+                    break
+            except Exception:
+                pass
+            time.sleep(0.12)
+
+        confirm_wait = 6.5 if is_proxied else 4.0
+        if btn_info.get("state") == "clicked":
+            confirm = self._confirm_prompt_submitted(base_user_cnt, base_path, wait_sec=confirm_wait)
+            if confirm:
+                log.info("Đã gửi prompt lên muse.ai (button-click:%s, len=%d)", confirm, len(prompt))
+                return "clicked"
+            # JS b.click() 未触发真实提交 -> 用 CDP 真实鼠标点击按钮坐标重试
+            if btn_info.get("x") and btn_info.get("y"):
+                for t in ("mousePressed", "mouseReleased"):
+                    self.page.send("Input.dispatchMouseEvent", {
+                        "type": t, "x": btn_info["x"], "y": btn_info["y"],
+                        "button": "left", "clickCount": 1
+                    })
+                confirm = self._confirm_prompt_submitted(base_user_cnt, base_path, wait_sec=3.5)
+                if confirm:
+                    log.info("Đã gửi prompt lên muse.ai (cdp-click:%s, len=%d)", confirm, len(prompt))
+                    return "clicked"
+
+        # 3. 兜底：Ctrl+Enter 或普通 Enter，并严格验证消息确实进入会话
+        for combo in ({"modifiers": 1}, {}):
+            try:
+                self.page.js("var t=document.querySelector('textarea');if(t)t.focus();")
+            except Exception:
+                pass
+            for t in ("keyDown", "char", "keyUp"):
+                params = {"type": t, "key": "Enter", "code": "Enter",
+                          "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
+                          "modifiers": combo.get("modifiers", 0)}
+                if t == "char":
+                    params["text"] = "\r"
+                    params["unmodifiedText"] = "\r"
+                self.page.send("Input.dispatchKeyEvent", params)
+            confirm = self._confirm_prompt_submitted(base_user_cnt, base_path, wait_sec=3.0)
+            if confirm:
+                log.info("Đã gửi prompt lên muse.ai (enter:%s, len=%d)", confirm, len(prompt))
+                return "enter-sent"
+
+        self._debug_dump("send-fail")
+        log.warning("Gửi prompt lên muse.ai chưa được xác nhận (btn_state=%s, len=%d)", btn_info.get("state"), len(prompt))
+        return "unconfirmed"
 
     # ---------------- 等待生成 ----------------
     def _last_attachment(self) -> dict | None:
@@ -1660,7 +1748,7 @@ class MuseEngine:
         baseline_src = base.get("src") or ""
         base_agent_cnt = self._agent_count()
         if self._send(prompt) not in ("clicked", "enter-sent"):
-            raise MuseGenerationError("提示词发送未确认，已停止生成")
+            raise MuseGenerationError("Không thể gửi lệnh lên muse.ai (nút Gửi không phản hồi hoặc chưa kết nối WebSocket)")
         att = self._wait_attachment(
             baseline_src, timeout, expect, on_progress=on_progress,
             base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),

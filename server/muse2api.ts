@@ -181,8 +181,14 @@ export async function ensureMuseProxyForOperation(
   }
 
   // When scope is 'video_and_auth', only enforce proxy for video & login/session operations;
-  // for image/chat we don't needlessly route through public proxies unless configured 'always'.
+  // clear any stale video proxy before image/chat so scene keyframes are never throttled by a slow proxy.
   if (binding.applyScope === 'video_and_auth' && (operation === 'image' || operation === 'chat')) {
+    if (lastAppliedMuseProxyUrl === null) {
+      await fetchMuseServerProxyState().catch(() => null);
+    }
+    if (lastAppliedMuseProxyUrl) {
+      await applyProxyToMuse2ApiServer('').catch(() => {});
+    }
     return { applied: false, proxy: null, proxyUrl: '' };
   }
 
@@ -1283,9 +1289,13 @@ export function isMuseProxyOrNetworkError(err: any): boolean {
     raw.includes('err_tunnel') ||
     raw.includes('econn') ||
     raw.includes('etimedout') ||
+    raw.includes('fetch failed') ||
     raw.includes('页面加载超时') ||
     raw.includes('参考图上传未确认') ||
     raw.includes('ảnh tham chiếu chưa xác nhận') ||
+    raw.includes('提示词发送未确认') ||
+    raw.includes('không thể gửi lệnh lên muse.ai') ||
+    raw.includes('chưa xác nhận gửi') ||
     raw.includes('未能取回生成结果') ||
     raw.includes('quá thời gian chờ khung nhập') ||
     raw.includes('mạng/proxy') ||
@@ -1438,7 +1448,11 @@ export async function generateImageViaMuse2Api(params: {
   timeoutSec?: number;
   isSceneKeyframe?: boolean;
 }): Promise<{ dataUrl: string; model: string; taskId?: string; accountUsed?: string }> {
-  await ensureMuseProxyForOperation('image');
+  const triedProxyIds = new Set<string>();
+  let currentProxyState = await ensureMuseProxyForOperation('image', triedProxyIds);
+  if (currentProxyState.proxy) {
+    triedProxyIds.add(currentProxyState.proxy.id);
+  }
   const cfg = resolveMuse2ApiConfig();
   const effectiveTimeout = Math.max(90, params.timeoutSec || cfg.imageTimeoutSec);
   const cleanAcc = params.accountId && params.accountId !== 'auto' ? params.accountId.trim() : '';
@@ -1469,6 +1483,10 @@ export async function generateImageViaMuse2Api(params: {
         : '直接出图，不要回复文字。Full-bleed cinematic frame, preserve exact reference face, body shape and outfit, zero text overlay.'
       : effectiveExtra;
 
+    console.log(
+      `[Muse2API Image] Gửi lệnh tạo ảnh${params.isSceneKeyframe ? ' phân cảnh' : ''} tới ${cfg.baseUrl}/v1/images/tasks (refs=${combinedRefs.length}${currentProxyState.proxyUrl ? `, proxy=${currentProxyState.proxyUrl}` : ', direct'})...`
+    );
+
     const created = await createMuseTaskWithQueueWait<{ id: string; status: string }>(
       '/v1/images/tasks',
       {
@@ -1487,6 +1505,7 @@ export async function generateImageViaMuse2Api(params: {
     if (!created?.id) {
       throw new Error('Muse2API không trả về mã tác vụ tạo ảnh.');
     }
+    console.log(`[Muse2API Image] Đã tiếp nhận task ảnh ${created.id} (${created.status || 'queued'}).`);
 
     const deadline = Date.now() + (effectiveTimeout + 30) * 1000;
     let taskResult: any = created;
@@ -1528,6 +1547,9 @@ export async function generateImageViaMuse2Api(params: {
     }
     const mime = dl.headers.get('content-type') || 'image/webp';
     const buf = Buffer.from(await dl.arrayBuffer());
+    if (currentProxyState.proxy) {
+      markProxyMuseResult(currentProxyState.proxy.id, true);
+    }
     return {
       dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
       model: 'muse-image',
@@ -1539,6 +1561,27 @@ export async function generateImageViaMuse2Api(params: {
   try {
     return await runImageAttempt(false);
   } catch (err: any) {
+    if (
+      currentProxyState.proxy &&
+      (isMuseProxyOrNetworkError(err) || isMuseVideoRegionOrAccountBlockedError(err))
+    ) {
+      markProxyMuseResult(currentProxyState.proxy.id, false, String(err?.message || err));
+      const binding = getMuseProxyBindingConfig();
+      if (binding.applyScope === 'always' && (binding.mode === 'auto_non_vn' || binding.mode === 'selected')) {
+        const nextProxyState = await ensureMuseProxyForOperation('image', triedProxyIds);
+        if (nextProxyState.proxy) {
+          currentProxyState = nextProxyState;
+          triedProxyIds.add(nextProxyState.proxy.id);
+          console.warn(`[Muse2API Image] Proxy trước bị lỗi — thử lại qua proxy ${nextProxyState.proxyUrl}...`);
+          return await runImageAttempt(false);
+        }
+      }
+      // If proxy stalled image creation, fall back to direct connection for image
+      await applyProxyToMuse2ApiServer('').catch(() => {});
+      currentProxyState = { applied: false, proxy: null, proxyUrl: '' };
+      console.warn('[Muse2API Image] Proxy nghẽn khi tạo ảnh — tự động chuyển về kết nối trực tiếp để thử lại...');
+      return await runImageAttempt(false);
+    }
     if (isMuseTextOnlyMediaError(err)) {
       console.warn('[Muse2API] Image agent returned text instead of media — auto-retrying with ultra-clean direct visual prompt...');
       return await runImageAttempt(true);
@@ -1579,6 +1622,10 @@ export async function generateVideoBufferViaMuse2Api(params: {
       : params.extra?.trim() || undefined;
     const targetAcc = overrideAccountId !== undefined ? overrideAccountId : cleanAcc;
 
+    console.log(
+      `[Muse2API Video] Gửi lệnh tạo video tới ${cfg.baseUrl}/v1/videos (dur=${clampedDur}s, refs=${attemptRefs.length})...`
+    );
+
     const created = await createMuseTaskWithQueueWait<{ id: string; status: string }>(
       '/v1/videos',
       {
@@ -1597,6 +1644,7 @@ export async function generateVideoBufferViaMuse2Api(params: {
     if (!created?.id) {
       throw new Error('Muse2API không trả về mã tác vụ tạo video.');
     }
+    console.log(`[Muse2API Video] Đã tiếp nhận task video ${created.id} (${created.status || 'queued'}).`);
 
     const deadline = Date.now() + (effectiveTimeout + 45) * 1000;
     let taskState: any = created;
