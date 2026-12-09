@@ -13,3 +13,4 @@ muse2api/data/
 .update-backup/
 cookies*.txt
 .venv*/
+data/

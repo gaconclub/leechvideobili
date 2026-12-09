@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.48",
+    "date": "09/12/2026",
+    "title": "fix: prune invalid gemini pool accounts and ignore data directory",
+    "changes": [
+      "fix: prune invalid gemini pool accounts and ignore data directory"
+    ]
+  },
+  {
     "version": "1.0.47",
     "date": "08/12/2026",
     "title": "feat: add custom logo support for batch processing",
