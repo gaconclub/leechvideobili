@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import base64
 import mimetypes
-import urllib.parse
 import urllib.request
 import json
 import logging
@@ -51,7 +50,6 @@ class MuseEngine:
         self._active_contexts: set[str] = set()
         self._contexts_lock = threading.Lock()
         self._last_http_renew: dict[str, float] = {}
-        self._active_proxy_url: str = ""
         self._log = None
         os.makedirs(cfg.profile_dir, exist_ok=True)
 
@@ -86,50 +84,14 @@ class MuseEngine:
     def current_context_id(self, val: str | None):
         self._ensure_local().current_context_id = val
 
-    @property
-    def current_proxy_url(self) -> str:
-        return getattr(self._ensure_local(), "current_proxy_url", "") or ""
-
-    @current_proxy_url.setter
-    def current_proxy_url(self, val: str):
-        self._ensure_local().current_proxy_url = (val or "").strip()
-
-    @staticmethod
-    def _strip_proxy_credentials(proxy_url: str) -> str:
-        clean = (proxy_url or "").strip()
-        if not clean:
-            return ""
-        try:
-            parts = urllib.parse.urlsplit(clean)
-            if parts.scheme and parts.hostname:
-                host = parts.hostname
-                if ":" in host and not host.startswith("["):
-                    host = f"[{host}]"
-                port = f":{parts.port}" if parts.port else ""
-                return f"{parts.scheme.lower()}://{host}{port}"
-        except Exception:
-            pass
-        return re.sub(r"://[^/@]+@", "://", clean)
-
-    @staticmethod
-    def _mask_proxy(proxy_url: str) -> str:
-        clean = (proxy_url or "").strip()
-        if not clean:
-            return ""
-        return re.sub(r"://([^:@/]+):([^@/]+)@", r"://\1:***@", clean)
-
     # ---------------- 浏览器生命周期 ----------------
     def _debug_url(self):
         return f"http://127.0.0.1:{self.cfg.cdp_port}/json/version"
 
     def start(self):
         with self._start_lock:
-            desired_proxy = (getattr(self.cfg, "proxy_url", "") or "").strip()
             if self.proc and self.proc.poll() is None and self.browser:
-                if desired_proxy == getattr(self, "_active_proxy_url", ""):
-                    return
-                log.info("检测到代理配置变更，正在重启 Chromium 浏览器应用新代理...")
-                self.stop()
+                return
 
             env = dict(os.environ)
             env.setdefault("HOME", self.cfg.home_dir)
@@ -146,24 +108,13 @@ class MuseEngine:
                 f"--user-data-dir={self.cfg.profile_dir}",
                 "about:blank",
             ]
-            if desired_proxy:
-                args.insert(-1, f"--proxy-server={desired_proxy}")
-                args.insert(-1, "--proxy-bypass-list=127.0.0.1,localhost")
 
-            cdp_proxy_marker = os.path.join(self.cfg.data_dir, ".cdp_proxy")
-            # 仅当无活动代理或历史记录代理一致时，才复用已有健康 CDP
             if not self.proc:
                 try:
-                    prev_proxy = ""
-                    if os.path.isfile(cdp_proxy_marker):
-                        with open(cdp_proxy_marker, encoding="utf-8") as mf:
-                            prev_proxy = mf.read().strip()
-                    if prev_proxy == desired_proxy:
-                        v = http_json(self._debug_url(), timeout=1)
-                        if v and "webSocketDebuggerUrl" in v:
-                            self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
-                            self._active_proxy_url = desired_proxy
-                            return
+                    v = http_json(self._debug_url(), timeout=1)
+                    if v and "webSocketDebuggerUrl" in v:
+                        self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                        return
                 except Exception:
                     pass
 
@@ -177,16 +128,10 @@ class MuseEngine:
                         pass
 
             os.makedirs(self.cfg.data_dir, exist_ok=True)
-            try:
-                with open(cdp_proxy_marker, "w", encoding="utf-8") as mf:
-                    mf.write(desired_proxy)
-            except OSError:
-                pass
             self._log = open(os.path.join(self.cfg.data_dir, "chromium.log"), "ab", buffering=0)
             cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
             self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
                                          env=env, cwd=cwd_dir)
-            self._active_proxy_url = desired_proxy
             last = None
             for _ in range(90):
                 try:
@@ -242,22 +187,13 @@ class MuseEngine:
                 self._active_contexts.discard(ctx_id)
             self.current_context_id = None
         self.current_acc_id = None
-        self.current_proxy_url = ""
 
-    def _open_page(self, proxy_url: str = ""):
+    def _open_page(self):
         """为当前工作线程创建独立的页面。
-        若浏览器主连接存在，则创建独立的 Incognito BrowserContext，实现多账号 Cookies 与会话 100% 隔离；
-        当传入 proxy_url 时，仅对该独立 BrowserContext 挂载 CDP proxyServer，不影响其他账号与任务。"""
-        clean_proxy = (proxy_url or "").strip()
-        cdp_proxy = self._strip_proxy_credentials(clean_proxy)
+        若浏览器主连接存在，则创建独立的 Incognito BrowserContext，实现多账号 Cookies 与会话 100% 隔离。"""
         if self.browser:
             try:
-                ctx_params: dict = {}
-                if cdp_proxy:
-                    ctx_params["proxyServer"] = cdp_proxy
-                    ctx_params["proxyBypassList"] = "127.0.0.1,localhost"
-                    log.info("[MuseEngine] Tạo BrowserContext cách ly với proxy riêng: %s", self._mask_proxy(cdp_proxy))
-                res = self.browser.send("Target.createBrowserContext", ctx_params or None)
+                res = self.browser.send("Target.createBrowserContext")
                 ctx_id = res.get("result", {}).get("browserContextId")
                 if ctx_id:
                     self.current_context_id = ctx_id
@@ -278,14 +214,7 @@ class MuseEngine:
                                   {"behavior": "allow", "downloadPath": self.cfg.download_dir})
                         return page
             except Exception as exc:
-                if cdp_proxy:
-                    raise MuseGenerationError(
-                        f"Không thể gắn proxy riêng {self._mask_proxy(cdp_proxy)} cho phiên trình duyệt: {exc}"
-                    ) from exc
                 log.warning("Target.createBrowserContext 创建隔离上下文失败，回退到普通标签页: %s", exc)
-
-        if cdp_proxy:
-            raise MuseGenerationError(f"Trình duyệt chưa sẵn sàng để gắn proxy riêng {self._mask_proxy(cdp_proxy)}")
 
         import requests
         tgt = requests.put(
@@ -301,29 +230,12 @@ class MuseEngine:
 
     @staticmethod
     def renew_session_http(cookies: dict, expires: dict | None = None,
-                           wake_vm: bool = True, proxy_url: str = "") -> dict:
+                           wake_vm: bool = True) -> dict:
         """直接调用 muse.ai/api/session 续签 hatch_vml (+48h) / hatch_sess (+30d) / hatch_gw (+1y)，
         并按需调用 /api/hatch/vm/wake 唤醒云端工作区 VM。"""
-        import importlib.util
         import requests
         cur_cookies = dict(cookies or {})
         cur_exp = dict(expires or {})
-        proxies = None
-        clean_proxy = (proxy_url or "").strip()
-        if clean_proxy:
-            lower_p = clean_proxy.lower()
-            if lower_p.startswith("socks"):
-                if importlib.util.find_spec("socks") is not None:
-                    req_proxy = clean_proxy
-                    if lower_p.startswith("socks5://"):
-                        req_proxy = "socks5h://" + clean_proxy[len("socks5://"):]
-                    elif lower_p.startswith("socks4://"):
-                        req_proxy = "socks4a://" + clean_proxy[len("socks4://"):]
-                    proxies = {"http": req_proxy, "https": req_proxy}
-                else:
-                    log.warning("PySocks 未安装，跳过 HTTP pre-renew 的 SOCKS 代理（Chromium 仍将通过 SOCKS 代理访问）")
-            else:
-                proxies = {"http": clean_proxy, "https": clean_proxy}
         headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
             "Origin": "https://muse.ai",
@@ -335,11 +247,10 @@ class MuseEngine:
         }
         try:
             r = requests.get("https://muse.ai/api/session", headers=headers,
-                             proxies=proxies, timeout=14, allow_redirects=False)
+                             timeout=12, allow_redirects=False)
         except requests.RequestException as exc:
-            # 不回显请求内容：异常可能包含带凭据的代理 URL。
             raise MuseGenerationError(
-                f"/api/session 网络请求失败 ({type(exc).__name__})；请检查服务器网络/代理后重试") from None
+                f"/api/session 网络请求失败 ({type(exc).__name__})；请检查服务器网络后重试") from None
         if r.status_code == 401:
             raise MuseAuthError("会话认证失败 (/api/session HTTP 401)，请在官网确认登录后重新导入 cookie")
         if r.status_code != 200:
@@ -367,7 +278,7 @@ class MuseEngine:
                     "vm_id": vm_id,
                     "retry_count": 0,
                     "connect_attempt_id": str(uuid.uuid4()),
-                }, proxies=proxies, timeout=10)
+                }, timeout=10)
                 wake_ok = rw.status_code == 200
             except Exception:
                 pass
@@ -526,18 +437,17 @@ class MuseEngine:
                     })()""")
                     if ready:
                         break
-            is_proxied = bool(self.current_proxy_url or (getattr(self.cfg, "proxy_url", "") or "").strip())
-            ws_ok = self._wait_ws_ready(self.page, timeout=(22.0 if is_proxied else 15.0))
+            ws_ok = self._wait_ws_ready(self.page, timeout=15.0)
             if not ws_ok:
                 ws_state = getattr(self, "_last_ws_state", "unknown")
                 log.warning("muse.ai trang chưa sẵn sàng sau reset_thread (state=%s) — thử nạp lại /thread/new...", ws_state)
                 self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
-                ws_ok = self._wait_ws_ready(self.page, timeout=(22.0 if is_proxied else 15.0))
+                ws_ok = self._wait_ws_ready(self.page, timeout=15.0)
                 if not ws_ok:
                     ws_state = getattr(self, "_last_ws_state", "unknown")
                     log.warning("muse.ai vẫn chưa xác nhận ready sau khi nạp lại /thread/new (state=%s)", ws_state)
                     if ws_state in ("no-ta", "hydrating"):
-                        raise MuseGenerationError(f"Trang muse.ai chưa tải xong ô nhập chat ({ws_state}); hãy kiểm tra mạng hoặc proxy")
+                        raise MuseGenerationError(f"Trang muse.ai chưa tải xong ô nhập chat ({ws_state}); hãy kiểm tra mạng")
         except MuseGenerationError:
             raise
         except Exception:
@@ -562,13 +472,10 @@ class MuseEngine:
         return False
 
     def ensure_page(self, cookies: dict, expires: dict | None = None,
-                    account_id: str | None = None, wait_timeout: float | None = None,
-                    proxy_url: str | None = None):
-        effective_proxy = (proxy_url if proxy_url is not None else (getattr(self.cfg, "proxy_url", "") or "")).strip()
+                    account_id: str | None = None, wait_timeout: float | None = None):
         if (
             self.page is not None
             and (account_id is None or getattr(self, "current_acc_id", None) == account_id)
-            and self.current_proxy_url == effective_proxy
         ):
             try:
                 if self.page.js("(function(){" + self._PICK_TA_FN + "return !!_pickTa();})()"):
@@ -582,22 +489,21 @@ class MuseEngine:
             last_map = {}
             self._last_http_renew = last_map
         now_ts = time.time()
-        renew_key = f"{account_id or ''}|{effective_proxy}"
-        if not account_id or (now_ts - last_map.get(renew_key, 0) > 600):
+        if not account_id or (now_ts - last_map.get(account_id, 0) > 600):
             try:
-                renewed = self.renew_session_http(cookies, expires, wake_vm=True, proxy_url=effective_proxy)
+                renewed = self.renew_session_http(cookies, expires, wake_vm=True)
                 if renewed.get("cookies"):
                     cookies = renewed["cookies"]
                 if renewed.get("cookies_exp"):
                     expires = renewed["cookies_exp"]
                 if account_id:
-                    last_map[renew_key] = now_ts
+                    last_map[account_id] = now_ts
             except MuseAuthError:
                 raise
             except Exception as e:
                 log.warning("预续签 /api/session 失败（继续尝试浏览器加载）: %s", e)
 
-        page = self._open_page(proxy_url=effective_proxy)
+        page = self._open_page()
         self._apply_cookies(page, cookies, expires)
         page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
 
@@ -615,7 +521,6 @@ class MuseEngine:
                 if page.js("(function(){" + self._PICK_TA_FN + "return !!_pickTa();})()"):
                     self.page = page
                     self.current_acc_id = account_id
-                    self.current_proxy_url = effective_proxy
                     ws_ok = self._wait_ws_ready(page, timeout=20.0)
                     if not ws_ok:
                         log.warning("ensure_page: trang mở được ô nhập nhưng WebSocket/hydration chậm (state=%s)", getattr(self, "_last_ws_state", "?"))
@@ -636,7 +541,6 @@ class MuseEngine:
             if page.js("(function(){" + self._PICK_TA_FN + "return !!_pickTa();})()"):
                 self.page = page
                 self.current_acc_id = account_id
-                self.current_proxy_url = effective_proxy
                 self._wait_ws_ready(page, timeout=20.0)
                 return page
         except Exception:  # noqa: BLE001
@@ -656,9 +560,9 @@ class MuseEngine:
         """显式释放当前线程所持有的页面和隔离上下文。"""
         self._close_page()
 
-    def refresh(self, cookies: dict, expires: dict | None = None, proxy_url: str | None = None):
+    def refresh(self, cookies: dict, expires: dict | None = None):
         self._close_page()
-        return self.ensure_page(cookies, expires, proxy_url=proxy_url)
+        return self.ensure_page(cookies, expires)
 
     # ---------------- 额度查询（Settings 面板） ----------------
     # muse.ai 的额度在底部 Settings 菜单 → Settings 项 → 设置面板的
@@ -861,7 +765,6 @@ class MuseEngine:
         return ""
 
     def _send(self, prompt: str):
-        is_proxied = bool(self.current_proxy_url or (getattr(self.cfg, "proxy_url", "") or "").strip())
         base_user_cnt = self._user_count()
         base_agent_cnt = self._agent_count()
         try:
@@ -869,8 +772,8 @@ class MuseEngine:
         except Exception:
             base_path = ""
 
-        log.info("[MuseEngine] Chuẩn bị gửi prompt lên muse.ai (len=%d, path=%s, proxy=%s)",
-                 len(prompt), base_path, "on" if is_proxied else "off")
+        log.info("[MuseEngine] Chuẩn bị gửi prompt lên muse.ai (len=%d, path=%s)",
+                 len(prompt), base_path)
 
         # 1. 确保 visible composer textarea 滚动到视口中央并获得真实焦点
         try:
@@ -971,9 +874,9 @@ class MuseEngine:
             return JSON.stringify({state:'clicked', x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2)});
         })()"""
 
-        # 2. 等待发送按钮就绪并点击（代理环境下放宽等待时间至 12s）
+        # 2. 等待发送按钮就绪并点击
         btn_info = {}
-        t_deadline = time.time() + (12.0 if is_proxied else 6.0)
+        t_deadline = time.time() + 6.0
         while time.time() < t_deadline:
             try:
                 raw = self.page.js(_FIND_SEND_BTN_JS)
@@ -984,7 +887,7 @@ class MuseEngine:
                 pass
             time.sleep(0.12)
 
-        confirm_wait = 6.5 if is_proxied else 4.0
+        confirm_wait = 4.0
         if btn_info.get("state") == "clicked":
             confirm = self._confirm_prompt_submitted(base_user_cnt, base_agent_cnt, base_path, had_text=True, wait_sec=confirm_wait)
             if confirm:
@@ -1517,7 +1420,6 @@ class MuseEngine:
             return 0
 
     def _wait_attached_confirmed(self, timeout: float = 18.0, min_count: int = 1) -> str:
-        is_proxied = bool(self.current_proxy_url or (getattr(self.cfg, "proxy_url", "") or "").strip())
         deadline = time.time() + timeout
         last_state = ""
         while time.time() < deadline:
@@ -1530,7 +1432,7 @@ class MuseEngine:
                         continue
                     cnt = self._composer_attachment_count()
                     if min_count <= 1 or cnt >= min_count:
-                        upload_wait_end = time.time() + (22.0 if is_proxied else 10.0)
+                        upload_wait_end = time.time() + 10.0
                         while time.time() < upload_wait_end:
                             uploading = self.page.js("(function(){" + self._PICK_TA_FN + """
                                 var ta = _pickTa();
@@ -1738,11 +1640,10 @@ class MuseEngine:
         if not clean_list:
             return
 
-        is_proxied = bool(self.current_proxy_url or (getattr(self.cfg, "proxy_url", "") or "").strip())
-        step1_timeout = 26.0 if is_proxied else 16.0
-        step2_timeout = 20.0 if is_proxied else 12.0
-        step3_timeout = 28.0 if is_proxied else 18.0
-        per_item_timeout = 14.0 if is_proxied else 9.0
+        step1_timeout = 16.0
+        step2_timeout = 12.0
+        step3_timeout = 18.0
+        per_item_timeout = 9.0
 
         os.makedirs(self.cfg.data_dir, exist_ok=True)
         prepared: list[tuple[str, str, str]] = []  # (tmp_path, b64, mime)
@@ -1763,7 +1664,7 @@ class MuseEngine:
 
             tmp_paths = [p[0] for p in prepared]
             target_cnt = len(tmp_paths)
-            self._wait_composer_ready(self.page, timeout=(16.0 if is_proxied else 10.0))
+            self._wait_composer_ready(self.page, timeout=10.0)
             self._clear_attachments()
 
             # 1) 尝试一次性 CDP 多文件注入（若多图失败则回落单图 CDP）
@@ -1824,7 +1725,7 @@ class MuseEngine:
             # 3) 最终兜底：强制刷新 /thread/new 并用 CDP 逐张挂载
             log.warning("参考图二次确认失败，正在强制刷新 /thread/new 重试一次...")
             self.reset_thread(for_chat=False, force=True)
-            self._wait_composer_ready(self.page, timeout=(18.0 if is_proxied else 12.0))
+            self._wait_composer_ready(self.page, timeout=12.0)
             self._clear_attachments()
             if self._attach_via_cdp(tmp_paths) and self._wait_attached_confirmed(timeout=step3_timeout, min_count=1):
                 cur_cnt = self._composer_attachment_count()
@@ -1855,12 +1756,11 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None, proxy_url: str | None = None) -> dict:
-        effective_proxy = (proxy_url if proxy_url is not None else (getattr(self.cfg, "proxy_url", "") or "")).strip()
-        log.info("[MuseEngine] Bắt đầu tác vụ %s (account=%s, proxy=%s, refs=%d, prompt_len=%d)",
-                 expect, account_id or "-", self._mask_proxy(effective_proxy) or "direct",
+                 stop_event=None) -> dict:
+        log.info("[MuseEngine] Bắt đầu tác vụ %s (account=%s, refs=%d, prompt_len=%d)",
+                 expect, account_id or "-",
                  len(reference_images or []) + (1 if reference_image else 0), len(prompt or ""))
-        self.ensure_page(cookies, expires, account_id=account_id, wait_timeout=timeout, proxy_url=proxy_url)
+        self.ensure_page(cookies, expires, account_id=account_id, wait_timeout=timeout)
         self.reset_thread(for_chat=False)
         self._scroll_bottom()
         all_refs: list[str] = []

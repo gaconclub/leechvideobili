@@ -101,13 +101,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [museAccLabel, setMuseAccLabel] = useState('Tài khoản Muse #1');
   const [museAccCookie, setMuseAccCookie] = useState('');
   const [busyMuse2Action, setBusyMuse2Action] = useState<string>('');
-  const [museProxyOverview, setMuseProxyOverview] = useState<{
-    binding: { mode: 'disabled' | 'selected' | 'auto_non_vn'; applyScope: 'video_only' | 'always'; selectedProxyId: string };
-    selectedProxy: { id: string; countryCode: string; countryName: string; latencyMs?: number } | null;
-    recommendedProxy: { id: string; countryCode: string; countryName: string; latencyMs?: number } | null;
-    stats: { availableNonVnCount: number; museReadyCount: number };
-    museServer: { reachable: boolean; enabled: boolean; proxyUrl: string };
-  } | null>(null);
   const [installingVieNeu, setInstallingVieNeu] = useState(false);
   const [vieNeuNotice, setVieNeuNotice] = useState('');
 
@@ -119,51 +112,18 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const fetchMuse2Status = async () => {
     setLoadingMuse2(true);
     try {
-      const [res, proxyRes] = await Promise.all([
-        fetchWithNetworkRetry('/api/muse2api/status', undefined, {
-          retries: 1,
-          baseDelayMs: 700,
-        }),
-        fetch('/api/muse2api/proxy-config', { cache: 'no-store' }).catch(() => null),
-      ]);
+      const res = await fetchWithNetworkRetry('/api/muse2api/status', undefined, {
+        retries: 1,
+        baseDelayMs: 700,
+      });
       if (res.ok) {
         const data = await res.json();
         setMuse2Status(data);
-      }
-      if (proxyRes?.ok) {
-        const pData = await proxyRes.json();
-        if (pData?.binding) setMuseProxyOverview(pData);
       }
     } catch {
       // ignore network error
     } finally {
       setLoadingMuse2(false);
-    }
-  };
-
-  const handleToggleMuseProxyMode = async (mode: 'disabled' | 'auto_non_vn') => {
-    setBusyMuse2Action('proxy_mode');
-    setMuse2Error('');
-    try {
-      const res = await fetch('/api/muse2api/proxy-config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || 'Không cập nhật được chế độ proxy AI Muse.');
-      }
-      setMuseProxyOverview(data);
-      setMuse2Notice(
-        mode === 'auto_non_vn'
-          ? 'Đã bật tự động gắn Proxy ngoài VN riêng cho tài khoản nhận lệnh tạo Video AI Muse (Dịch/Phân tích/Ảnh vẫn dùng mạng thường).'
-          : 'Đã tắt dùng Proxy riêng cho AI Muse (kết nối trực tiếp).'
-      );
-    } catch (err: any) {
-      setMuse2Error(err?.message || 'Lỗi cập nhật proxy AI Muse.');
-    } finally {
-      setBusyMuse2Action('');
     }
   };
 
@@ -1091,51 +1051,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                       ? `${muse2Status.maskedKey} (${muse2Status.keySource === 'env' ? 'Secrets/.env' : 'muse2api/.env'})`
                       : 'Chưa đặt biến MUSE2API_KEY'}
                   </div>
-                </div>
-              </div>
-
-              {/* Proxy Vượt Giới Hạn Khu Vực AI Muse */}
-              <div className="rounded-xl bg-white dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-400/20 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <div className="space-y-1">
-                  <div className="font-bold text-slate-900 dark:text-white">
-                    Proxy riêng cho lệnh Tạo Video AI Muse (Chỉ gán vào tài khoản nhận lệnh)
-                  </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                    Chế độ:{' '}
-                    <strong className="text-slate-800 dark:text-slate-200">
-                      {museProxyOverview?.binding?.mode === 'disabled'
-                        ? 'Đang tắt'
-                        : museProxyOverview?.binding?.mode === 'selected'
-                        ? `Cố định (${museProxyOverview.selectedProxy?.id || museProxyOverview.binding.selectedProxyId || 'Chưa chọn'})`
-                        : 'Tự động xoay Proxy ngoài VN'}
-                    </strong>
-                    {' · '}
-                    Kho sẵn sàng: {museProxyOverview?.stats?.museReadyCount ?? 0} thông cổng muse.ai /{' '}
-                    {museProxyOverview?.stats?.availableNonVnCount ?? 0} ngoài VN
-                    {museProxyOverview?.binding?.applyScope === 'always'
-                      ? ' · Phạm vi: Toàn bộ Muse2API'
-                      : ' · Phạm vi: Chỉ tài khoản tạo Video (Dịch/Ảnh dùng mạng thường)'}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={busyMuse2Action === 'proxy_mode'}
-                    onClick={() =>
-                      void handleToggleMuseProxyMode(
-                        museProxyOverview?.binding?.mode === 'disabled' ? 'auto_non_vn' : 'disabled'
-                      )
-                    }
-                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition ${
-                      museProxyOverview?.binding?.mode === 'disabled'
-                        ? 'bg-cyan-600 hover:bg-cyan-500 text-white'
-                        : 'bg-slate-100 dark:bg-white/5 hover:bg-slate-200/80 dark:hover:bg-white/10 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200'
-                    }`}
-                  >
-                    {museProxyOverview?.binding?.mode === 'disabled'
-                      ? 'Bật tự động Proxy ngoài VN'
-                      : 'Tắt Proxy AI Muse'}
-                  </button>
                 </div>
               </div>
 

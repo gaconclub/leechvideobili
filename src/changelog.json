@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.52",
+    "version": "1.0.53",
     "date": "09/12/2026",
-    "title": "feat(muse2api): add proxy support and improve error pre-flight checks",
+    "title": "refactor: remove proxy configuration and scanning features",
     "changes": [
-      "feat(muse2api): add proxy support and improve error pre-flight checks"
+      "refactor: remove proxy configuration and scanning features"
     ]
   },
   {

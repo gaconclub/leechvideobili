@@ -31,7 +31,6 @@ import { UpdateModal, UpdateStatusInfo } from './components/UpdateModal';
 import { StudioPanel } from './components/StudioPanel';
 import { CommandCenterPanel } from './components/CommandCenterPanel';
 import { ProductionMonitorPanel } from './components/ProductionMonitorPanel';
-import { ProxyScannerPanel } from './components/ProxyScannerPanel';
 import { useCommandCenterLive } from './hooks/useCommandCenterLive';
 import { useCoordinationCenterLive } from './hooks/useCoordinationCenterLive';
 import {
@@ -78,8 +77,6 @@ export default function App() {
   const [mountedStudio, setMountedStudio] = useState(false);
   const [mountedCommandCenter, setMountedCommandCenter] = useState(false);
   const [mountedProductionMonitor, setMountedProductionMonitor] = useState(false);
-  const [mountedProxyScanner, setMountedProxyScanner] = useState(false);
-  const [proxyAliveCount, setProxyAliveCount] = useState<number>(0);
   const [ccSubTabRequest, setCcSubTabRequest] = useState<{
     subTab: 'overview' | 'progress' | 'chairman' | 'chat' | 'tasks' | 'pipeline' | 'qa' | 'incidents' | 'perf';
     nonce: number;
@@ -1300,7 +1297,6 @@ export default function App() {
       if (tab === 'studio') setMountedStudio(true);
       if (tab === 'command_center') setMountedCommandCenter(true);
       if (tab === 'production_monitor') setMountedProductionMonitor(true);
-      if (tab === 'proxy_scanner') setMountedProxyScanner(true);
       if (tab === 'settings') fetchCapabilities();
       if (tab === 'update') checkSystemUpdate();
     },
@@ -1463,7 +1459,6 @@ export default function App() {
           (acc, s) => acc + s.tasks.filter((t) => t.status === 'LOI').length,
           0
         )}
-        proxyAliveCount={proxyAliveCount}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -1705,13 +1700,6 @@ export default function App() {
                   handleChangeTab('command_center');
                 }}
               />
-            </div>
-          )}
-
-          {/* VIEW 3D: SCAN PROXY THEO QUỐC GIA */}
-          {mountedProxyScanner && (
-            <div className={activeTab === 'proxy_scanner' ? 'block' : 'hidden'}>
-              <ProxyScannerPanel onAliveCountChange={setProxyAliveCount} />
             </div>
           )}
 

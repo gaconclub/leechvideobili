@@ -2,6 +2,5 @@ fastapi>=0.115
 uvicorn[standard]>=0.32
 pydantic>=2.9
 requests>=2.32
-PySocks>=1.7.1
 websocket-client>=1.8
 python-multipart>=0.0.9
