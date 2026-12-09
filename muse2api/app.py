@@ -274,25 +274,33 @@ def auth(authorization: str | None = Header(default=None)):
 
 # ------------------------- 请求模型 -------------------------
 
-def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -> dict | None:
+def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False,
+                       proxy_url: str | None = None) -> dict | None:
     """调用 /api/session 续签账号 cookie 并写回 store，返回最新账号 dict。
     近期（10分钟内）已续签且状态正常的账号直接复用，避免每次请求阻塞 2~3 秒 HTTP 往返。"""
     acc = store.get_account(acc_id)
     if not acc or not acc.get("cookies"):
         return acc
+    effective_proxy = (proxy_url if proxy_url is not None else (CFG.proxy_url or "")).strip()
+    renew_key = f"{acc_id}|{effective_proxy}"
     now = time.time()
-    last_sync = max(
-        int(acc.get("synced_at") or 0),
-        int(acc.get("last_keepalive") or 0),
-        int(engine._last_http_renew.get(acc_id, 0)),
-    )
+    last_proxy_renew = int(engine._last_http_renew.get(renew_key, 0))
+    if effective_proxy:
+        # Video tasks using a specific proxy verify/renew directly through that proxy unless recently done via the same proxy.
+        last_sync = last_proxy_renew
+    else:
+        last_sync = max(
+            int(acc.get("synced_at") or 0),
+            int(acc.get("last_keepalive") or 0),
+            last_proxy_renew,
+        )
     if not force and acc.get("ok") is True and (now - last_sync) < 600:
-        engine._last_http_renew[acc_id] = last_sync
+        engine._last_http_renew[renew_key] = last_sync
         return acc
     try:
         res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"),
-                                        wake_vm=wake_vm, proxy_url=CFG.proxy_url)
-        engine._last_http_renew[acc_id] = now
+                                        wake_vm=wake_vm, proxy_url=effective_proxy)
+        engine._last_http_renew[renew_key] = now
         if res.get("cookies"):
             store.update_account(acc_id, cookies=res["cookies"],
                                  cookies_exp=res.get("cookies_exp"),
@@ -439,6 +447,7 @@ class VideoRequest(BaseModel):
     reference_image: str | None = None
     reference_images: list[str] | None = None
     account_id: str | None = None
+    proxy_url: str | None = None
 
 
 class ChatMessage(BaseModel):
@@ -882,7 +891,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None) -> tuple[dict, str | None]:
+                    on_acquired=None,
+                    proxy_url: str | None = None) -> tuple[dict, str | None]:
     # Browser ownership covers account selection, retry and cleanup, not just generate().
     deadline = time.monotonic() + max(1, timeout)
     if not GEN_LOCK.acquire(timeout=max(1, timeout)):
@@ -896,7 +906,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
         return _run_generation_locked(prompt, kind, timeout, account_id,
                                       on_progress, reference_image,
                                       reference_images=reference_images,
-                                      deadline=deadline)
+                                      deadline=deadline,
+                                      proxy_url=proxy_url)
     finally:
         GEN_LOCK.release()
 
@@ -905,7 +916,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    deadline=None) -> tuple[dict, str | None]:
+                    deadline=None,
+                    proxy_url: str | None = None) -> tuple[dict, str | None]:
     remaining_wait = int(deadline - time.monotonic()) if deadline is not None else timeout
     acc = ACCOUNT_POOL.acquire(account_id=account_id,
                                preferred_id=getattr(engine, "current_acc_id", None),
@@ -944,7 +956,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 else:
                     log.info("【生图/视频自动切号】切换到备用账号 %s (%s) 重试...", cur_acc.get("label"), cur_acc["id"])
             try:
-                refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
+                refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0), proxy_url=proxy_url)
                 if refreshed:
                     cur_acc = refreshed
                 engine.start()
@@ -955,7 +967,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image,
-                                      reference_images=reference_images)
+                                      reference_images=reference_images,
+                                      proxy_url=proxy_url)
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
@@ -1202,11 +1215,19 @@ async def images_edits(request: Request, _=Depends(auth)):
 async def create_video(req: VideoRequest, _=Depends(auth)):
     refs = _collect_request_ref_images(req)
     ref_img = refs[0] if refs else None
+    video_proxy = _validate_proxy_url(req.proxy_url or "") if req.proxy_url is not None else None
 
     prompt = build_video_prompt(req)
     timeout = req.timeout or CFG.video_timeout
     task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt)
+    task_meta = {"api_prompt": prompt}
+    if video_proxy:
+        task_meta["proxy"] = _mask_proxy_url(video_proxy)
+        log.info(
+            "[VideoTask %s] Gán proxy riêng %s cho tài khoản nhận lệnh tạo video (account=%s)",
+            task["id"], _mask_proxy_url(video_proxy), req.account_id or "auto"
+        )
+    store.update_task(task["id"], **task_meta)
 
     store.update_task(task["id"], progress=10)
 
@@ -1221,7 +1242,8 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                           reference_image=ref_img, reference_images=refs,
                                           account_id=(req.account_id or None),
-                                          on_acquired=_on_acquired)
+                                          on_acquired=_on_acquired,
+                                          proxy_url=video_proxy)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               elapsed=round(time.time() - timing["t0"], 1),
@@ -1639,6 +1661,7 @@ def get_admin_proxy(_=Depends(auth)):
         "active_browser_proxy": _mask_proxy_url(getattr(engine, "_active_proxy_url", "")),
         "browser_running": bool(engine.proc and engine.proc.poll() is None),
         "has_pysocks": importlib.util.find_spec("socks") is not None,
+        "per_video_request_supported": True,
     }
 
 
@@ -1664,6 +1687,7 @@ def set_admin_proxy(req: ProxyConfigRequest, _=Depends(auth)):
         "proxy_url": _mask_proxy_url(CFG.proxy_url),
         "enabled": bool(CFG.proxy_url),
         "has_pysocks": importlib.util.find_spec("socks") is not None,
+        "per_video_request_supported": True,
     }
 
 

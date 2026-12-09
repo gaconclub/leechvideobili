@@ -100,7 +100,7 @@ interface ProxyDashboardSnapshot {
 interface MuseProxyOverview {
   binding: {
     mode: 'disabled' | 'selected' | 'auto_non_vn';
-    applyScope: 'video_and_auth' | 'always';
+    applyScope: 'video_only' | 'always';
     selectedProxyId: string;
     preferredCountries: string[];
     updatedAt: number;
@@ -353,7 +353,7 @@ export const ProxyScannerPanel: React.FC<{
 
   const handleUpdateMuseProxy = async (patch: {
     mode?: 'disabled' | 'selected' | 'auto_non_vn';
-    applyScope?: 'video_and_auth' | 'always';
+    applyScope?: 'video_only' | 'always';
     selectedProxyId?: string;
   }) => {
     setSavingMuseProxy(true);
@@ -370,9 +370,9 @@ export const ProxyScannerPanel: React.FC<{
       }
       setMuseOverview(data);
       if (patch.selectedProxyId) {
-        setActionNotice(`Đã gắn proxy ${patch.selectedProxyId} cho phiên đăng nhập & tạo Video AI Muse.`);
+        setActionNotice(`Đã lưu proxy ${patch.selectedProxyId} (chỉ gán vào tài khoản Muse nhận lệnh tạo Video; Dịch/Phân tích/Tạo ảnh vẫn dùng mạng thường).`);
       } else if (patch.mode === 'auto_non_vn') {
-        setActionNotice('Đã bật chế độ Tự động chọn & xoay Proxy ngoài Việt Nam cho AI Muse.');
+        setActionNotice('Đã bật chế độ Tự động chọn & xoay Proxy ngoài VN riêng cho lệnh tạo Video.');
       } else if (patch.mode === 'disabled') {
         setActionNotice('Đã tắt proxy cho AI Muse (chuyển về kết nối trực tiếp).');
       }
@@ -399,7 +399,7 @@ export const ProxyScannerPanel: React.FC<{
       maxCheckLimit: Math.max(400, maxCheckLimit),
     });
     if (museOverview?.binding?.mode === 'disabled') {
-      await handleUpdateMuseProxy({ mode: 'auto_non_vn', applyScope: 'video_and_auth' });
+      await handleUpdateMuseProxy({ mode: 'auto_non_vn', applyScope: 'video_only' });
     }
   };
 
@@ -726,15 +726,15 @@ export const ProxyScannerPanel: React.FC<{
         </div>
       )}
 
-      {/* AI Muse Video & Auth Proxy Integration Bar */}
+      {/* AI Muse Video-Only Isolated Proxy Integration Bar */}
       <div className="glass-card rounded-2xl p-4 space-y-3">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div className="space-y-0.5">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-              Dùng Proxy cho Đăng nhập &amp; Tạo Video AI Muse (Vượt giới hạn Việt Nam)
+              Dùng Proxy riêng cho lệnh Tạo Video AI Muse (Chỉ gán vào tài khoản nhận lệnh)
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-300">
-              Tự động gắn proxy ngoài VN cho phiên đăng nhập <code className="font-mono">muse.ai</code> và lệnh tạo Video, đồng thời tự xoay proxy dự phòng nếu gặp lỗi 403 hoặc nghẽn mạng.
+              Chỉ gắn proxy ngoài VN cho đúng tài khoản <code className="font-mono">muse.ai</code> nhận lệnh tạo Video; các tài khoản khác và tác vụ dịch, phân tích kịch bản, tạo ảnh vẫn chạy kết nối bình thường.
             </p>
           </div>
 
@@ -767,17 +767,17 @@ export const ProxyScannerPanel: React.FC<{
             </div>
 
             <select
-              value={museOverview?.binding?.applyScope || 'video_and_auth'}
+              value={museOverview?.binding?.applyScope === 'always' ? 'always' : 'video_only'}
               disabled={savingMuseProxy}
               onChange={(e) =>
                 void handleUpdateMuseProxy({
-                  applyScope: e.target.value as 'video_and_auth' | 'always',
+                  applyScope: e.target.value as 'video_only' | 'always',
                 })
               }
               aria-label="Phạm vi áp dụng proxy AI Muse"
               className="rounded-xl bg-slate-100 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 px-2.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-200"
             >
-              <option value="video_and_auth">Chỉ bật khi Đăng nhập &amp; Tạo Video</option>
+              <option value="video_only">Chỉ gán cho tài khoản Tạo Video (Khuyên dùng)</option>
               <option value="always">Bật cho mọi tác vụ Muse2API</option>
             </select>
 
@@ -831,14 +831,19 @@ export const ProxyScannerPanel: React.FC<{
             {museOverview?.museServer?.reachable ? (
               museOverview.museServer.enabled ? (
                 <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                  Đã đồng bộ ({museOverview.museServer.proxyUrl})
+                  Gắn toàn cục ({museOverview.museServer.proxyUrl})
+                </span>
+              ) : museOverview?.binding?.mode !== 'disabled' &&
+                museOverview?.binding?.applyScope !== 'always' ? (
+                <span className="text-cyan-600 dark:text-cyan-300 font-medium">
+                  Chế độ cách ly: Mặc định nối trực tiếp (chỉ gán proxy khi có lệnh Video)
                 </span>
               ) : (
                 <span className="text-slate-500 dark:text-slate-400">Đang nối trực tiếp</span>
               )
             ) : (
               <span className="text-slate-500 dark:text-slate-400">
-                Chờ bật (sẽ tự động nạp proxy khi thực hiện lệnh)
+                Chờ bật (chỉ gán proxy riêng khi có lệnh tạo Video)
               </span>
             )}
           </span>
@@ -1417,7 +1422,7 @@ export const ProxyScannerPanel: React.FC<{
                                       selectedProxyId: p.id,
                                     })
                                   }
-                                  title="Dùng cố định proxy này để đăng nhập và tạo Video AI Muse"
+                                  title="Chỉ gắn proxy này vào đúng tài khoản Muse khi nhận lệnh tạo Video"
                                   className={`px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0 transition ${
                                     isSelectedForMuse
                                       ? 'bg-emerald-600 text-white'

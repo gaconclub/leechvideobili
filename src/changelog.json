@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.51",
+    "version": "1.0.52",
     "date": "09/12/2026",
-    "title": "fix(muse2api): improve proxy handling and reliability for image generation",
+    "title": "feat(muse2api): add proxy support and improve error pre-flight checks",
     "changes": [
-      "fix(muse2api): improve proxy handling and reliability for image generation"
+      "feat(muse2api): add proxy support and improve error pre-flight checks"
     ]
   },
   {

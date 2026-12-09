@@ -2171,6 +2171,7 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
   const handleDispatchToCommandCenter = async (opts?: {
     onlySelectedScenes?: boolean;
     dispatchAllBatch?: boolean;
+    autoStart?: boolean;
   }) => {
     const activeIdea = [expandedIdeaPrompt.trim(), ideaPrompt.trim(), customInstruction.trim()]
       .filter(Boolean)
@@ -2328,7 +2329,11 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
           ? 'qwen'
           : visualMode === 'muse2api_video'
             ? 'muse'
-            : 'gemini';
+            : sceneVideoEngine === 'muse2api'
+              ? 'muse'
+              : sceneVideoEngine === 'qwen'
+                ? 'qwen'
+                : 'gemini';
 
       const googleToken = getGoogleWorkspaceAccessToken();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -2342,6 +2347,7 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
         body: JSON.stringify({
           sourceAction: 'manual_dispatch',
           createCoordinationSession: true,
+          autoStart: opts?.autoStart === true,
           videoSource: resolvedVideoSource,
           mode: studioMode,
           title: resolvedTitle,
@@ -2375,14 +2381,31 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
           },
         }),
       });
-      const data = await parseJsonSafe<{ error?: string; coordinationSession?: { sessionId?: string } }>(res);
+      const data = await parseJsonSafe<{
+        error?: string;
+        autoStarted?: boolean;
+        autoStartError?: string;
+        coordinationSession?: { sessionId?: string };
+      }>(res);
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       const sid = data.coordinationSession?.sessionId;
-      setProjectStatusMsg(
-        sid
-          ? `Đã tạo phiên điều phối ${sid} (${effectiveBlueprint?.scenes?.length || 0} phân cảnh) kèm dữ liệu tham chiếu tại Trung Tâm Điều Phối AI.`
-          : 'Đã đẩy kịch bản & dữ liệu tham chiếu sang Trung Tâm Điều Phối AI.'
-      );
+      if (data.autoStartError) {
+        setCommandCenterError(data.autoStartError);
+        setSceneMediaError(data.autoStartError);
+        setProjectStatusMsg(
+          sid
+            ? `Đã tạo phiên ${sid} nhưng chưa tự chạy được: ${data.autoStartError}`
+            : data.autoStartError
+        );
+      } else {
+        setProjectStatusMsg(
+          sid
+            ? data.autoStarted
+              ? `Đã tạo phiên ${sid} (${effectiveBlueprint?.scenes?.length || 0} phân cảnh) và KÍCH HOẠT CHẠY NGAY tại Trung Tâm Điều Phối AI.`
+              : `Đã tạo phiên điều phối ${sid} (${effectiveBlueprint?.scenes?.length || 0} phân cảnh) ở trạng thái Chờ chạy tại Trung Tâm Điều Phối AI.`
+            : 'Đã đẩy kịch bản & dữ liệu tham chiếu sang Trung Tâm Điều Phối AI.'
+        );
+      }
       onOpenCommandCenter?.();
     } catch (err: any) {
       const msg = err?.message || 'Không thể đẩy lệnh sang Trung Tâm Điều Phối AI.';
@@ -7203,6 +7226,34 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                 </div>
               )}
 
+              {(visualMode === 'muse2api_video' ||
+                imageEngineMode === 'muse2api' ||
+                sceneVideoEngine === 'muse2api') &&
+                !capabilities?.aiProviders.muse2api?.configured && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-800 dark:text-rose-200">
+                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                      <div className="space-y-0.5">
+                        <div className="font-bold">
+                          Muse2API hiện chưa kết nối tới máy chủ này ({capabilities?.aiProviders.muse2api?.baseUrl || 'http://127.0.0.1:18610'} · trạng thái: {capabilities?.aiProviders.muse2api?.status || 'offline'}).
+                        </div>
+                        <p className="text-[11px] opacity-90 leading-snug">
+                          {!capabilities?.aiProviders.muse2api?.reachable
+                            ? 'Nếu bạn mở App trên web từ xa (Cloud) còn Muse2API đang chạy trên máy Windows (127.0.0.1:18610), lệnh tạo phân cảnh sẽ không thể truyền sang muse.ai trừ khi chạy App ngay trên máy hoặc nhập URL Tunnel công khai.'
+                            : `Có ${capabilities?.aiProviders.muse2api?.accountsCount || 0} tài khoản (${capabilities?.aiProviders.muse2api?.healthyAccounts || 0} khỏe). Hãy kiểm tra lại Cookie muse.ai đang bật.`}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onOpenSettings}
+                      className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                    >
+                      Mở Cấu hình Muse2API
+                    </button>
+                  </div>
+                )}
+
               {/* Character Voice Profile Casting Strip (Dialogue Film) / Adaptive Music Strip (Narration Story) */}
               {(blueprint.productionFormat || productionFormat) === 'dialogue_film' &&
                 Array.isArray(blueprint.characterVoiceProfiles) &&
@@ -7435,8 +7486,8 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                         <button
                           type="button"
                           disabled={isDispatchingToCommandCenter || selectedIds.length === 0}
-                          onClick={() => void handleDispatchToCommandCenter({ onlySelectedScenes: true })}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-45 text-white text-xs font-bold cursor-pointer whitespace-nowrap shadow-sm"
+                          onClick={() => void handleDispatchToCommandCenter({ onlySelectedScenes: true, autoStart: true })}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 text-xs font-bold cursor-pointer whitespace-nowrap shadow-sm"
                         >
                           {isDispatchingToCommandCenter ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -7445,8 +7496,22 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                           )}
                           <span>
                             {allSelected
+                              ? `Đẩy & Chạy ngay ${blueprint.scenes.length} phân cảnh`
+                              : `Đẩy & Chạy ngay ${selectedIds.length} cảnh đã chọn`}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isDispatchingToCommandCenter || selectedIds.length === 0}
+                          onClick={() => void handleDispatchToCommandCenter({ onlySelectedScenes: true })}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-45 text-white text-xs font-bold cursor-pointer whitespace-nowrap shadow-sm"
+                        >
+                          <ListVideo className="w-3.5 h-3.5" />
+                          <span>
+                            {allSelected
                               ? `Đẩy tất cả ${blueprint.scenes.length} phân cảnh sang Điều phối AI`
-                              : `Đẩy ${selectedIds.length} phân cảnh đã chọn sang Điều phối AI`}
+                              : `Đẩy ${selectedIds.length} phân cảnh đã chọn (Chờ chạy)`}
                           </span>
                         </button>
 

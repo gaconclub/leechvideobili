@@ -31,7 +31,7 @@ const MUSE_PROXY_BINDING_FILE = path.join(process.cwd(), 'data', 'muse_proxy_bin
 const DEFAULT_MUSE_PREFERRED_COUNTRIES = ['US', 'SG', 'JP', 'KR', 'HK', 'TW', 'DE', 'GB', 'CA', 'AU'];
 
 export type MuseProxyMode = 'disabled' | 'selected' | 'auto_non_vn';
-export type MuseProxyScope = 'video_and_auth' | 'always';
+export type MuseProxyScope = 'video_only' | 'always';
 
 export interface MuseProxyBindingConfig {
   mode: MuseProxyMode;
@@ -39,6 +39,10 @@ export interface MuseProxyBindingConfig {
   selectedProxyId: string;
   preferredCountries: string[];
   updatedAt: number;
+}
+
+function normalizeMuseProxyScope(raw: unknown): MuseProxyScope {
+  return raw === 'always' ? 'always' : 'video_only';
 }
 
 function loadMuseProxyBindingConfig(): MuseProxyBindingConfig {
@@ -49,27 +53,28 @@ function loadMuseProxyBindingConfig(): MuseProxyBindingConfig {
         parsed?.mode === 'disabled' || parsed?.mode === 'selected' || parsed?.mode === 'auto_non_vn'
           ? parsed.mode
           : 'auto_non_vn';
-      const applyScope: MuseProxyScope =
-        parsed?.applyScope === 'always' || parsed?.applyScope === 'video_and_auth'
-          ? parsed.applyScope
-          : 'video_and_auth';
+      const applyScope: MuseProxyScope = normalizeMuseProxyScope(parsed?.applyScope);
       const preferredCountries = Array.isArray(parsed?.preferredCountries) && parsed.preferredCountries.length > 0
         ? parsed.preferredCountries.map((c: any) => String(c || '').trim().toUpperCase()).filter(Boolean)
         : [...DEFAULT_MUSE_PREFERRED_COUNTRIES];
-      return {
+      const loaded: MuseProxyBindingConfig = {
         mode,
         applyScope,
         selectedProxyId: typeof parsed?.selectedProxyId === 'string' ? parsed.selectedProxyId.trim() : '',
         preferredCountries,
         updatedAt: Number(parsed?.updatedAt || Date.now()),
       };
+      if (parsed?.applyScope !== applyScope) {
+        persistMuseProxyBindingConfig(loaded);
+      }
+      return loaded;
     }
   } catch {
     // ignore corrupted file
   }
   return {
     mode: 'auto_non_vn',
-    applyScope: 'video_and_auth',
+    applyScope: 'video_only',
     selectedProxyId: '',
     preferredCountries: [...DEFAULT_MUSE_PREFERRED_COUNTRIES],
     updatedAt: Date.now(),
@@ -170,49 +175,76 @@ export async function applyProxyToMuse2ApiServer(
   }
 }
 
+async function clearStaleGlobalMuseProxy(): Promise<void> {
+  if (lastAppliedMuseProxyUrl === null) {
+    await fetchMuseServerProxyState().catch(() => null);
+  }
+  if (lastAppliedMuseProxyUrl) {
+    await applyProxyToMuse2ApiServer('').catch(() => {});
+  }
+}
+
+function pickMuseProxyCandidate(
+  binding: MuseProxyBindingConfig,
+  excludeProxyIds?: Set<string>
+): ProxyRecord | null {
+  if (binding.mode === 'disabled') return null;
+  if (binding.mode === 'selected') {
+    const manual = binding.selectedProxyId ? getProxyById(binding.selectedProxyId) : undefined;
+    if (manual && !excludeProxyIds?.has(manual.id)) {
+      return manual;
+    }
+    return pickBestProxyForMuseAi({
+      preferredCountries: binding.preferredCountries,
+      excludeProxyIds,
+    });
+  }
+  return pickBestProxyForMuseAi({
+    selectedProxyId: binding.selectedProxyId || undefined,
+    preferredCountries: binding.preferredCountries,
+    excludeProxyIds,
+  });
+}
+
 export async function ensureMuseProxyForOperation(
   operation: 'video' | 'auth' | 'image' | 'chat',
   excludeProxyIds?: Set<string>
 ): Promise<{ applied: boolean; proxy: ProxyRecord | null; proxyUrl: string; warning?: string }> {
   const binding = getMuseProxyBindingConfig();
   if (binding.mode === 'disabled') {
-    await applyProxyToMuse2ApiServer('').catch(() => {});
+    await clearStaleGlobalMuseProxy();
     return { applied: false, proxy: null, proxyUrl: '' };
   }
 
-  // When scope is 'video_and_auth', only enforce proxy for video & login/session operations;
-  // clear any stale video proxy before image/chat so scene keyframes are never throttled by a slow proxy.
-  if (binding.applyScope === 'video_and_auth' && (operation === 'image' || operation === 'chat')) {
-    if (lastAppliedMuseProxyUrl === null) {
-      await fetchMuseServerProxyState().catch(() => null);
+  // In default 'video_only' scope:
+  // - Never set global /admin/proxy across all Muse accounts
+  // - Clear any stale global proxy if present
+  // - Non-video tasks (auth/test/keepalive, chat/translate/analyze, image) stay 100% direct
+  // - Video task gets a per-request proxy passed ONLY in POST /v1/videos for that single command & account
+  if (binding.applyScope === 'video_only') {
+    await clearStaleGlobalMuseProxy();
+    if (operation !== 'video') {
+      return { applied: false, proxy: null, proxyUrl: '' };
     }
-    if (lastAppliedMuseProxyUrl) {
-      await applyProxyToMuse2ApiServer('').catch(() => {});
+    const picked = pickMuseProxyCandidate(binding, excludeProxyIds);
+    if (!picked) {
+      return {
+        applied: false,
+        proxy: null,
+        proxyUrl: '',
+        warning: 'Chưa có proxy ngoài VN khả dụng trong Scan Proxy — đang dùng kết nối trực tiếp.',
+      };
     }
-    return { applied: false, proxy: null, proxyUrl: '' };
+    return {
+      applied: true,
+      proxy: picked,
+      proxyUrl: formatProxyRecordUrl(picked),
+    };
   }
 
-  let picked: ProxyRecord | null = null;
-  if (binding.mode === 'selected') {
-    const manual = binding.selectedProxyId ? getProxyById(binding.selectedProxyId) : undefined;
-    if (manual && !excludeProxyIds?.has(manual.id)) {
-      picked = manual;
-    } else {
-      picked = pickBestProxyForMuseAi({
-        preferredCountries: binding.preferredCountries,
-        excludeProxyIds,
-      });
-    }
-  } else {
-    picked = pickBestProxyForMuseAi({
-      selectedProxyId: binding.selectedProxyId || undefined,
-      preferredCountries: binding.preferredCountries,
-      excludeProxyIds,
-    });
-  }
-
+  // Explicit 'always' scope applies proxy globally across Muse2API operations
+  const picked = pickMuseProxyCandidate(binding, excludeProxyIds);
   if (!picked) {
-    // No proxy found in local pool: keep direct connection rather than breaking existing flows.
     if (lastAppliedMuseProxyUrl) {
       await applyProxyToMuse2ApiServer('').catch(() => {});
     }
@@ -254,7 +286,7 @@ export async function getMuseProxyStatusOverview() {
 
 export async function updateMuseProxyBindingConfig(patch: {
   mode?: MuseProxyMode;
-  applyScope?: MuseProxyScope;
+  applyScope?: MuseProxyScope | 'video_and_auth';
   selectedProxyId?: string;
   preferredCountries?: string[];
 }) {
@@ -264,8 +296,8 @@ export async function updateMuseProxyBindingConfig(patch: {
         ? patch.mode
         : museProxyBinding.mode,
     applyScope:
-      patch.applyScope === 'always' || patch.applyScope === 'video_and_auth'
-        ? patch.applyScope
+      patch.applyScope !== undefined
+        ? normalizeMuseProxyScope(patch.applyScope)
         : museProxyBinding.applyScope,
     selectedProxyId:
       patch.selectedProxyId !== undefined
@@ -280,9 +312,11 @@ export async function updateMuseProxyBindingConfig(patch: {
   museProxyBinding = next;
   persistMuseProxyBindingConfig(next);
 
-  // Immediately push or clear proxy on Muse2API if reachable
+  // Only push global proxy to Muse2API when scope === 'always'.
+  // In 'video_only' (or 'disabled'), keep global proxy cleared so non-video tasks and other accounts remain direct;
+  // video commands inject proxy_url per-request strictly for the executing account.
   let syncWarning: string | undefined;
-  if (next.mode === 'disabled') {
+  if (next.mode === 'disabled' || next.applyScope === 'video_only') {
     const res = await applyProxyToMuse2ApiServer('', true);
     if (!res.ok) syncWarning = res.error;
   } else {
@@ -296,7 +330,7 @@ export async function updateMuseProxyBindingConfig(patch: {
     if (candidate) {
       const res = await applyProxyToMuse2ApiServer(formatProxyRecordUrl(candidate), true);
       if (!res.ok) syncWarning = res.error;
-    } else if (next.mode === 'auto_non_vn') {
+    } else {
       await applyProxyToMuse2ApiServer('', true).catch(() => {});
     }
   }
@@ -1024,7 +1058,8 @@ export async function testMuse2ApiAccount(accountId: string) {
   const triedProxyIds = new Set<string>();
   let lastData: any = null;
   let lastErr: any = null;
-  const maxAttempts = getMuseProxyBindingConfig().mode === 'auto_non_vn' ? 3 : 1;
+  const binding = getMuseProxyBindingConfig();
+  const maxAttempts = binding.applyScope === 'always' && binding.mode === 'auto_non_vn' ? 3 : 1;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const proxyState = await ensureMuseProxyForOperation('auth', triedProxyIds);
@@ -1612,7 +1647,11 @@ export async function generateVideoBufferViaMuse2Api(params: {
     )
   );
 
-  const runVideoAttempt = async (ultraCleanRetry: boolean, overrideAccountId?: string) => {
+  const runVideoAttempt = async (
+    ultraCleanRetry: boolean,
+    overrideAccountId?: string,
+    overrideProxyUrl?: string
+  ) => {
     const promptForMuse = buildMuseCleanDirectPrompt(params.prompt, 'video', ultraCleanRetry);
     // On ultraCleanRetry, attach ONLY Image #1 (single keyframe) so Muse.ai never stops to compare two reference images.
     const attemptRefs =
@@ -1621,9 +1660,10 @@ export async function generateVideoBufferViaMuse2Api(params: {
       ? '直接生成视频，严禁回复文字或讨论首帧差异。自然衔接图1当前实际姿态继续后续动作，保持人物五官、体型与服装一致，画面纯净无文字。'
       : params.extra?.trim() || undefined;
     const targetAcc = overrideAccountId !== undefined ? overrideAccountId : cleanAcc;
+    const requestProxyUrl = (overrideProxyUrl ?? '').trim();
 
     console.log(
-      `[Muse2API Video] Gửi lệnh tạo video tới ${cfg.baseUrl}/v1/videos (dur=${clampedDur}s, refs=${attemptRefs.length})...`
+      `[Muse2API Video] Gửi lệnh tạo video tới ${cfg.baseUrl}/v1/videos (acc=${targetAcc || 'auto'}, proxy=${requestProxyUrl || 'direct'}, dur=${clampedDur}s, refs=${attemptRefs.length})...`
     );
 
     const created = await createMuseTaskWithQueueWait<{ id: string; status: string }>(
@@ -1636,6 +1676,7 @@ export async function generateVideoBufferViaMuse2Api(params: {
         size: params.aspectRatio,
         timeout: effectiveTimeout,
         ...(targetAcc ? { account_id: targetAcc } : {}),
+        proxy_url: requestProxyUrl,
         ...(extraForMuse ? { extra: extraForMuse } : {}),
         ...(attemptRefs[0] ? { reference_image: attemptRefs[0] } : {}),
         ...(attemptRefs.length > 0 ? { reference_images: attemptRefs } : {}),
@@ -1730,7 +1771,7 @@ export async function generateVideoBufferViaMuse2Api(params: {
   const canRotateProxy = bindingMode === 'auto_non_vn' || bindingMode === 'selected';
 
   const runWithProxySuccessMark = async (ultraCleanRetry: boolean, accId?: string) => {
-    const res = await runVideoAttempt(ultraCleanRetry, accId);
+    const res = await runVideoAttempt(ultraCleanRetry, accId, currentProxyState.proxyUrl);
     if (currentProxyState.proxy) {
       markProxyMuseResult(currentProxyState.proxy.id, true);
     }

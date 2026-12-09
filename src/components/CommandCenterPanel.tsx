@@ -681,18 +681,27 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
     setErrorMsg('');
     setNotice('');
     try {
-      const res = await apiCall<{ startedSessionIds?: string[]; queuedSessionIds?: string[] }>(
-        '/api/coordination/queue/run-parallel',
-        {
-          method: 'POST',
-          body: JSON.stringify({ retryErrors: false }),
-        }
-      );
+      const res = await apiCall<{
+        startedSessionIds?: string[];
+        queuedSessionIds?: string[];
+        failedSessions?: Array<{ sessionId: string; error: string }>;
+      }>('/api/coordination/queue/run-parallel', {
+        method: 'POST',
+        body: JSON.stringify({ retryErrors: false }),
+      });
       const count = res.startedSessionIds?.length || res.queuedSessionIds?.length || 0;
+      const failedCount = res.failedSessions?.length || 0;
+      if (failedCount > 0 && res.failedSessions) {
+        setErrorMsg(
+          `Có ${failedCount} phiên không thể khởi động: ${res.failedSessions[0].sessionId} — ${res.failedSessions[0].error}`
+        );
+      }
       setNotice(
         count > 0
           ? `Đã mở ${count} luồng chạy SONG SONG độc lập. Một phiên lỗi sẽ không làm dừng các phiên khác.`
-          : 'Hiện không có kịch bản nào đang chờ chạy.'
+          : failedCount > 0
+            ? 'Không có phiên nào khởi động thành công — xem thông báo lỗi bên dưới.'
+            : 'Hiện không có kịch bản nào đang chờ chạy.'
       );
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể chạy song song hàng đợi kịch bản.');
@@ -1703,6 +1712,24 @@ export const CommandCenterPanel: React.FC<CommandCenterPanelProps> = ({
                     })}
                   </div>
                 </div>
+
+                {activeSession.videoSource === 'muse' && (() => {
+                  const museReady = state.readiness.find((r) => r.independentSource === 'muse');
+                  if (!museReady || museReady.status === 'ready') return null;
+                  return (
+                    <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                      <div className="space-y-0.5">
+                        <div className="font-bold">
+                          Phiên đang khóa nguồn Muse AI nhưng Muse2API chưa sẵn sàng ({museReady.status})
+                        </div>
+                        <p className="text-[11px] opacity-90 leading-snug">
+                          {museReady.detail} {museReady.accountSummary ? `(${museReady.accountSummary})` : ''}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* RUN CONTROL & GOOGLE SHEETS SYNC BAR */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200/80 dark:border-slate-400/15">

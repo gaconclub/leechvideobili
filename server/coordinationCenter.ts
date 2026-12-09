@@ -3161,6 +3161,39 @@ export async function startSessionSequentialRun(params: {
     return session;
   }
 
+  // Pre-flight check for Muse2API before marking session DANG_CHAY so offline/unreachable localhost/expired cookies fail fast with clear guidance
+  const usesMuse = session.tasks.some(
+    (t) => t.status === 'CHO_NHAN' && (t.videoSourceLock === 'muse' || (!t.videoSourceLock && session.videoSource === 'muse'))
+  );
+  if (usesMuse) {
+    const muse = await getMuse2ApiStatus(true).catch(() => null);
+    if (!muse || !muse.reachable || muse.status === 'auth_error' || !muse.ready) {
+      const baseUrl = muse?.baseUrl || 'http://127.0.0.1:18610';
+      let reason = '';
+      if (!muse || !muse.reachable) {
+        reason =
+          `Muse2API tại ${baseUrl} hiện ĐANG NGOẠI TUYẾN (không kết nối được). ` +
+          `Nếu bạn đang mở App trên nền tảng web từ xa còn Muse2API chỉ chạy trên máy Windows cá nhân (127.0.0.1:18610), máy chủ web sẽ không thể gọi vào localhost của bạn — hãy chạy App trực tiếp trên máy cá nhân hoặc dán URL Tunnel công khai (Cloudflare Tunnel / ngrok) vào Cài đặt > Muse2API.`;
+      } else if (muse.status === 'auth_error') {
+        reason = `Tài khoản muse.ai trong Muse2API (${baseUrl}) đã hết hạn Cookie (${muse.error || 'auth_error'}). Hãy vào Cài đặt > Muse2API để cập nhật lại Cookie.`;
+      } else {
+        reason = `Muse2API (${baseUrl}) chưa sẵn sàng (${muse.accountsCount} tài khoản, ${muse.healthyAccounts} khỏe): ${muse.error || 'Hãy bật ít nhất 1 tài khoản muse.ai hợp lệ trong Cài đặt > Muse2API.'}`;
+      }
+      session.lastError = reason;
+      session.updatedAt = Date.now();
+      saveState(true);
+      pushMeetingMessage({
+        sessionId: session.sessionId,
+        senderId: 'muse',
+        senderName: SOURCE_LABELS.muse,
+        senderRole: 'Kiểm tra kết nối Muse2API',
+        kind: 'error',
+        content: reason,
+      });
+      throw new Error(reason);
+    }
+  }
+
   const consolidatedStoryTask = session.tasks.find(
     (t) => t.taskCode.includes('-VID-STORY') && t.status === 'CHO_NHAN'
   );
@@ -3613,6 +3646,7 @@ export async function startParallelSessionsRun(params?: {
   startedSessionIds: string[];
   queuedSessionIds: string[];
   alreadyRunningSessionIds: string[];
+  failedSessions: Array<{ sessionId: string; error: string }>;
 }> {
   const st = loadState();
   const requestedSet =
@@ -3633,18 +3667,30 @@ export async function startParallelSessionsRun(params?: {
 
   const startedSessionIds: string[] = [];
   const alreadyRunningSessionIds: string[] = [];
+  const failedSessions: Array<{ sessionId: string; error: string }> = [];
 
   for (const sess of candidates) {
     if (activeSessionRunners.has(sess.sessionId)) {
       alreadyRunningSessionIds.push(sess.sessionId);
       continue;
     }
-    await startSessionSequentialRun({
-      sessionId: sess.sessionId,
-      googleToken: params?.googleToken,
-      retryErrors: params?.retryErrors === true,
-    });
-    startedSessionIds.push(sess.sessionId);
+    try {
+      await startSessionSequentialRun({
+        sessionId: sess.sessionId,
+        googleToken: params?.googleToken,
+        retryErrors: params?.retryErrors === true,
+      });
+      startedSessionIds.push(sess.sessionId);
+    } catch (err: any) {
+      failedSessions.push({
+        sessionId: sess.sessionId,
+        error: err?.message || 'Không thể khởi động phiên.',
+      });
+    }
+  }
+
+  if (startedSessionIds.length === 0 && alreadyRunningSessionIds.length === 0 && failedSessions.length > 0) {
+    throw new Error(failedSessions[0].error);
   }
 
   if (startedSessionIds.length > 1) {
@@ -3673,6 +3719,7 @@ export async function startParallelSessionsRun(params?: {
     startedSessionIds,
     queuedSessionIds: [...startedSessionIds, ...alreadyRunningSessionIds],
     alreadyRunningSessionIds,
+    failedSessions,
   };
 }
 
