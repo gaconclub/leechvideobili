@@ -10676,7 +10676,7 @@ async function runDerivativePipeline(
             characterRefs: params.characterRefs,
             allowFreeCostumeChange,
           }),
-          95_000,
+          imgEngine === 'muse2api' ? 180_000 : 95_000,
           `Tạo ảnh phân cảnh #${i + 1}`
         );
         sc.sceneImageDataUrl = imgRes.dataUrl;
