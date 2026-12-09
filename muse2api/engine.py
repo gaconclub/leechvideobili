@@ -472,6 +472,15 @@ class MuseEngine:
                     account_id: str | None = None, wait_timeout: float | None = None):
         desired_proxy = (getattr(self.cfg, "proxy_url", "") or "").strip()
         if desired_proxy != getattr(self, "_active_proxy_url", ""):
+            # 若其他并发线程仍持有隔离 BrowserContext，先短暂等待其释放再重启浏览器切换代理，避免互相杀掉进程
+            wait_other_end = time.time() + 25.0
+            while time.time() < wait_other_end:
+                with self._contexts_lock:
+                    my_ctx = self.current_context_id
+                    other_active = [c for c in self._active_contexts if c != my_ctx]
+                if not other_active:
+                    break
+                time.sleep(0.3)
             self._last_http_renew.clear()
             self.stop()
             self.start()
@@ -1236,9 +1245,13 @@ class MuseEngine:
                 var r = m.getBoundingClientRect ? m.getBoundingClientRect() : {width: 0, height: 0};
                 var w = m.videoWidth || m.naturalWidth || r.width || 0;
                 var h = m.videoHeight || m.naturalHeight || r.height || 0;
-                return s.indexOf('blob:') === 0 || s.indexOf('data:image/') === 0 || (w >= 20 && h >= 20);
+                return s.indexOf('blob:') === 0 || s.indexOf('data:image/') === 0 || (w >= 16 && h >= 16) || !m.complete;
             });
             if (media.length > 0) return 'thumb';
+
+            if (composer.querySelector('[role="progressbar"], [aria-busy="true"], [data-testid*="uploading" i]')) {
+                return 'uploading';
+            }
         }
         return '';
     })()"""
@@ -1247,6 +1260,15 @@ class MuseEngine:
         var ta = document.querySelector('textarea');
         var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
         var composer = (ta && ta.closest('form')) || (ov && (ov.closest('form') || (ov.parentElement && ov.parentElement.parentElement && ov.parentElement.parentElement.parentElement))) || null;
+        if (!composer && ta) {
+            var p = ta.parentElement;
+            for (var depth = 0; depth < 6 && p; depth++) {
+                if (p.querySelector && !p.querySelector('div[class*="hatch-chat-groupable-bubble"]')) {
+                    composer = p;
+                }
+                p = p.parentElement;
+            }
+        }
         var scope = composer || document;
         var chips = scope.querySelectorAll('[data-testid*="attachment" i], [data-testid*="preview" i], [data-testid*="thumbnail" i]');
         if (chips.length > 0) return chips.length;
@@ -1264,7 +1286,7 @@ class MuseEngine:
                 var r = m.getBoundingClientRect ? m.getBoundingClientRect() : {width: 0, height: 0};
                 var w = m.videoWidth || m.naturalWidth || r.width || 0;
                 var h = m.videoHeight || m.naturalHeight || r.height || 0;
-                return s.indexOf('blob:') === 0 || s.indexOf('data:image/') === 0 || (w >= 20 && h >= 20);
+                return s.indexOf('blob:') === 0 || s.indexOf('data:image/') === 0 || (w >= 16 && h >= 16) || !m.complete;
             });
             if (media.length > 0) return media.length;
         }
@@ -1277,7 +1299,8 @@ class MuseEngine:
         except Exception:
             return 0
 
-    def _wait_attached_confirmed(self, timeout: float = 14.0, min_count: int = 1) -> str:
+    def _wait_attached_confirmed(self, timeout: float = 18.0, min_count: int = 1) -> str:
+        is_proxied = bool((getattr(self.cfg, "proxy_url", "") or "").strip())
         deadline = time.time() + timeout
         last_state = ""
         while time.time() < deadline:
@@ -1285,24 +1308,34 @@ class MuseEngine:
                 state = self.page.js(self._CHECK_ATTACHED_JS)
                 if state:
                     last_state = str(state)
+                    if last_state == "uploading":
+                        time.sleep(0.35)
+                        continue
                     cnt = self._composer_attachment_count()
                     if min_count <= 1 or cnt >= min_count:
-                        upload_wait_end = time.time() + 5.0
+                        upload_wait_end = time.time() + (22.0 if is_proxied else 10.0)
                         while time.time() < upload_wait_end:
                             uploading = self.page.js("""(function(){
                                 var ta = document.querySelector('textarea');
                                 var c = (ta && ta.closest('form')) || null;
+                                if (!c && ta) {
+                                    var p = ta.parentElement;
+                                    for (var d = 0; d < 6 && p; d++) {
+                                        if (p.querySelector && !p.querySelector('div[class*="hatch-chat-groupable-bubble"]')) c = p;
+                                        p = p.parentElement;
+                                    }
+                                }
                                 if (!c) return false;
-                                return !!(c.querySelector('[role="progressbar"]') || c.querySelector('[data-testid*="uploading" i]'));
+                                return !!(c.querySelector('[role="progressbar"]') || c.querySelector('[aria-busy="true"]') || c.querySelector('[data-testid*="uploading" i]'));
                             })()""")
                             if not uploading:
                                 break
-                            time.sleep(0.25)
+                            time.sleep(0.3)
                         return str(state)
             except Exception:
                 pass
             time.sleep(0.3)
-        return last_state
+        return "" if last_state == "uploading" else last_state
 
     def _mark_composer_file_input(self, allow_multiple: bool = False) -> bool:
         return bool(self.page.js("""(function(allowMulti){
@@ -1314,6 +1347,15 @@ class MuseEngine:
             var ta = document.querySelector('textarea');
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
             var composer = (ta && ta.closest('form')) || (ov && ov.closest('form')) || null;
+            if (!composer && ta) {
+                var p = ta.parentElement;
+                for (var d = 0; d < 6 && p; d++) {
+                    if (p.querySelector && !p.querySelector('div[class*="hatch-chat-groupable-bubble"]') && p.querySelector('input[type="file"]')) {
+                        composer = p;
+                    }
+                    p = p.parentElement;
+                }
+            }
             var input = null;
             if (composer) {
                 input = inputs.find(function(x){
@@ -1446,6 +1488,20 @@ class MuseEngine:
             if not node_id:
                 return False
             self.page.send("DOM.setFileInputFiles", {"nodeId": node_id, "files": tmp_paths})
+            # 若 1.5s 内站点尚未开始渲染预览或上传进度条，主动补发一次 input/change 事件唤醒 React onChange
+            time.sleep(0.35)
+            try:
+                has_ui = self.page.js(self._CHECK_ATTACHED_JS)
+                if not has_ui:
+                    self.page.js("""(function(){
+                        var inp = document.querySelector('input[type="file"][data-muse2api-upload="1"]');
+                        if (inp && inp.files && inp.files.length > 0) {
+                            inp.dispatchEvent(new Event('input', {bubbles: true}));
+                            inp.dispatchEvent(new Event('change', {bubbles: true}));
+                        }
+                    })()""")
+            except Exception:
+                pass
             return True
         except Exception as exc:
             log.warning("CDP DOM.setFileInputFiles 附加参考图失败（将回退 JS DataTransfer）: %s", exc)
@@ -1468,6 +1524,12 @@ class MuseEngine:
         if not clean_list:
             return
 
+        is_proxied = bool((getattr(self.cfg, "proxy_url", "") or "").strip())
+        step1_timeout = 26.0 if is_proxied else 16.0
+        step2_timeout = 20.0 if is_proxied else 12.0
+        step3_timeout = 28.0 if is_proxied else 18.0
+        per_item_timeout = 14.0 if is_proxied else 9.0
+
         os.makedirs(self.cfg.data_dir, exist_ok=True)
         prepared: list[tuple[str, str, str]] = []  # (tmp_path, b64, mime)
         try:
@@ -1487,12 +1549,16 @@ class MuseEngine:
 
             tmp_paths = [p[0] for p in prepared]
             target_cnt = len(tmp_paths)
-            self._wait_composer_ready(self.page, timeout=10.0)
+            self._wait_composer_ready(self.page, timeout=(16.0 if is_proxied else 10.0))
             self._clear_attachments()
 
-            # 1) 尝试一次性 CDP 多文件注入
-            if self._attach_via_cdp(tmp_paths):
-                state = self._wait_attached_confirmed(timeout=14.0, min_count=target_cnt)
+            # 1) 尝试一次性 CDP 多文件注入（若多图失败则回落单图 CDP）
+            cdp_ok = self._attach_via_cdp(tmp_paths)
+            if not cdp_ok and target_cnt > 1:
+                cdp_ok = self._attach_via_cdp([tmp_paths[0]])
+
+            if cdp_ok:
+                state = self._wait_attached_confirmed(timeout=step1_timeout, min_count=target_cnt)
                 cur_cnt = self._composer_attachment_count()
                 if state and (target_cnt == 1 or cur_cnt >= target_cnt):
                     time.sleep(0.5)
@@ -1505,31 +1571,35 @@ class MuseEngine:
                         before_c = self._composer_attachment_count()
                         p_path, p_b64, p_mime = prepared[idx]
                         self._attach_via_cdp([p_path])
-                        self._wait_attached_confirmed(timeout=8.0, min_count=before_c + 1)
+                        self._wait_attached_confirmed(timeout=per_item_timeout, min_count=before_c + 1)
                         if self._composer_attachment_count() <= before_c:
                             self._paste_image_js(p_b64, p_mime, filename=f"character_ref_{idx + 1}")
-                            self._wait_attached_confirmed(timeout=8.0, min_count=before_c + 1)
+                            self._wait_attached_confirmed(timeout=per_item_timeout, min_count=before_c + 1)
                     time.sleep(0.5)
                     return
 
-            # 2) 回退：逐张 JS DataTransfer + ClipboardEvent paste
+            # 2) 回退：先单独 JS DataTransfer，若未确认再独立执行 ClipboardEvent Paste（避免并发冲突重复上传）
             log.warning("CDP 原生附加参考图未完全确认，回退 JS DataTransfer/Paste 重试...")
             self._clear_attachments()
             try:
                 attached_ok = 0
                 for idx, (_, p_b64, p_mime) in enumerate(prepared):
                     self._mark_composer_file_input(allow_multiple=(target_cnt > 1))
+                    before_c = self._composer_attachment_count()
                     if idx == 0:
-                        res_obj = self._inject_image_js(p_b64, p_mime, also_paste=True, filename=f"character_ref_{idx + 1}")
-                        if res_obj.get("ok") and self._wait_attached_confirmed(timeout=10.0, min_count=1):
+                        res_obj = self._inject_image_js(p_b64, p_mime, also_paste=False, filename=f"character_ref_{idx + 1}")
+                        if res_obj.get("ok") and self._wait_attached_confirmed(timeout=step2_timeout, min_count=1):
                             attached_ok = max(1, self._composer_attachment_count())
+                        else:
+                            if self._paste_image_js(p_b64, p_mime, filename=f"character_ref_{idx + 1}"):
+                                if self._wait_attached_confirmed(timeout=step2_timeout, min_count=1):
+                                    attached_ok = max(1, self._composer_attachment_count())
                     else:
-                        before_c = self._composer_attachment_count()
                         if self._paste_image_js(p_b64, p_mime, filename=f"character_ref_{idx + 1}"):
-                            self._wait_attached_confirmed(timeout=8.0, min_count=before_c + 1)
+                            self._wait_attached_confirmed(timeout=per_item_timeout, min_count=before_c + 1)
                         if self._composer_attachment_count() <= before_c:
-                            self._inject_image_js(p_b64, p_mime, also_paste=True, filename=f"character_ref_{idx + 1}")
-                            self._wait_attached_confirmed(timeout=8.0, min_count=before_c + 1)
+                            self._inject_image_js(p_b64, p_mime, also_paste=False, filename=f"character_ref_{idx + 1}")
+                            self._wait_attached_confirmed(timeout=per_item_timeout, min_count=before_c + 1)
                         attached_ok = self._composer_attachment_count()
                 if attached_ok >= 1:
                     time.sleep(0.5)
@@ -1540,19 +1610,19 @@ class MuseEngine:
             # 3) 最终兜底：强制刷新 /thread/new 并用 CDP 逐张挂载
             log.warning("参考图二次确认失败，正在强制刷新 /thread/new 重试一次...")
             self.reset_thread(for_chat=False, force=True)
-            self._wait_composer_ready(self.page, timeout=12.0)
+            self._wait_composer_ready(self.page, timeout=(18.0 if is_proxied else 12.0))
             self._clear_attachments()
-            if self._attach_via_cdp(tmp_paths) and self._wait_attached_confirmed(timeout=16.0, min_count=1):
+            if self._attach_via_cdp(tmp_paths) and self._wait_attached_confirmed(timeout=step3_timeout, min_count=1):
                 cur_cnt = self._composer_attachment_count()
                 if target_cnt > 1 and cur_cnt < target_cnt:
                     for idx in range(cur_cnt, target_cnt):
                         before_c = self._composer_attachment_count()
                         p_path, p_b64, p_mime = prepared[idx]
                         self._attach_via_cdp([p_path])
-                        self._wait_attached_confirmed(timeout=8.0, min_count=before_c + 1)
+                        self._wait_attached_confirmed(timeout=per_item_timeout, min_count=before_c + 1)
                         if self._composer_attachment_count() <= before_c:
                             self._paste_image_js(p_b64, p_mime, filename=f"character_ref_{idx + 1}")
-                            self._wait_attached_confirmed(timeout=8.0, min_count=before_c + 1)
+                            self._wait_attached_confirmed(timeout=per_item_timeout, min_count=before_c + 1)
                 time.sleep(0.5)
                 return
 
