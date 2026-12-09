@@ -7604,7 +7604,7 @@ async function startServer() {
     try {
       const body = (req.body || {}) as {
         mode?: 'disabled' | 'selected' | 'auto_non_vn';
-        applyScope?: 'video_and_auth' | 'always';
+        applyScope?: 'video_only' | 'always' | 'video_and_auth';
         selectedProxyId?: string;
         preferredCountries?: string[];
       };
@@ -7722,8 +7722,9 @@ async function startServer() {
         sourceAction: 'manual_dispatch',
         ...body,
       });
-      // When Studio dispatches a production order, create an isolated session in the new AI Coordination Center
       let coordinationSession: any = null;
+      let autoStarted = false;
+      let autoStartError = '';
       const action = String(body.sourceAction || 'manual_dispatch');
       if (action === 'manual_dispatch' || action === 'generate_video' || body.createCoordinationSession === true) {
         const googleToken = extractOptionalGoogleBearerToken(req.headers.authorization);
@@ -7748,8 +7749,19 @@ async function startServer() {
           },
           googleToken
         );
+        if (body.autoStart === true && coordinationSession?.sessionId) {
+          try {
+            coordinationSession = await startSessionSequentialRun({
+              sessionId: coordinationSession.sessionId,
+              googleToken,
+            });
+            autoStarted = true;
+          } catch (startErr: any) {
+            autoStartError = startErr?.message || 'Không thể tự động chạy phiên sau khi đẩy.';
+          }
+        }
       }
-      res.json({ ...state, coordinationSession });
+      res.json({ ...state, coordinationSession, autoStarted, autoStartError: autoStartError || undefined });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Không thể đồng bộ chỉ thị từ Studio.' });
     }

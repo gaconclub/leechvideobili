@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import mimetypes
+import urllib.parse
 import urllib.request
 import json
 import logging
@@ -84,6 +85,38 @@ class MuseEngine:
     @current_context_id.setter
     def current_context_id(self, val: str | None):
         self._ensure_local().current_context_id = val
+
+    @property
+    def current_proxy_url(self) -> str:
+        return getattr(self._ensure_local(), "current_proxy_url", "") or ""
+
+    @current_proxy_url.setter
+    def current_proxy_url(self, val: str):
+        self._ensure_local().current_proxy_url = (val or "").strip()
+
+    @staticmethod
+    def _strip_proxy_credentials(proxy_url: str) -> str:
+        clean = (proxy_url or "").strip()
+        if not clean:
+            return ""
+        try:
+            parts = urllib.parse.urlsplit(clean)
+            if parts.scheme and parts.hostname:
+                host = parts.hostname
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                port = f":{parts.port}" if parts.port else ""
+                return f"{parts.scheme.lower()}://{host}{port}"
+        except Exception:
+            pass
+        return re.sub(r"://[^/@]+@", "://", clean)
+
+    @staticmethod
+    def _mask_proxy(proxy_url: str) -> str:
+        clean = (proxy_url or "").strip()
+        if not clean:
+            return ""
+        return re.sub(r"://([^:@/]+):([^@/]+)@", r"://\1:***@", clean)
 
     # ---------------- 浏览器生命周期 ----------------
     def _debug_url(self):
@@ -209,13 +242,22 @@ class MuseEngine:
                 self._active_contexts.discard(ctx_id)
             self.current_context_id = None
         self.current_acc_id = None
+        self.current_proxy_url = ""
 
-    def _open_page(self):
+    def _open_page(self, proxy_url: str = ""):
         """为当前工作线程创建独立的页面。
-        若浏览器主连接存在，则创建独立的 Incognito BrowserContext，实现多账号 Cookies 与会话 100% 隔离。"""
+        若浏览器主连接存在，则创建独立的 Incognito BrowserContext，实现多账号 Cookies 与会话 100% 隔离；
+        当传入 proxy_url 时，仅对该独立 BrowserContext 挂载 CDP proxyServer，不影响其他账号与任务。"""
+        clean_proxy = (proxy_url or "").strip()
+        cdp_proxy = self._strip_proxy_credentials(clean_proxy)
         if self.browser:
             try:
-                res = self.browser.send("Target.createBrowserContext")
+                ctx_params: dict = {}
+                if cdp_proxy:
+                    ctx_params["proxyServer"] = cdp_proxy
+                    ctx_params["proxyBypassList"] = "127.0.0.1,localhost"
+                    log.info("[MuseEngine] Tạo BrowserContext cách ly với proxy riêng: %s", self._mask_proxy(cdp_proxy))
+                res = self.browser.send("Target.createBrowserContext", ctx_params or None)
                 ctx_id = res.get("result", {}).get("browserContextId")
                 if ctx_id:
                     self.current_context_id = ctx_id
@@ -236,7 +278,14 @@ class MuseEngine:
                                   {"behavior": "allow", "downloadPath": self.cfg.download_dir})
                         return page
             except Exception as exc:
+                if cdp_proxy:
+                    raise MuseGenerationError(
+                        f"Không thể gắn proxy riêng {self._mask_proxy(cdp_proxy)} cho phiên trình duyệt: {exc}"
+                    ) from exc
                 log.warning("Target.createBrowserContext 创建隔离上下文失败，回退到普通标签页: %s", exc)
+
+        if cdp_proxy:
+            raise MuseGenerationError(f"Trình duyệt chưa sẵn sàng để gắn proxy riêng {self._mask_proxy(cdp_proxy)}")
 
         import requests
         tgt = requests.put(
@@ -387,25 +436,55 @@ class MuseEngine:
             out[name] = {"value": c.get("value", ""), "expires": exp}
         return out
 
+    # Chọn đúng ô nhập chat đang hiển thị của composer (tránh chọn nhầm textarea ẩn/mirror của react-textarea-autosize hoặc dialog)
+    _PICK_TA_FN = (
+        "function _pickTa(){"
+        "var list=Array.from(document.querySelectorAll('textarea'));"
+        "var vis=list.filter(function(el){"
+        "  if(!el||el.disabled||el.readOnly)return false;"
+        "  if(el.getAttribute('aria-hidden')==='true')return false;"
+        "  var cs=getComputedStyle(el);"
+        "  if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity||'1')===0)return false;"
+        "  var r=el.getBoundingClientRect();"
+        "  return r.width>=40&&r.height>=16;"
+        "});"
+        "if(vis.length){"
+        "  vis.sort(function(a,b){"
+        "    var sa=(a.closest('form')?100000:0)+(!a.closest('[role=\"dialog\"]')?50000:0)+a.getBoundingClientRect().top;"
+        "    var sb=(b.closest('form')?100000:0)+(!b.closest('[role=\"dialog\"]')?50000:0)+b.getBoundingClientRect().top;"
+        "    return sb-sa;"
+        "  });"
+        "  return vis[0];"
+        "}"
+        "return list[0]||null;"
+        "}"
+    )
+
     def _wait_ws_ready(self, page: CDP, timeout: float = 15.0) -> bool:
         """等待 muse.ai 页面完成 React hydration 且不再处于 Connecting... 状态。"""
         deadline = time.time() + timeout
+        last_state = "timeout"
         while time.time() < deadline:
             try:
-                st = page.js("""(function(){
+                st = page.js("(function(){" + self._PICK_TA_FN + """
                     if (document.readyState !== 'complete') return 'loading';
-                    if (!document.querySelector('textarea')) return 'no-ta';
+                    if (!_pickTa()) return 'no-ta';
                     var h = document.querySelector('[data-hatch-shell-hydration-state]');
                     if (h && h.getAttribute('data-hatch-shell-hydration-state') !== 'hydrated') return 'hydrating';
-                    var b = document.body ? (document.body.innerText || '') : '';
+                    var mainEl = document.querySelector('main, [role="main"]') || document.body;
+                    var b = mainEl ? (mainEl.innerText || '') : '';
                     if (b.indexOf('Connecting...') !== -1) return 'connecting';
                     return 'ready';
                 })()""")
+                if st:
+                    last_state = str(st)
                 if st == "ready":
+                    self._last_ws_state = "ready"
                     return True
             except Exception:
                 pass
             time.sleep(0.08)
+        self._last_ws_state = last_state
         return False
 
     def reset_thread(self, for_chat: bool = False, force: bool = False):
@@ -414,7 +493,7 @@ class MuseEngine:
         if not self.page:
             return
         try:
-            needs_nav = True if force else self.page.js("""(function(forChat){
+            needs_nav = True if force else self.page.js("(function(forChat){" + self._PICK_TA_FN + """
                 var d = document.querySelector('[role="dialog"]');
                 if (d) {
                     var b = d.querySelector('button[aria-label*="close" i], button');
@@ -426,9 +505,10 @@ class MuseEngine:
                 var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                     || document.querySelector('button[aria-label*="Stop" i]')
                     || document.querySelector('button[aria-label*="停止"]'));
-                var bodyTxt = document.body ? (document.body.innerText || '') : '';
+                var mainEl = document.querySelector('main, [role="main"]') || document.body;
+                var bodyTxt = mainEl ? (mainEl.innerText || '') : '';
                 var hasStuck = bodyTxt.indexOf('Still sending') !== -1 || bodyTxt.indexOf('Connecting...') !== -1;
-                if (hasStop || hasStuck || hasAtts) return true;
+                if (hasStop || hasStuck || hasAtts || !_pickTa()) return true;
                 if (forChat) {
                     return bubbleCount >= 24;
                 }
@@ -439,15 +519,27 @@ class MuseEngine:
                 t_end = time.time() + 18.0
                 while time.time() < t_end:
                     time.sleep(0.12)
-                    ready = self.page.js("""(function(){
+                    ready = self.page.js("(function(){" + self._PICK_TA_FN + """
                         return document.readyState === 'complete'
-                            && !!document.querySelector('textarea')
+                            && !!_pickTa()
                             && document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length === 0;
                     })()""")
                     if ready:
                         break
-            is_proxied = bool((getattr(self.cfg, "proxy_url", "") or "").strip())
-            self._wait_ws_ready(self.page, timeout=(22.0 if is_proxied else 15.0))
+            is_proxied = bool(self.current_proxy_url or (getattr(self.cfg, "proxy_url", "") or "").strip())
+            ws_ok = self._wait_ws_ready(self.page, timeout=(22.0 if is_proxied else 15.0))
+            if not ws_ok:
+                ws_state = getattr(self, "_last_ws_state", "unknown")
+                log.warning("muse.ai trang chưa sẵn sàng sau reset_thread (state=%s) — thử nạp lại /thread/new...", ws_state)
+                self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+                ws_ok = self._wait_ws_ready(self.page, timeout=(22.0 if is_proxied else 15.0))
+                if not ws_ok:
+                    ws_state = getattr(self, "_last_ws_state", "unknown")
+                    log.warning("muse.ai vẫn chưa xác nhận ready sau khi nạp lại /thread/new (state=%s)", ws_state)
+                    if ws_state in ("no-ta", "hydrating"):
+                        raise MuseGenerationError(f"Trang muse.ai chưa tải xong ô nhập chat ({ws_state}); hãy kiểm tra mạng hoặc proxy")
+        except MuseGenerationError:
+            raise
         except Exception:
             pass
 
@@ -456,8 +548,8 @@ class MuseEngine:
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
-                ok = page.js("""(function(){
-                    var ta = document.querySelector('textarea');
+                ok = page.js("(function(){" + self._PICK_TA_FN + """
+                    var ta = _pickTa();
                     if (!ta) return false;
                     var hasInp = document.querySelectorAll('input[type="file"]').length > 0;
                     return !!hasInp;
@@ -470,24 +562,16 @@ class MuseEngine:
         return False
 
     def ensure_page(self, cookies: dict, expires: dict | None = None,
-                    account_id: str | None = None, wait_timeout: float | None = None):
-        desired_proxy = (getattr(self.cfg, "proxy_url", "") or "").strip()
-        if desired_proxy != getattr(self, "_active_proxy_url", ""):
-            # 若其他并发线程仍持有隔离 BrowserContext，先短暂等待其释放再重启浏览器切换代理，避免互相杀掉进程
-            wait_other_end = time.time() + 25.0
-            while time.time() < wait_other_end:
-                with self._contexts_lock:
-                    my_ctx = self.current_context_id
-                    other_active = [c for c in self._active_contexts if c != my_ctx]
-                if not other_active:
-                    break
-                time.sleep(0.3)
-            self._last_http_renew.clear()
-            self.stop()
-            self.start()
-        if self.page is not None and (account_id is None or getattr(self, "current_acc_id", None) == account_id):
+                    account_id: str | None = None, wait_timeout: float | None = None,
+                    proxy_url: str | None = None):
+        effective_proxy = (proxy_url if proxy_url is not None else (getattr(self.cfg, "proxy_url", "") or "")).strip()
+        if (
+            self.page is not None
+            and (account_id is None or getattr(self, "current_acc_id", None) == account_id)
+            and self.current_proxy_url == effective_proxy
+        ):
             try:
-                if self.page.js("!!document.querySelector('textarea')"):
+                if self.page.js("(function(){" + self._PICK_TA_FN + "return !!_pickTa();})()"):
                     return self.page
             except Exception:
                 pass
@@ -498,21 +582,22 @@ class MuseEngine:
             last_map = {}
             self._last_http_renew = last_map
         now_ts = time.time()
-        if not account_id or (now_ts - last_map.get(account_id, 0) > 600):
+        renew_key = f"{account_id or ''}|{effective_proxy}"
+        if not account_id or (now_ts - last_map.get(renew_key, 0) > 600):
             try:
-                renewed = self.renew_session_http(cookies, expires, wake_vm=True, proxy_url=desired_proxy)
+                renewed = self.renew_session_http(cookies, expires, wake_vm=True, proxy_url=effective_proxy)
                 if renewed.get("cookies"):
                     cookies = renewed["cookies"]
                 if renewed.get("cookies_exp"):
                     expires = renewed["cookies_exp"]
                 if account_id:
-                    last_map[account_id] = now_ts
+                    last_map[renew_key] = now_ts
             except MuseAuthError:
                 raise
             except Exception as e:
                 log.warning("预续签 /api/session 失败（继续尝试浏览器加载）: %s", e)
 
-        page = self._open_page()
+        page = self._open_page(proxy_url=effective_proxy)
         self._apply_cookies(page, cookies, expires)
         page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
 
@@ -527,10 +612,13 @@ class MuseEngine:
         while time.time() < deadline:
             time.sleep(0.25)
             try:
-                if page.js("!!document.querySelector('textarea')"):
+                if page.js("(function(){" + self._PICK_TA_FN + "return !!_pickTa();})()"):
                     self.page = page
                     self.current_acc_id = account_id
-                    self._wait_ws_ready(page, timeout=20.0)
+                    self.current_proxy_url = effective_proxy
+                    ws_ok = self._wait_ws_ready(page, timeout=20.0)
+                    if not ws_ok:
+                        log.warning("ensure_page: trang mở được ô nhập nhưng WebSocket/hydration chậm (state=%s)", getattr(self, "_last_ws_state", "?"))
                     return page
                 # 若超过 22s 页面已 complete 但仍未渲染出 textarea 且非登录页，尝试重导航一次
                 if not retried_nav and (time.time() - t_nav) > 22.0 and (deadline - time.time()) > 15.0:
@@ -545,9 +633,10 @@ class MuseEngine:
             except Exception:
                 pass
         try:
-            if page.js("!!document.querySelector('textarea')"):
+            if page.js("(function(){" + self._PICK_TA_FN + "return !!_pickTa();})()"):
                 self.page = page
                 self.current_acc_id = account_id
+                self.current_proxy_url = effective_proxy
                 self._wait_ws_ready(page, timeout=20.0)
                 return page
         except Exception:  # noqa: BLE001
@@ -567,9 +656,9 @@ class MuseEngine:
         """显式释放当前线程所持有的页面和隔离上下文。"""
         self._close_page()
 
-    def refresh(self, cookies: dict, expires: dict | None = None):
+    def refresh(self, cookies: dict, expires: dict | None = None, proxy_url: str | None = None):
         self._close_page()
-        return self.ensure_page(cookies, expires)
+        return self.ensure_page(cookies, expires, proxy_url=proxy_url)
 
     # ---------------- 额度查询（Settings 面板） ----------------
     # muse.ai 的额度在底部 Settings 菜单 → Settings 项 → 设置面板的
@@ -720,37 +809,51 @@ class MuseEngine:
     # 两个条件缺一不可：Send 按钮只有 React state 里有文字才会渲染 ——
     # 它在，就说明 React 真的收到了输入（不是 DOM value 被改了而已）。
     _SEND_STATE_JS = (
-        "(function(){var ta=document.querySelector('textarea');"
+        "(function(){" + _PICK_TA_FN + "var ta=_pickTa();"
         "var b=[...document.querySelectorAll('button,[role=button]')]"
         ".find(function(x){return /send/i.test(x.getAttribute('aria-label')||'');});"
         "return JSON.stringify({v:ta?ta.value:'',btn:b?(b.disabled?2:1):0});})()"
     )
 
-    def _confirm_prompt_submitted(self, base_user_cnt: int, base_path: str, wait_sec: float = 4.0) -> str:
-        """确认消息确实已提交到 muse.ai 会话（用户气泡增加 / 输入框清空 / 出现停止按钮 / URL 跳转）。"""
+    def _confirm_prompt_submitted(self, base_user_cnt: int, base_agent_cnt: int, base_path: str,
+                                  had_text: bool = True, wait_sec: float = 4.0) -> str:
+        """确认消息确实已提交到 muse.ai 会话（用户气泡增加 / 助手响应增加 / 出现停止按钮 / URL 跳转 / 确认非空后清空）。"""
         deadline = time.time() + wait_sec
+        saw_nonempty = not had_text
         while time.time() < deadline:
             try:
                 raw = self.page.js(
-                    "(function(){"
-                    "var ta=document.querySelector('textarea');"
+                    "(function(){" + self._PICK_TA_FN +
+                    "var ta=_pickTa();"
                     "var bs=[].slice.call(document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]'));"
-                    "var u=0;for(var i=0;i<bs.length;i++){if(/chat-user-bubble/.test(bs[i].className||''))u++;}"
+                    "var u=0,a=0;for(var i=0;i<bs.length;i++){"
+                    "  var cs=bs[i].className||'';"
+                    "  if(/chat-user-bubble/.test(cs))u++;"
+                    "  if(/hatch-agent-bubble-bg/.test(cs))a++;"
+                    "}"
                     "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
                     "||document.querySelector('button[aria-label*=\"Stop\" i]')"
                     "||document.querySelector('button[aria-label*=\"停止\"]'));"
-                    "return JSON.stringify({u:u,val:(ta?ta.value:'').trim().length,stop:stop,path:window.location.pathname||''});"
+                    "return JSON.stringify({u:u,a:a,val:(ta?ta.value:'').trim().length,stop:stop,path:window.location.pathname||''});"
                     "})()"
                 )
                 if raw:
                     st = json.loads(raw)
                     if st.get("u", 0) > base_user_cnt:
                         return "user-bubble"
+                    if st.get("a", 0) > base_agent_cnt:
+                        return "agent-bubble"
                     if st.get("stop"):
                         return "stop-button"
                     if base_path and st.get("path") and st.get("path") != base_path:
                         return "thread-nav"
-                    if st.get("val", 0) == 0:
+                    v_len = int(st.get("val", 0) or 0)
+                    if v_len > 0:
+                        saw_nonempty = True
+                    elif had_text and v_len == 0:
+                        if saw_nonempty:
+                            return "cleared"
+                        # Ngay cả khi textarea vừa bị xóa tức thì ngay khoảnh khắc click
                         return "cleared"
             except Exception:
                 pass
@@ -758,17 +861,21 @@ class MuseEngine:
         return ""
 
     def _send(self, prompt: str):
-        is_proxied = bool((getattr(self.cfg, "proxy_url", "") or "").strip())
+        is_proxied = bool(self.current_proxy_url or (getattr(self.cfg, "proxy_url", "") or "").strip())
         base_user_cnt = self._user_count()
+        base_agent_cnt = self._agent_count()
         try:
             base_path = self.page.js("window.location.pathname || ''") or ""
         except Exception:
             base_path = ""
 
-        # 1. 确保 textarea 滚动到视口中央并获得真实焦点
+        log.info("[MuseEngine] Chuẩn bị gửi prompt lên muse.ai (len=%d, path=%s, proxy=%s)",
+                 len(prompt), base_path, "on" if is_proxied else "off")
+
+        # 1. 确保 visible composer textarea 滚动到视口中央并获得真实焦点
         try:
-            self.page.js("""(function(){
-                var ta = document.querySelector('textarea');
+            self.page.js("(function(){" + self._PICK_TA_FN + """
+                var ta = _pickTa();
                 if (ta) {
                     ta.scrollIntoView({block: 'center', inline: 'nearest'});
                     ta.focus();
@@ -779,12 +886,12 @@ class MuseEngine:
         time.sleep(0.1)
 
         rect = self.page.js(
-            "(function(){var t=document.querySelector('textarea');if(!t)return null;"
+            "(function(){" + self._PICK_TA_FN + "var t=_pickTa();if(!t)return null;"
             "var r=t.getBoundingClientRect();"
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
             "y:Math.round(r.top+r.height/2)});})()")
         if not rect:
-            raise MuseGenerationError("找不到聊天输入框")
+            raise MuseGenerationError("Không tìm thấy ô nhập chat hợp lệ trên trang muse.ai")
         c = json.loads(rect)
         for t in ("mousePressed", "mouseReleased"):
             self.page.send("Input.dispatchMouseEvent",
@@ -792,23 +899,44 @@ class MuseEngine:
                             "button": "left", "clickCount": 1})
         time.sleep(0.1)
 
-        # 触发 React 18 原型 setter 以及 input/change 事件以同步发送按钮状态
+        # 触发 React 18 原型 setter + 重置 _valueTracker + InputEvent 以同步发送按钮状态
         _SETTER_JS = (
-            "(function(t){var ta=document.querySelector('textarea');"
+            "(function(t){" + self._PICK_TA_FN + "var ta=_pickTa();"
             "if(!ta) return 0;"
             "ta.focus();"
+            "if(ta._valueTracker && typeof ta._valueTracker.setValue==='function'){"
+            "  try{ta._valueTracker.setValue('__muse_prev__');}catch(e){}"
+            "}"
             "var s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;"
             "s.call(ta,t);"
-            "ta.dispatchEvent(new Event('input',{bubbles:true}));"
+            "try{ta.dispatchEvent(new InputEvent('input',{bubbles:true,data:t,inputType:'insertText'}));}"
+            "catch(e){ta.dispatchEvent(new Event('input',{bubbles:true}));}"
             "ta.dispatchEvent(new Event('change',{bubbles:true}));"
-            "return (ta.value||'').length;})(%s)")
-        val_len = self.page.js(_SETTER_JS % json.dumps(prompt)) or 0
-        if not val_len and len(prompt) < 500:
-            self.page.send("Input.insertText", {"text": prompt})
-            self.page.js(_SETTER_JS % json.dumps(prompt))
+            "return (ta.value||'').trim().length;})(%s)")
+        val_len = int(self.page.js(_SETTER_JS % json.dumps(prompt)) or 0)
+        if not val_len:
+            try:
+                if len(prompt) <= 4000:
+                    self.page.send("Input.insertText", {"text": prompt})
+                else:
+                    for i in range(0, len(prompt), 1000):
+                        self.page.send("Input.insertText", {"text": prompt[i:i+1000]})
+            except Exception:
+                pass
+            val_len = int(self.page.js(_SETTER_JS % json.dumps(prompt)) or 0)
+        if not val_len:
+            self._debug_dump("fill-fail")
+            raise MuseGenerationError("Không thể điền nội dung prompt vào ô nhập chat trên muse.ai")
 
-        _FIND_SEND_BTN_JS = """(function(){
-            var ta = document.querySelector('textarea');
+        _FIND_SEND_BTN_JS = "(function(){" + self._PICK_TA_FN + """
+            function _isVis(x){
+                if(!x) return false;
+                var cs = getComputedStyle(x);
+                if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity||'1')===0) return false;
+                var r = x.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }
+            var ta = _pickTa();
             var scope = (ta && ta.closest('form')) || null;
             if (!scope && ta) {
                 var p = ta.parentElement;
@@ -818,20 +946,21 @@ class MuseEngine:
                 }
             }
             var root = scope || document;
-            var btns = Array.from(root.querySelectorAll('button,[role="button"]')).filter(function(x){
-                return x.offsetParent !== null;
-            });
+            var btns = Array.from(root.querySelectorAll('button,[role="button"]')).filter(_isVis);
             var b = btns.find(function(x){
                 return /发送|send/i.test(x.getAttribute('aria-label')||'')
                     || /发送|send/i.test(x.getAttribute('data-testid')||'')
                     || /^\\s*send\\s*$/i.test(x.innerText||'');
+            }) || btns.find(function(x){
+                return (x.getAttribute('type')||'').toLowerCase()==='submit';
             }) || null;
             if (!b && root !== document) {
-                b = Array.from(document.querySelectorAll('button,[role="button"]')).filter(function(x){
-                    return x.offsetParent !== null;
-                }).find(function(x){
+                var docBtns = Array.from(document.querySelectorAll('button,[role="button"]')).filter(_isVis);
+                b = docBtns.find(function(x){
                     return /发送|send/i.test(x.getAttribute('aria-label')||'')
                         || /发送|send/i.test(x.getAttribute('data-testid')||'');
+                }) || docBtns.find(function(x){
+                    return (x.getAttribute('type')||'').toLowerCase()==='submit' && !x.closest('[role="dialog"]');
                 }) || null;
             }
             if (!b) return JSON.stringify({state:'no-button'});
@@ -857,7 +986,7 @@ class MuseEngine:
 
         confirm_wait = 6.5 if is_proxied else 4.0
         if btn_info.get("state") == "clicked":
-            confirm = self._confirm_prompt_submitted(base_user_cnt, base_path, wait_sec=confirm_wait)
+            confirm = self._confirm_prompt_submitted(base_user_cnt, base_agent_cnt, base_path, had_text=True, wait_sec=confirm_wait)
             if confirm:
                 log.info("Đã gửi prompt lên muse.ai (button-click:%s, len=%d)", confirm, len(prompt))
                 return "clicked"
@@ -868,15 +997,15 @@ class MuseEngine:
                         "type": t, "x": btn_info["x"], "y": btn_info["y"],
                         "button": "left", "clickCount": 1
                     })
-                confirm = self._confirm_prompt_submitted(base_user_cnt, base_path, wait_sec=3.5)
+                confirm = self._confirm_prompt_submitted(base_user_cnt, base_agent_cnt, base_path, had_text=True, wait_sec=3.5)
                 if confirm:
                     log.info("Đã gửi prompt lên muse.ai (cdp-click:%s, len=%d)", confirm, len(prompt))
                     return "clicked"
 
         # 3. 兜底：Ctrl+Enter 或普通 Enter，并严格验证消息确实进入会话
-        for combo in ({"modifiers": 1}, {}):
+        for combo in ({"modifiers": 2}, {"modifiers": 1}, {}):
             try:
-                self.page.js("var t=document.querySelector('textarea');if(t)t.focus();")
+                self.page.js("(function(){" + self._PICK_TA_FN + "var t=_pickTa();if(t)t.focus();})()")
             except Exception:
                 pass
             for t in ("keyDown", "char", "keyUp"):
@@ -887,13 +1016,13 @@ class MuseEngine:
                     params["text"] = "\r"
                     params["unmodifiedText"] = "\r"
                 self.page.send("Input.dispatchKeyEvent", params)
-            confirm = self._confirm_prompt_submitted(base_user_cnt, base_path, wait_sec=3.0)
+            confirm = self._confirm_prompt_submitted(base_user_cnt, base_agent_cnt, base_path, had_text=True, wait_sec=3.0)
             if confirm:
                 log.info("Đã gửi prompt lên muse.ai (enter:%s, len=%d)", confirm, len(prompt))
                 return "enter-sent"
 
         self._debug_dump("send-fail")
-        log.warning("Gửi prompt lên muse.ai chưa được xác nhận (btn_state=%s, len=%d)", btn_info.get("state"), len(prompt))
+        log.warning("Gửi prompt lên muse.ai chưa được xác nhận (btn_state=%s, val_len=%d, len=%d)", btn_info.get("state"), val_len, len(prompt))
         return "unconfirmed"
 
     # ---------------- 等待生成 ----------------
@@ -906,7 +1035,7 @@ class MuseEngine:
         虚拟列表按滚动位置渲染节点 —— 不滚到底，新消息根本不在 DOM 里。"""
         try:
             self.page.js(
-                "(function(){"
+                "(function(){" + self._PICK_TA_FN +
                 "var els=[...document.querySelectorAll('*')].filter(function(e){"
                 "var s=getComputedStyle(e);"
                 "return (s.overflowY==='auto'||s.overflowY==='scroll')"
@@ -915,7 +1044,7 @@ class MuseEngine:
                 "if(els[0])els[0].scrollTop=els[0].scrollHeight;"
                 "var s=document.scrollingElement||document.body;"
                 "s.scrollTop=s.scrollHeight;"
-                "var el=document.querySelector('textarea');"
+                "var el=_pickTa();"
                 "if(el)el.scrollIntoView({block:'end'});return 1;})()")
         except Exception:  # noqa: BLE001
             pass
@@ -1278,8 +1407,8 @@ class MuseEngine:
         """清除聊天输入框里遗留的附件缩略图（严格限定在输入区内，避免误点侧边栏删除按钮）。"""
         try:
             self.page.js(
-                "(function(){"
-                "var ta=document.querySelector('textarea');"
+                "(function(){" + self._PICK_TA_FN +
+                "var ta=_pickTa();"
                 "var scope=(ta&&ta.closest('form'))||document;"
                 "var btns=Array.from(scope.querySelectorAll('button[aria-label]')).filter(function(b){"
                 "var al=b.getAttribute('aria-label')||'';"
@@ -1293,7 +1422,7 @@ class MuseEngine:
         except Exception:
             pass
 
-    _CHECK_ATTACHED_JS = """(function(){
+    _CHECK_ATTACHED_JS = "(function(){" + _PICK_TA_FN + """
         var btns = Array.from(document.querySelectorAll('button[aria-label], [role="button"][aria-label]'));
         var hasRemove = btns.some(function(b){
             var al = b.getAttribute('aria-label') || '';
@@ -1301,7 +1430,7 @@ class MuseEngine:
         });
         if (hasRemove) return 'remove-global';
 
-        var ta = document.querySelector('textarea');
+        var ta = _pickTa();
         var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
         var composer = (ta && ta.closest('form')) || (ov && (ov.closest('form') || (ov.parentElement && ov.parentElement.parentElement && ov.parentElement.parentElement.parentElement))) || null;
         if (!composer && ta) {
@@ -1344,8 +1473,8 @@ class MuseEngine:
         return '';
     })()"""
 
-    _COMPOSER_ATTACH_COUNT_JS = """(function(){
-        var ta = document.querySelector('textarea');
+    _COMPOSER_ATTACH_COUNT_JS = "(function(){" + _PICK_TA_FN + """
+        var ta = _pickTa();
         var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
         var composer = (ta && ta.closest('form')) || (ov && (ov.closest('form') || (ov.parentElement && ov.parentElement.parentElement && ov.parentElement.parentElement.parentElement))) || null;
         if (!composer && ta) {
@@ -1388,7 +1517,7 @@ class MuseEngine:
             return 0
 
     def _wait_attached_confirmed(self, timeout: float = 18.0, min_count: int = 1) -> str:
-        is_proxied = bool((getattr(self.cfg, "proxy_url", "") or "").strip())
+        is_proxied = bool(self.current_proxy_url or (getattr(self.cfg, "proxy_url", "") or "").strip())
         deadline = time.time() + timeout
         last_state = ""
         while time.time() < deadline:
@@ -1403,8 +1532,8 @@ class MuseEngine:
                     if min_count <= 1 or cnt >= min_count:
                         upload_wait_end = time.time() + (22.0 if is_proxied else 10.0)
                         while time.time() < upload_wait_end:
-                            uploading = self.page.js("""(function(){
-                                var ta = document.querySelector('textarea');
+                            uploading = self.page.js("(function(){" + self._PICK_TA_FN + """
+                                var ta = _pickTa();
                                 var c = (ta && ta.closest('form')) || null;
                                 if (!c && ta) {
                                     var p = ta.parentElement;
@@ -1426,13 +1555,13 @@ class MuseEngine:
         return "" if last_state == "uploading" else last_state
 
     def _mark_composer_file_input(self, allow_multiple: bool = False) -> bool:
-        return bool(self.page.js("""(function(allowMulti){
+        return bool(self.page.js("(function(allowMulti){" + self._PICK_TA_FN + """
             document.querySelectorAll('input[data-muse2api-upload]').forEach(function(x){
                 x.removeAttribute('data-muse2api-upload');
             });
             var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
             if (!inputs.length) return false;
-            var ta = document.querySelector('textarea');
+            var ta = _pickTa();
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
             var composer = (ta && ta.closest('form')) || (ov && ov.closest('form')) || null;
             if (!composer && ta) {
@@ -1463,8 +1592,7 @@ class MuseEngine:
 
     def _inject_image_js(self, b64: str, mime: str, also_paste: bool = False,
                          filename: str = "reference_image") -> dict:
-        _INJECT_JS = """
-        (function(b64, mime, alsoPaste, fname) {
+        _INJECT_JS = "(function(b64, mime, alsoPaste, fname){" + self._PICK_TA_FN + """
             try {
                 var byteChars = atob(b64);
                 var byteNumbers = new Array(byteChars.length);
@@ -1481,7 +1609,7 @@ class MuseEngine:
                 if (!input) {
                     var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
                     if (!inputs.length) return JSON.stringify({ok: false, err: 'no-file-input'});
-                    var ta = document.querySelector('textarea');
+                    var ta = _pickTa();
                     var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
                     var composer = (ta && ta.closest('form')) || (ov && ov.closest('form')) || null;
                     if (composer) {
@@ -1501,7 +1629,7 @@ class MuseEngine:
                 input.dispatchEvent(new Event('change', {bubbles: true}));
 
                 if (alsoPaste) {
-                    var taEl = document.querySelector('textarea');
+                    var taEl = _pickTa();
                     if (taEl && typeof ClipboardEvent === 'function') {
                         try {
                             taEl.focus();
@@ -1520,8 +1648,7 @@ class MuseEngine:
             } catch(e) {
                 return JSON.stringify({ok: false, err: String(e)});
             }
-        })(%s, %s, %s, %s)
-        """
+        })(%s, %s, %s, %s)"""
         raw_res = self.page.js(_INJECT_JS % (
             json.dumps(b64), json.dumps(mime),
             "true" if also_paste else "false", json.dumps(filename)
@@ -1529,10 +1656,9 @@ class MuseEngine:
         return json.loads(raw_res) if isinstance(raw_res, str) else (raw_res or {})
 
     def _paste_image_js(self, b64: str, mime: str, filename: str = "reference_image") -> bool:
-        _PASTE_JS = """
-        (function(b64, mime, fname) {
+        _PASTE_JS = "(function(b64, mime, fname){" + self._PICK_TA_FN + """
             try {
-                var taEl = document.querySelector('textarea');
+                var taEl = _pickTa();
                 if (!taEl || typeof ClipboardEvent !== 'function') return false;
                 var byteChars = atob(b64);
                 var byteNumbers = new Array(byteChars.length);
@@ -1612,7 +1738,7 @@ class MuseEngine:
         if not clean_list:
             return
 
-        is_proxied = bool((getattr(self.cfg, "proxy_url", "") or "").strip())
+        is_proxied = bool(self.current_proxy_url or (getattr(self.cfg, "proxy_url", "") or "").strip())
         step1_timeout = 26.0 if is_proxied else 16.0
         step2_timeout = 20.0 if is_proxied else 12.0
         step3_timeout = 28.0 if is_proxied else 18.0
@@ -1729,8 +1855,12 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None) -> dict:
-        self.ensure_page(cookies, expires, account_id=account_id, wait_timeout=timeout)
+                 stop_event=None, proxy_url: str | None = None) -> dict:
+        effective_proxy = (proxy_url if proxy_url is not None else (getattr(self.cfg, "proxy_url", "") or "")).strip()
+        log.info("[MuseEngine] Bắt đầu tác vụ %s (account=%s, proxy=%s, refs=%d, prompt_len=%d)",
+                 expect, account_id or "-", self._mask_proxy(effective_proxy) or "direct",
+                 len(reference_images or []) + (1 if reference_image else 0), len(prompt or ""))
+        self.ensure_page(cookies, expires, account_id=account_id, wait_timeout=timeout, proxy_url=proxy_url)
         self.reset_thread(for_chat=False)
         self._scroll_bottom()
         all_refs: list[str] = []
@@ -1739,7 +1869,9 @@ class MuseEngine:
             if c and c not in all_refs:
                 all_refs.append(c)
         if all_refs:
+            log.info("[MuseEngine] Đang đính kèm %d ảnh tham chiếu lên muse.ai...", len(all_refs))
             self._attach_images(all_refs)
+            log.info("[MuseEngine] Đã xác nhận đính kèm ảnh tham chiếu lên muse.ai")
         else:
             self._clear_attachments()
         atts_before = self.attachments()
@@ -1747,8 +1879,10 @@ class MuseEngine:
         base = atts_before[-1] if atts_before else {}
         baseline_src = base.get("src") or ""
         base_agent_cnt = self._agent_count()
-        if self._send(prompt) not in ("clicked", "enter-sent"):
+        send_res = self._send(prompt)
+        if send_res not in ("clicked", "enter-sent"):
             raise MuseGenerationError("Không thể gửi lệnh lên muse.ai (nút Gửi không phản hồi hoặc chưa kết nối WebSocket)")
+        log.info("[MuseEngine] Đã gửi lệnh (%s) — đang chờ muse.ai trả về %s...", send_res, expect)
         att = self._wait_attachment(
             baseline_src, timeout, expect, on_progress=on_progress,
             base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),

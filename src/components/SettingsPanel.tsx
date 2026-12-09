@@ -102,7 +102,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [museAccCookie, setMuseAccCookie] = useState('');
   const [busyMuse2Action, setBusyMuse2Action] = useState<string>('');
   const [museProxyOverview, setMuseProxyOverview] = useState<{
-    binding: { mode: 'disabled' | 'selected' | 'auto_non_vn'; applyScope: 'video_and_auth' | 'always'; selectedProxyId: string };
+    binding: { mode: 'disabled' | 'selected' | 'auto_non_vn'; applyScope: 'video_only' | 'always'; selectedProxyId: string };
     selectedProxy: { id: string; countryCode: string; countryName: string; latencyMs?: number } | null;
     recommendedProxy: { id: string; countryCode: string; countryName: string; latencyMs?: number } | null;
     stats: { availableNonVnCount: number; museReadyCount: number };
@@ -157,7 +157,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       setMuseProxyOverview(data);
       setMuse2Notice(
         mode === 'auto_non_vn'
-          ? 'Đã bật tự động dùng & xoay Proxy ngoài VN cho Đăng nhập & Tạo Video AI Muse.'
+          ? 'Đã bật tự động gắn Proxy ngoài VN riêng cho tài khoản nhận lệnh tạo Video AI Muse (Dịch/Phân tích/Ảnh vẫn dùng mạng thường).'
           : 'Đã tắt dùng Proxy riêng cho AI Muse (kết nối trực tiếp).'
       );
     } catch (err: any) {
@@ -1098,7 +1098,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               <div className="rounded-xl bg-white dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-400/20 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
                 <div className="space-y-1">
                   <div className="font-bold text-slate-900 dark:text-white">
-                    Proxy vượt chặn tạo Video AI Muse (Ngoài Việt Nam)
+                    Proxy riêng cho lệnh Tạo Video AI Muse (Chỉ gán vào tài khoản nhận lệnh)
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                     Chế độ:{' '}
@@ -1112,9 +1112,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     {' · '}
                     Kho sẵn sàng: {museProxyOverview?.stats?.museReadyCount ?? 0} thông cổng muse.ai /{' '}
                     {museProxyOverview?.stats?.availableNonVnCount ?? 0} ngoài VN
-                    {museProxyOverview?.museServer?.enabled && museProxyOverview.museServer.proxyUrl
-                      ? ` · Đang gắn: ${museProxyOverview.museServer.proxyUrl}`
-                      : ''}
+                    {museProxyOverview?.binding?.applyScope === 'always'
+                      ? ' · Phạm vi: Toàn bộ Muse2API'
+                      : ' · Phạm vi: Chỉ tài khoản tạo Video (Dịch/Ảnh dùng mạng thường)'}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
