@@ -116,21 +116,6 @@ class Config:
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
 
-    # 代理设置（支持 http:// / https:// / socks4:// / socks5://）
-    proxy_url: str = field(default_factory=lambda: _env("MUSE2API_PROXY", "").strip())
-
-    def __post_init__(self):
-        if not self.proxy_url and os.path.isfile(self.proxy_file):
-            try:
-                import json
-                with open(self.proxy_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                saved = str((data or {}).get("proxy_url") or "").strip()
-                if saved:
-                    self.proxy_url = saved
-            except Exception:
-                pass
-
     @property
     def data_dir(self) -> str:
         return os.path.join(self.base_dir, "data")
@@ -155,19 +140,6 @@ class Config:
     @property
     def tasks_file(self) -> str:
         return os.path.join(self.data_dir, "tasks.json")
-
-    @property
-    def proxy_file(self) -> str:
-        return os.path.join(self.data_dir, "proxy_config.json")
-
-    def save_proxy_config(self, proxy_url: str) -> str:
-        import json
-        clean = (proxy_url or "").strip()
-        self.proxy_url = clean
-        os.makedirs(self.data_dir, exist_ok=True)
-        with open(self.proxy_file, "w", encoding="utf-8") as f:
-            json.dump({"proxy_url": clean}, f, ensure_ascii=False, indent=2)
-        return clean
 
     def ensure_dirs(self):
         for d in (self.base_dir, self.data_dir, self.media_dir, self.download_dir,

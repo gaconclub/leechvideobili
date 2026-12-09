@@ -10,7 +10,6 @@ import {
   X,
   Cpu,
   Activity,
-  Globe,
 } from 'lucide-react';
 import { ServerCapabilitiesStatus } from '../types/bilibili';
 import { APP_VERSION } from '../version';
@@ -22,7 +21,6 @@ export type AppNavTab =
   | 'studio'
   | 'command_center'
   | 'production_monitor'
-  | 'proxy_scanner'
   | 'settings'
   | 'update';
 
@@ -40,7 +38,6 @@ interface SidebarProps {
   activeProductionProgressPct?: number;
   activeProductionRunning?: boolean;
   openIncidentsCount?: number;
-  proxyAliveCount?: number;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -57,7 +54,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeProductionProgressPct,
   activeProductionRunning = false,
   openIncidentsCount = 0,
-  proxyAliveCount = 0,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -234,26 +230,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
               HỆ THỐNG &amp; DỮ LIỆU
             </div>
             <ul className="space-y-1 text-xs sm:text-[13px]">
-              <li>
-                <button
-                  type="button"
-                  onClick={() => handleNavClick('proxy_scanner')}
-                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-medium transition cursor-pointer ${
-                    normalizedTab === 'proxy_scanner'
-                      ? 'bg-gradient-to-r from-violet-600/15 via-violet-500/10 to-cyan-500/10 dark:from-violet-600/35 dark:to-cyan-500/15 text-slate-900 dark:text-white border border-violet-400/45 shadow-sm'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-white/5 border border-transparent'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Globe className="w-4 h-4 text-cyan-600 dark:text-cyan-300 shrink-0" />
-                    <span className="truncate">Scan Proxy</span>
-                  </span>
-                  <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-md bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-400/25 font-semibold whitespace-nowrap">
-                    {proxyAliveCount > 0 ? `${proxyAliveCount} sống` : 'Quét'}
-                  </span>
-                </button>
-              </li>
-
               <li>
                 <button
                   type="button"
