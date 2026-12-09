@@ -290,7 +290,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         engine._last_http_renew[acc_id] = last_sync
         return acc
     try:
-        res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=wake_vm)
+        res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"),
+                                        wake_vm=wake_vm, proxy_url=CFG.proxy_url)
         engine._last_http_renew[acc_id] = now
         if res.get("cookies"):
             store.update_account(acc_id, cookies=res["cookies"],
@@ -1602,7 +1603,67 @@ def admin_status(_=Depends(auth)):
                    "image_timeout": CFG.image_timeout,
                    "video_timeout": CFG.video_timeout,
                    "host": CFG.host, "port": CFG.port,
-                   "public_base": base},
+                   "public_base": base,
+                   "proxy_url": _mask_proxy_url(CFG.proxy_url),
+                   "proxy_enabled": bool((CFG.proxy_url or "").strip())},
+    }
+
+
+def _mask_proxy_url(url: str) -> str:
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    return re.sub(r"://([^:@/]+):([^@/]+)@", r"://\1:***@", clean)
+
+
+def _validate_proxy_url(url: str) -> str:
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    if not re.match(r"^(https?|socks4|socks5)://[^\s]+$", clean, re.I):
+        raise HTTPException(400, "无效代理格式，仅支持 http://, https://, socks4://, socks5://")
+    return clean
+
+
+class ProxyConfigRequest(BaseModel):
+    proxy_url: str = ""
+    restart_browser: bool = True
+
+
+@app.get("/admin/proxy")
+def get_admin_proxy(_=Depends(auth)):
+    import importlib.util
+    return {
+        "proxy_url": _mask_proxy_url(CFG.proxy_url),
+        "enabled": bool((CFG.proxy_url or "").strip()),
+        "active_browser_proxy": _mask_proxy_url(getattr(engine, "_active_proxy_url", "")),
+        "browser_running": bool(engine.proc and engine.proc.poll() is None),
+        "has_pysocks": importlib.util.find_spec("socks") is not None,
+    }
+
+
+@app.post("/admin/proxy")
+def set_admin_proxy(req: ProxyConfigRequest, _=Depends(auth)):
+    clean = _validate_proxy_url(req.proxy_url)
+    changed = clean != (CFG.proxy_url or "").strip()
+    CFG.save_proxy_config(clean)
+    engine._last_http_renew.clear()
+    restarted = False
+    if req.restart_browser and changed and not GEN_LOCK.locked():
+        try:
+            if engine.proc and engine.proc.poll() is None:
+                engine.stop()
+                restarted = True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("切换代理时关闭旧浏览器失败: %s", exc)
+    import importlib.util
+    return {
+        "ok": True,
+        "changed": changed,
+        "restarted": restarted,
+        "proxy_url": _mask_proxy_url(CFG.proxy_url),
+        "enabled": bool(CFG.proxy_url),
+        "has_pysocks": importlib.util.find_spec("socks") is not None,
     }
 
 
@@ -1995,7 +2056,8 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
     if not acc or not acc.get("cookies"):
         return {"ok": False, "id": aid, "label": (acc or {}).get("label", aid), "error": "账号无有效 cookie"}
     try:
-        res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=True)
+        res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"),
+                                        wake_vm=True, proxy_url=CFG.proxy_url)
         store.update_account(
             aid,
             cookies=res["cookies"],

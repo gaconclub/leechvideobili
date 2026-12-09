@@ -46,10 +46,11 @@ class MuseEngine:
         self.proc: subprocess.Popen | None = None
         self.browser: CDP | None = None
         self._local = threading.local()
-        self._start_lock = threading.Lock()
+        self._start_lock = threading.RLock()
         self._active_contexts: set[str] = set()
         self._contexts_lock = threading.Lock()
         self._last_http_renew: dict[str, float] = {}
+        self._active_proxy_url: str = ""
         self._log = None
         os.makedirs(cfg.profile_dir, exist_ok=True)
 
@@ -90,57 +91,79 @@ class MuseEngine:
 
     def start(self):
         with self._start_lock:
+            desired_proxy = (getattr(self.cfg, "proxy_url", "") or "").strip()
             if self.proc and self.proc.poll() is None and self.browser:
-                return
-        env = dict(os.environ)
-        env.setdefault("HOME", self.cfg.home_dir)
-        env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
-        args = [
-            self.cfg.chromium,
-            "--headless=new", "--no-sandbox", "--disable-gpu",
-            "--disable-dev-shm-usage", "--disable-background-networking",
-            "--no-first-run", "--no-default-browser-check",
-            "--autoplay-policy=no-user-gesture-required",
-            "--window-size=1440,2400",
-            f"--remote-debugging-port={self.cfg.cdp_port}",
-            "--remote-allow-origins=*",
-            f"--user-data-dir={self.cfg.profile_dir}",
-            "about:blank",
-        ]
-        # 尝试复用已有健康 CDP
-        if not self.proc:
-            try:
-                v = http_json(self._debug_url(), timeout=1)
-                if v and "webSocketDebuggerUrl" in v:
-                    self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                if desired_proxy == getattr(self, "_active_proxy_url", ""):
                     return
-            except Exception:
-                pass
+                log.info("检测到代理配置变更，正在重启 Chromium 浏览器应用新代理...")
+                self.stop()
 
-        # 清理残留锁
-        for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
-            lp = os.path.join(self.cfg.profile_dir, lock_name)
-            if os.path.exists(lp) or os.path.islink(lp):
+            env = dict(os.environ)
+            env.setdefault("HOME", self.cfg.home_dir)
+            env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
+            args = [
+                self.cfg.chromium,
+                "--headless=new", "--no-sandbox", "--disable-gpu",
+                "--disable-dev-shm-usage", "--disable-background-networking",
+                "--no-first-run", "--no-default-browser-check",
+                "--autoplay-policy=no-user-gesture-required",
+                "--window-size=1440,2400",
+                f"--remote-debugging-port={self.cfg.cdp_port}",
+                "--remote-allow-origins=*",
+                f"--user-data-dir={self.cfg.profile_dir}",
+                "about:blank",
+            ]
+            if desired_proxy:
+                args.insert(-1, f"--proxy-server={desired_proxy}")
+                args.insert(-1, "--proxy-bypass-list=127.0.0.1,localhost")
+
+            cdp_proxy_marker = os.path.join(self.cfg.data_dir, ".cdp_proxy")
+            # 仅当无活动代理或历史记录代理一致时，才复用已有健康 CDP
+            if not self.proc:
                 try:
-                    os.unlink(lp)
+                    prev_proxy = ""
+                    if os.path.isfile(cdp_proxy_marker):
+                        with open(cdp_proxy_marker, encoding="utf-8") as mf:
+                            prev_proxy = mf.read().strip()
+                    if prev_proxy == desired_proxy:
+                        v = http_json(self._debug_url(), timeout=1)
+                        if v and "webSocketDebuggerUrl" in v:
+                            self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                            self._active_proxy_url = desired_proxy
+                            return
                 except Exception:
                     pass
 
-        os.makedirs(self.cfg.data_dir, exist_ok=True)
-        self._log = open(os.path.join(self.cfg.data_dir, "chromium.log"), "ab", buffering=0)
-        cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
-        self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
-                                     env=env, cwd=cwd_dir)
-        last = None
-        for _ in range(90):
+            # 清理残留锁
+            for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                lp = os.path.join(self.cfg.profile_dir, lock_name)
+                if os.path.exists(lp) or os.path.islink(lp):
+                    try:
+                        os.unlink(lp)
+                    except Exception:
+                        pass
+
+            os.makedirs(self.cfg.data_dir, exist_ok=True)
             try:
-                v = http_json(self._debug_url(), timeout=2)
-                self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
-                return
-            except Exception as exc:  # noqa: BLE001
-                last = exc
-                time.sleep(1)
-        raise MuseGenerationError(f"Chromium 启动失败: {last}")
+                with open(cdp_proxy_marker, "w", encoding="utf-8") as mf:
+                    mf.write(desired_proxy)
+            except OSError:
+                pass
+            self._log = open(os.path.join(self.cfg.data_dir, "chromium.log"), "ab", buffering=0)
+            cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
+            self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
+                                         env=env, cwd=cwd_dir)
+            self._active_proxy_url = desired_proxy
+            last = None
+            for _ in range(90):
+                try:
+                    v = http_json(self._debug_url(), timeout=2)
+                    self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    last = exc
+                    time.sleep(1)
+            raise MuseGenerationError(f"Chromium 启动失败: {last}")
 
     def stop(self):
         with self._start_lock:
@@ -229,12 +252,29 @@ class MuseEngine:
 
     @staticmethod
     def renew_session_http(cookies: dict, expires: dict | None = None,
-                           wake_vm: bool = True) -> dict:
+                           wake_vm: bool = True, proxy_url: str = "") -> dict:
         """直接调用 muse.ai/api/session 续签 hatch_vml (+48h) / hatch_sess (+30d) / hatch_gw (+1y)，
         并按需调用 /api/hatch/vm/wake 唤醒云端工作区 VM。"""
+        import importlib.util
         import requests
         cur_cookies = dict(cookies or {})
         cur_exp = dict(expires or {})
+        proxies = None
+        clean_proxy = (proxy_url or "").strip()
+        if clean_proxy:
+            lower_p = clean_proxy.lower()
+            if lower_p.startswith("socks"):
+                if importlib.util.find_spec("socks") is not None:
+                    req_proxy = clean_proxy
+                    if lower_p.startswith("socks5://"):
+                        req_proxy = "socks5h://" + clean_proxy[len("socks5://"):]
+                    elif lower_p.startswith("socks4://"):
+                        req_proxy = "socks4a://" + clean_proxy[len("socks4://"):]
+                    proxies = {"http": req_proxy, "https": req_proxy}
+                else:
+                    log.warning("PySocks 未安装，跳过 HTTP pre-renew 的 SOCKS 代理（Chromium 仍将通过 SOCKS 代理访问）")
+            else:
+                proxies = {"http": clean_proxy, "https": clean_proxy}
         headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
             "Origin": "https://muse.ai",
@@ -246,7 +286,7 @@ class MuseEngine:
         }
         try:
             r = requests.get("https://muse.ai/api/session", headers=headers,
-                             timeout=12, allow_redirects=False)
+                             proxies=proxies, timeout=14, allow_redirects=False)
         except requests.RequestException as exc:
             # 不回显请求内容：异常可能包含带凭据的代理 URL。
             raise MuseGenerationError(
@@ -278,7 +318,7 @@ class MuseEngine:
                     "vm_id": vm_id,
                     "retry_count": 0,
                     "connect_attempt_id": str(uuid.uuid4()),
-                }, timeout=8)
+                }, proxies=proxies, timeout=10)
                 wake_ok = rw.status_code == 200
             except Exception:
                 pass
@@ -430,6 +470,11 @@ class MuseEngine:
 
     def ensure_page(self, cookies: dict, expires: dict | None = None,
                     account_id: str | None = None, wait_timeout: float | None = None):
+        desired_proxy = (getattr(self.cfg, "proxy_url", "") or "").strip()
+        if desired_proxy != getattr(self, "_active_proxy_url", ""):
+            self._last_http_renew.clear()
+            self.stop()
+            self.start()
         if self.page is not None and (account_id is None or getattr(self, "current_acc_id", None) == account_id):
             try:
                 if self.page.js("!!document.querySelector('textarea')"):
@@ -445,7 +490,7 @@ class MuseEngine:
         now_ts = time.time()
         if not account_id or (now_ts - last_map.get(account_id, 0) > 600):
             try:
-                renewed = self.renew_session_http(cookies, expires, wake_vm=True)
+                renewed = self.renew_session_http(cookies, expires, wake_vm=True, proxy_url=desired_proxy)
                 if renewed.get("cookies"):
                     cookies = renewed["cookies"]
                 if renewed.get("cookies_exp"):

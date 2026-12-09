@@ -103,6 +103,7 @@ import {
   autoStartLocalMuse2ApiOnServerBoot,
   deleteMuse2ApiAccount,
   getMuse2ApiStatus,
+  getMuseProxyStatusOverview,
   keepaliveAllMuse2ApiAccounts,
   keepaliveMuse2ApiAccount,
   listMuse2ApiAccounts,
@@ -114,6 +115,7 @@ import {
   startLocalMuse2ApiProcess,
   stopLocalMuse2ApiProcess,
   testMuse2ApiAccount,
+  updateMuseProxyBindingConfig,
 } from './server/muse2api';
 import {
   addGeminiAccount,
@@ -228,6 +230,14 @@ import {
   verifyFlowBridgeToken,
   writeFlowBridgeExtensionToWorkspace,
 } from './server/flowBridge';
+import {
+  clearAllProxies,
+  clearDeadProxies,
+  getProxyDashboardSnapshot,
+  startProxyScan,
+  stopProxyScan,
+  testSingleProxyById,
+} from './server/proxyScanner';
 
 const require = createRequire(import.meta.url);
 const { ZipArchive } = require('archiver') as {
@@ -7581,6 +7591,35 @@ async function startServer() {
     }
   });
 
+  app.get('/api/muse2api/proxy-config', async (_req, res) => {
+    try {
+      const data = await getMuseProxyStatusOverview();
+      res.json({ ok: true, ...data });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Không đọc được cấu hình proxy AI Muse.' });
+    }
+  });
+
+  app.post('/api/muse2api/proxy-config', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        mode?: 'disabled' | 'selected' | 'auto_non_vn';
+        applyScope?: 'video_and_auth' | 'always';
+        selectedProxyId?: string;
+        preferredCountries?: string[];
+      };
+      const data = await updateMuseProxyBindingConfig({
+        mode: body.mode,
+        applyScope: body.applyScope,
+        selectedProxyId: body.selectedProxyId,
+        preferredCountries: body.preferredCountries,
+      });
+      res.json({ ok: true, ...data });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'Không lưu được cấu hình proxy AI Muse.' });
+    }
+  });
+
   // ==========================================
   // PHÒNG ĐIỀU HÀNH AI MUSE (AI MUSE COMMAND CENTER)
   // ==========================================
@@ -9970,6 +10009,62 @@ async function startServer() {
     }
 
     archive.finalize();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Scan Proxy & Country Filter API
+  // ---------------------------------------------------------------------------
+  app.get('/api/proxies', (req, res) => {
+    res.json(
+      getProxyDashboardSnapshot({
+        countryCode: typeof req.query.country === 'string' ? req.query.country : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        museOnly: req.query.museOnly === '1' || req.query.museOnly === 'true',
+        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        summaryOnly: req.query.summaryOnly === '1' || req.query.summaryOnly === 'true',
+      })
+    );
+  });
+
+  app.post('/api/proxies/scan', (req, res) => {
+    const result = startProxyScan(req.body || {});
+    if (!result.started) {
+      return res.status(409).json({ ok: false, error: result.error || 'Không thể bắt đầu quét.' });
+    }
+    return res.json({ ok: true, snapshot: getProxyDashboardSnapshot({ summaryOnly: true }) });
+  });
+
+  app.post('/api/proxies/stop', (_req, res) => {
+    const stopped = stopProxyScan();
+    return res.json({ ok: true, stopped, snapshot: getProxyDashboardSnapshot({ summaryOnly: true }) });
+  });
+
+  app.post('/api/proxies/test-one', async (req, res) => {
+    try {
+      const id = String(req.body?.id || '').trim();
+      const timeoutMs = Number(req.body?.timeoutMs) || 5000;
+      const verifyMuseAi = req.body?.verifyMuseAi !== false;
+      if (!id) {
+        return res.status(400).json({ ok: false, error: 'Thiếu mã proxy.' });
+      }
+      const updated = await testSingleProxyById(id, timeoutMs, verifyMuseAi);
+      if (!updated) {
+        return res.status(404).json({ ok: false, error: 'Không tìm thấy proxy này trong danh sách.' });
+      }
+      return res.json({ ok: true, proxy: updated, snapshot: getProxyDashboardSnapshot() });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Lỗi kiểm tra proxy' });
+    }
+  });
+
+  app.post('/api/proxies/clear-dead', (_req, res) => {
+    const result = clearDeadProxies();
+    return res.json({ ok: true, ...result, snapshot: getProxyDashboardSnapshot() });
+  });
+
+  app.post('/api/proxies/clear-all', (_req, res) => {
+    clearAllProxies();
+    return res.json({ ok: true, snapshot: getProxyDashboardSnapshot() });
   });
 
   const runExec = (
