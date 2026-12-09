@@ -112,11 +112,24 @@ class Config:
     tool_protocol: bool = field(
         default_factory=lambda: _env("MUSE2API_TOOL_PROTOCOL", "0").strip() != "0")
 
-    # 保活设置：是否对已禁用的账号执行自动保活，**默认关闭**。
-    # 开启后，被管理员在后台手动禁用的账号仍会由后台守护进程执行自动保活与 VM 唤醒，
-    # 保持会话活性不失效，但依然不会参与正常业务生图、生视频与对话轮转调度。
+    # Bảo hoạt: giữ cookie sống
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
+
+    # 代理设置（支持 http:// / https:// / socks4:// / socks5://）
+    proxy_url: str = field(default_factory=lambda: _env("MUSE2API_PROXY", "").strip())
+
+    def __post_init__(self):
+        if not self.proxy_url and os.path.isfile(self.proxy_file):
+            try:
+                import json
+                with open(self.proxy_file, encoding="utf-8") as f:
+                    data = json.load(f)
+                saved = str((data or {}).get("proxy_url") or "").strip()
+                if saved:
+                    self.proxy_url = saved
+            except Exception:
+                pass
 
     @property
     def data_dir(self) -> str:
@@ -142,6 +155,19 @@ class Config:
     @property
     def tasks_file(self) -> str:
         return os.path.join(self.data_dir, "tasks.json")
+
+    @property
+    def proxy_file(self) -> str:
+        return os.path.join(self.data_dir, "proxy_config.json")
+
+    def save_proxy_config(self, proxy_url: str) -> str:
+        import json
+        clean = (proxy_url or "").strip()
+        self.proxy_url = clean
+        os.makedirs(self.data_dir, exist_ok=True)
+        with open(self.proxy_file, "w", encoding="utf-8") as f:
+            json.dump({"proxy_url": clean}, f, ensure_ascii=False, indent=2)
+        return clean
 
     def ensure_dirs(self):
         for d in (self.base_dir, self.data_dir, self.media_dir, self.download_dir,
