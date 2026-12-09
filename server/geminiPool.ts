@@ -161,13 +161,15 @@ function loadPoolStore(): GeminiPoolStoreFile {
         ...merged,
         ...parsed,
         accounts: Array.isArray(parsed.accounts)
-          ? parsed.accounts.map((acc) => ({
-              ...acc,
-              preferredModel:
-                !acc?.preferredModel || acc.preferredModel === 'gemini-4-hydrogen'
-                  ? 'gemini-3.1-flash-lite'
-                  : acc.preferredModel,
-            }))
+          ? parsed.accounts
+              .filter((acc) => acc && typeof acc.apiKey === 'string' && acc.apiKey.trim().length >= 16)
+              .map((acc) => ({
+                ...acc,
+                preferredModel:
+                  !acc?.preferredModel || acc.preferredModel === 'gemini-4-hydrogen'
+                    ? 'gemini-3.1-flash-lite'
+                    : acc.preferredModel,
+              }))
           : [],
       };
     }
@@ -1243,6 +1245,11 @@ export function syncGeminiAccountsFromCloud(payload: {
       poolStore.chairmanAccountId = requestedChairman;
     }
   }
+
+  // Prune any keyless/corrupted placeholder accounts
+  poolStore.accounts = poolStore.accounts.filter(
+    (a) => a && typeof a.apiKey === 'string' && a.apiKey.trim().length >= 16
+  );
 
   const effectiveChairman = resolveEffectiveChairmanId();
   for (const a of poolStore.accounts) {
