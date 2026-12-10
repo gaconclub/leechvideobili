@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   sync:
+    if: github.repository == 'gaconclub/leechvideonew'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout leechvideonew
@@ -31,7 +32,7 @@ jobs:
             git checkout --theirs . || true
           fi
 
-          # Giữ nguyên thư mục workflow của leechvideonew
+          # Xoa sach moi file .github moi phat sinh tu upstream roi khoi phuc nguyen trang .github cua leechvideonew
           git rm -rf --ignore-unmatch .github >/dev/null 2>&1 || true
           rm -rf .github
           git checkout "$BEFORE_SHA" -- .github 2>/dev/null || true
