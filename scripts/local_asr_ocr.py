@@ -178,8 +178,8 @@ def task_asr(
     transcribe_kwargs: dict = {
         "vad_filter": True,
         "vad_parameters": {
-            "min_silence_duration_ms": 200,
-            "speech_pad_ms": 240,
+            "min_silence_duration_ms": 340,
+            "speech_pad_ms": 260,
             "threshold": 0.28,
         },
         "beam_size": 2,

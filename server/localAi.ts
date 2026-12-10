@@ -22,7 +22,7 @@ import {
 import { hasAnyEnabledGeminiAccount } from './geminiPool';
 import {
   buildMuseTrainedPromptBlock,
-  geminiAuditAndRescueMuseTranslation,
+  geminiAuditAndRescueMuseTranslationWithStatus,
   geminiPrepareBriefingForMuse,
   getMuseTrainingState,
 } from './museTrainer';
@@ -916,6 +916,132 @@ function mergeAudioAndOcrCues(
   return merged;
 }
 
+const SOURCE_TERMINAL_PUNCT_RE = /[。？！?!….]\s*$/;
+
+function joinSourceClauseText(a: string, b: string): string {
+  const left = a.trim();
+  const right = b.trim();
+  if (!left) return right;
+  if (!right) return left;
+  const endsCjk = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af，、；：。？！]$/.test(left);
+  const startsCjk = /^[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af，、；：。？！]/.test(right);
+  if (endsCjk && startsCjk) {
+    return `${left} ${right}`.replace(/([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff])\s+([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff])/g, '$1$2');
+  }
+  return `${left} ${right}`;
+}
+
+/**
+ * Consolidates ultra-short breath-split Whisper fragments belonging to ONE incomplete spoken clause
+ * before translation so translators receive full grammatical units instead of half-clauses.
+ */
+function stabilizeCuesForContextualTranslation(cues: RawTimedCue[]): RawTimedCue[] {
+  if (cues.length <= 1) return cues.map((c) => ({ ...c }));
+  const sorted = [...cues]
+    .filter((c) => c.text.trim().length > 0)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  const out: RawTimedCue[] = [];
+  for (const cur of sorted) {
+    const cleanText = cur.text.replace(/\s+/g, ' ').trim();
+    if (!cleanText) continue;
+    const prev = out[out.length - 1];
+    if (!prev) {
+      out.push({ startSec: cur.startSec, endSec: cur.endSec, text: cleanText });
+      continue;
+    }
+
+    const gap = cur.startSec - prev.endSec;
+    const combinedSpan = cur.endSec - prev.startSec;
+    const prevEndsSentence = SOURCE_TERMINAL_PUNCT_RE.test(prev.text);
+    const joinedPreview = joinSourceClauseText(prev.text, cleanText);
+    const cjkLen = countCjkChars(joinedPreview);
+    const looksDuplicate = prev.text === cleanText && gap <= 0.35;
+
+    if (looksDuplicate) {
+      prev.endSec = Math.max(prev.endSec, cur.endSec);
+      continue;
+    }
+
+    const fitsBudget = cjkLen > 0 ? cjkLen <= 28 : joinedPreview.length <= 52;
+
+    if (!prevEndsSentence && gap >= -0.25 && gap <= 0.36 && combinedSpan <= 5.2 && fitsBudget) {
+      prev.endSec = Math.max(prev.endSec, cur.endSec);
+      prev.text = joinedPreview;
+      continue;
+    }
+
+    out.push({ startSec: cur.startSec, endSec: cur.endSec, text: cleanText });
+  }
+  return out;
+}
+
+function computeContinuationFlags(cues: RawTimedCue[]): boolean[] {
+  return cues.map((cue, idx) => {
+    if (idx === 0) return false;
+    const prev = cues[idx - 1];
+    const gap = cue.startSec - prev.endSec;
+    return !SOURCE_TERMINAL_PUNCT_RE.test(prev.text) && gap <= 1.25;
+  });
+}
+
+function parsePolishCorrections(rawText: string, expectedCount: number): Map<number, string> {
+  const map = new Map<number, string>();
+  const cleaned = String(rawText || '')
+    .replace(/^```(?:json)?/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  const tryExtract = (str: string): any => {
+    try {
+      return JSON.parse(str);
+    } catch {
+      const sObj = str.indexOf('{');
+      const eObj = str.lastIndexOf('}');
+      if (sObj >= 0 && eObj > sObj) {
+        try {
+          return JSON.parse(str.slice(sObj, eObj + 1));
+        } catch {
+          // continue
+        }
+      }
+      const sArr = str.indexOf('[');
+      const eArr = str.lastIndexOf(']');
+      if (sArr >= 0 && eArr > sArr) {
+        try {
+          return JSON.parse(str.slice(sArr, eArr + 1));
+        } catch {
+          // continue
+        }
+      }
+      return null;
+    }
+  };
+
+  const parsed = tryExtract(cleaned);
+  const arr = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.corrections)
+    ? parsed.corrections
+    : Array.isArray(parsed?.items)
+    ? parsed.items
+    : null;
+  if (arr) {
+    for (const item of arr) {
+      const id = Number(item?.id ?? item?.index);
+      const txt = String(
+        item?.fixedTranslation ?? item?.fixed ?? item?.translated ?? item?.text ?? ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (Number.isFinite(id) && id >= 1 && id <= expectedCount && txt) {
+        map.set(id, txt);
+      }
+    }
+  }
+  return map;
+}
+
 function parseOllamaJsonItems(rawText: string): Map<number, string> {
   const map = new Map<number, string>();
   const cleaned = String(rawText || '')
@@ -1168,35 +1294,43 @@ export async function translateSegmentsWithOllama(params: {
     tagCheck.models.find((m) => m.toLowerCase().startsWith(model.toLowerCase())) ||
     model;
 
+  const workingCues = stabilizeCuesForContextualTranslation(cues);
+  const continuationFlags = computeContinuationFlags(workingCues);
+
   onProgress?.(`Ollama (${matchedModel}) đang phân tích bối cảnh & xưng hô nhân vật...`);
   const bible = await analyzeLocalPronounBible({
     ollamaUrl,
     model: matchedModel,
     numCtx,
-    cues,
+    cues: workingCues,
     videoTitle,
     config,
   });
 
   // Smaller 10-line chunks prevent qwen2.5:3b from slipping into English or losing JSON IDs
   const CHUNK_SIZE = 10;
-  const totalChunks = Math.ceil(cues.length / CHUNK_SIZE);
+  const totalChunks = Math.ceil(workingCues.length / CHUNK_SIZE);
   const translatedResults: LocalizedDialogueSegment[] = [];
 
   for (let c = 0; c < totalChunks; c += 1) {
     const startIdx = c * CHUNK_SIZE;
-    const chunk = cues.slice(startIdx, startIdx + CHUNK_SIZE);
+    const chunk = workingCues.slice(startIdx, startIdx + CHUNK_SIZE);
     const isLastChunk = c === totalChunks - 1;
+    const willRunPolishAfter = isVi && workingCues.length >= 4;
 
     onProgress?.(
       `Ollama (${matchedModel}) đang dịch ngữ cảnh đoạn ${c + 1}/${totalChunks} (${langMeta.vi})...`
     );
 
-    const payloadItems = chunk.map((cue, idx) => ({
-      id: idx + 1,
-      sec: Number(Math.max(0.4, cue.endSec - cue.startSec).toFixed(1)),
-      text: cue.text.replace(/(.)\1{5,}/g, '$1$1$1'),
-    }));
+    const payloadItems = chunk.map((cue, idx) => {
+      const isCont = continuationFlags[startIdx + idx];
+      return {
+        id: idx + 1,
+        sec: Number(Math.max(0.4, cue.endSec - cue.startSec).toFixed(1)),
+        ...(isCont ? { cont: true } : {}),
+        text: cue.text.replace(/(.)\1{5,}/g, '$1$1$1'),
+      };
+    });
 
     const prevContextLines = translatedResults
       .slice(-3)
@@ -1212,12 +1346,12 @@ export async function translateSegmentsWithOllama(params: {
           `QUY TẮC XƯNG HÔ BẮT BUỘC (GIỮ THỐNG NHẤT XUYÊN SUỐT): ${bible.pronounGuide}`,
           `Phong cách: ${styleRule}`,
           config.voiceStylePrompt ? `Chỉ đạo thêm: ${config.voiceStylePrompt}` : '',
-          `LUẬT TUYỆT ĐỐI:`,
-          `1. Dịch TẤT CẢ các câu trong "items" sang 100% TIẾNG VIỆT CÓ DẤU tự nhiên như người Việt nói ngoài đời.`,
-          `2. TUYỆT ĐỐI CẤM trả về tiếng Anh, TUYỆT ĐỐI CẤM để sót chữ Hán (trừ khi không thể tránh tên riêng quá đặc biệt thì phiên âm Hán-Việt).`,
-          `3. Chọn đại từ xưng hô (anh/em, bố/con, mẹ/con, tao/mày, tớ/cậu, tôi/sếp, ta/ngươi, huynh/muội, cô ấy/anh ta) ĐÚNG VỚI BỐI CẢNH VÀ QUAN HỆ ở trên; không dịch cứng nhắc mọi chữ "我/你" thành "tôi/bạn".`,
-          `4. Nếu nhận dạng giọng nói (ASR) bị sai chính tả đồng âm tiếng Trung, hãy tự hiểu theo ngữ cảnh và dịch đúng nghĩa.`,
-          `5. Câu dịch gọn vừa đủ đọc trong "sec" giây.`,
+          `LUẬT TUYỆT ĐỐI ĐỂ CÂU DỊCH HAY VÀ DỄ HIỂU:`,
+          `1. ĐÚNG NGỮ PHÁP NÓI TIẾNG VIỆT, CẤM DỊCH WORD-BY-WORD: Đảo lại trật tự định ngữ ("的"), cụm "把/被", "对...来说", "之所以..." sang câu nói Việt thuần túy nghe phát hiểu ngay; tránh từ Hán-Việt sáo rỗng ("tiến hành", "phát sinh", "cái người mà...").`,
+          `2. MẠCH NỐI GIỮA CÁC CÂU: Những mục có "cont": true là vế nối tiếp của câu ngay trước đó — phải dùng từ nối tự nhiên (thì, mà, nên, rồi...) để khi đọc nối sang nhau thành câu Tiếng Việt hoàn chỉnh, không cụt nghĩa.`,
+          `3. Dịch ĐỦ Ý TẤT CẢ các câu trong "items" sang 100% TIẾNG VIỆT CÓ DẤU, tự suy luận sửa lỗi nghe nhầm đồng âm (Whisper ASR) để câu luôn có nghĩa hợp lý.`,
+          `4. TUYỆT ĐỐI CẤM trả về tiếng Anh hay sót chữ Hán. Chọn đại từ xưng hô đúng bối cảnh trên, không dịch máy móc "我/你" thành "tôi/bạn".`,
+          `5. Câu dịch gọn vừa đủ đọc tự nhiên trong "sec" giây.`,
           `6. Chỉ xuất JSON hợp lệ dạng {"items":[{"id":1,"translated":"..."}]} đủ mọi id từ 1 đến ${payloadItems.length}.`,
         ]
           .filter(Boolean)
@@ -1230,9 +1364,9 @@ export async function translateSegmentsWithOllama(params: {
           `Style: ${styleRule}`,
           config.voiceStylePrompt ? `Extra direction: ${config.voiceStylePrompt}` : '',
           `STRICT RULES:`,
-          `1. Translate EVERY item strictly into ${langMeta.en}. NEVER leave Chinese characters untranslated.`,
-          `2. Fix any ASR homophone typos using full context.`,
-          `3. Keep translations concise enough to speak in "sec" seconds.`,
+          `1. Translate EVERY item strictly into natural spoken ${langMeta.en} (reordering syntax naturally instead of literal word-by-word translation). NEVER leave Chinese characters untranslated.`,
+          `2. Items with "cont": true continue the previous sentence grammatically — keep clause flow smooth.`,
+          `3. Fix any ASR homophone typos using full context.`,
           `4. Output valid JSON ONLY: {"items":[{"id":1,"translated":"..."}]} with all IDs 1..${payloadItems.length}.`,
         ]
           .filter(Boolean)
@@ -1240,7 +1374,7 @@ export async function translateSegmentsWithOllama(params: {
 
     const userContent = prevContextLines
       ? isVi
-        ? `Các câu ngay trước đó (CHỈ ĐỂ THAM KHẢO MẠCH TRUYỆN VÀ XƯNG HÔ, KHÔNG DỊCH LẠI):\n${prevContextLines}\n\nHãy dịch danh sách sau sang 100% Tiếng Việt:\n${JSON.stringify({ items: payloadItems })}`
+        ? `Các câu ngay trước đó (CHỈ ĐỂ THAM KHẢO MẠCH TRUYỆN VÀ XƯNG HÔ, KHÔNG DỊCH LẠI):\n${prevContextLines}\n\nHãy dịch danh sách sau sang 100% Tiếng Việt tự nhiên dễ hiểu:\n${JSON.stringify({ items: payloadItems })}`
         : `Previous context lines (for continuity only, do not include in output):\n${prevContextLines}\n\nTranslate these items into ${langMeta.en}:\n${JSON.stringify({ items: payloadItems })}`
       : JSON.stringify({ items: payloadItems });
 
@@ -1261,7 +1395,7 @@ export async function translateSegmentsWithOllama(params: {
             stream: false,
             // Drop constrained JSON grammar on retry because llama.cpp JSON grammar sampling can trigger "token repeat limit reached" on 3B models
             ...(isFallbackAttempt ? {} : { format: 'json' }),
-            keep_alive: isLastChunk ? 0 : '30s',
+            keep_alive: isLastChunk && !willRunPolishAfter ? 0 : '30s',
             options: {
               temperature: isFallbackAttempt ? 0.42 : 0.22,
               top_p: 0.9,
@@ -1456,6 +1590,79 @@ export async function translateSegmentsWithOllama(params: {
     });
   }
 
+  if (isVi && translatedResults.length >= 4) {
+    const POLISH_BATCH = 14;
+    const totalPolishBatches = Math.ceil(translatedResults.length / POLISH_BATCH);
+    for (let p = 0; p < translatedResults.length; p += POLISH_BATCH) {
+      const batchIdx = Math.floor(p / POLISH_BATCH) + 1;
+      const isFinalPolish = p + POLISH_BATCH >= translatedResults.length;
+      const slice = translatedResults.slice(p, p + POLISH_BATCH);
+      onProgress?.(
+        `Ollama (${matchedModel}) đang chuốt lại câu chữ tiếng Việt cho mượt & dễ hiểu (${batchIdx}/${totalPolishBatches})...`
+      );
+      const prevBridge =
+        p > 0
+          ? translatedResults
+              .slice(Math.max(0, p - 2), p)
+              .map((s) => `- "${s.sourceText}" => "${s.translatedText}"`)
+              .join('\n')
+          : '';
+      const polishPayload = slice.map((seg, idx) => ({
+        id: idx + 1,
+        sec: Number(Math.max(0.5, seg.endSec - seg.startSec).toFixed(1)),
+        source: seg.sourceText,
+        draft: seg.translatedText,
+      }));
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 90_000);
+      try {
+        const polishPrompt = [
+          `Bạn là biên tập viên lồng tiếng Việt. Đọc liên tiếp kịch bản dưới đây (${bible.pronounGuide}):`,
+          prevBridge ? `Câu liền trước:\n${prevBridge}` : '',
+          `Danh sách:\n${JSON.stringify(polishPayload)}`,
+          `CHỈ sửa những dòng bị: dịch word-by-word ngược ngữ pháp Việt, khó hiểu/tối nghĩa, đứt mạch với câu trước, sai xưng hô hoặc sai nghĩa do ASR nghe nhầm.`,
+          `Câu nào đã tự nhiên dễ hiểu thì BỎ QUA. Chỉ trả về JSON: {"corrections":[{"id":1,"fixedTranslation":"..."}]}`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const pRes = await fetch(`${ollamaUrl}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            model: matchedModel,
+            stream: false,
+            format: 'json',
+            keep_alive: isFinalPolish ? 0 : '30s',
+            options: {
+              temperature: 0.25,
+              repeat_penalty: 1.16,
+              repeat_last_n: 128,
+              num_predict: 620,
+              num_ctx: numCtx,
+            },
+            messages: [{ role: 'user', content: polishPrompt }],
+          }),
+        });
+        if (pRes.ok) {
+          const pData: any = await pRes.json();
+          const fixMap = parsePolishCorrections(String(pData?.message?.content || ''), slice.length);
+          for (const [id, fixed] of fixMap.entries()) {
+            const targetSeg = slice[id - 1];
+            if (targetSeg && !localTranslationNeedsRepair(fixed, targetSeg.sourceText, 'vi')) {
+              targetSeg.translatedText = fixed;
+            }
+          }
+        }
+      } catch {
+        // non-fatal
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   return translatedResults;
 }
 
@@ -1557,7 +1764,8 @@ export async function translateSegmentsWithMuseSpark(params: {
   const styleRule = STYLE_PROMPT_VI[config.translationStyle] || STYLE_PROMPT_VI.natural_drama;
   const isVi = config.targetLanguage === 'vi';
 
-  const workingCues: RawTimedCue[] = cues.map((c) => ({ ...c }));
+  const workingCues = stabilizeCuesForContextualTranslation(cues);
+  const continuationFlags = computeContinuationFlags(workingCues);
 
   onProgress?.(`Gemini Teacher & AI Muse đang chuẩn bị bối cảnh, sửa lỗi thoại và chốt xưng hô...`);
   const briefing = await geminiPrepareBriefingForMuse({
@@ -1639,11 +1847,15 @@ export async function translateSegmentsWithMuseSpark(params: {
     const startIdx = c * CHUNK_SIZE;
     const chunk = workingCues.slice(startIdx, startIdx + CHUNK_SIZE);
 
-    const payloadItems = chunk.map((cue, idx) => ({
-      id: idx + 1,
-      sec: Number(Math.max(0.4, cue.endSec - cue.startSec).toFixed(1)),
-      text: cue.text.replace(/(.)\1{5,}/g, '$1$1$1'),
-    }));
+    const payloadItems = chunk.map((cue, idx) => {
+      const isCont = continuationFlags[startIdx + idx];
+      return {
+        id: idx + 1,
+        sec: Number(Math.max(0.4, cue.endSec - cue.startSec).toFixed(1)),
+        ...(isCont ? { cont: true } : {}),
+        text: cue.text.replace(/(.)\1{5,}/g, '$1$1$1'),
+      };
+    });
 
     const prevSourceLines = workingCues
       .slice(Math.max(0, startIdx - 2), startIdx)
@@ -1662,7 +1874,7 @@ export async function translateSegmentsWithMuseSpark(params: {
 
     const systemPrompt = isVi
       ? [
-          `Bạn là đạo diễn lồng tiếng Việt chuyên nghiệp được Gemini đào tạo bài bản, dịch lời thoại video (chủ yếu tiếng Trung) sang 100% Tiếng Việt có dấu tự nhiên.`,
+          `Bạn là đạo diễn lồng tiếng Việt chuyên nghiệp được Gemini đào tạo bài bản, dịch lời thoại video (chủ yếu tiếng Trung) sang 100% Tiếng Việt có dấu tự nhiên, trôi chảy, nghe một lần hiểu ngay.`,
           `Tiêu đề video: ${videoTitle || 'Video ngắn'}.`,
           `Thể loại & bối cảnh: ${bible.genre} — ${bible.contextSummary}.`,
           `QUY TẮC XƯNG HÔ BẮT BUỘC (GIỮ THỐNG NHẤT XUYÊN SUỐT): ${bible.pronounGuide}`,
@@ -1670,11 +1882,11 @@ export async function translateSegmentsWithMuseSpark(params: {
           config.voiceStylePrompt ? `Chỉ đạo thêm: ${config.voiceStylePrompt}` : '',
           videoGlossaryBlock,
           trainedBlock,
-          `LUẬT TUYỆT ĐỐI CHỐNG SÓT CHỮ:`,
-          `1. Dịch ĐỦ 100% TỪNG CHỮ, TỪNG VẾ CÂU, SỐ LIỆU VÀ Ý NGHĨA của MỌI mục trong "items" sang Tiếng Việt có dấu tự nhiên như người Việt nói ngoài đời. CẤM tóm tắt, CẤM cắt bớt từ hay gộp câu.`,
-          `2. TUYỆT ĐỐI CẤM trả về tiếng Anh, TUYỆT ĐỐI CẤM để sót chữ Hán (nếu có tên riêng đặc biệt hãy phiên âm Hán-Việt).`,
-          `3. Chọn đại từ xưng hô (anh/em, bố/con, mẹ/con, tao/mày, tớ/cậu, tôi/sếp, ta/ngươi, huynh/muội, cô ấy/anh ta) ĐÚNG VỚI BỐI CẢNH VÀ QUAN HỆ ở trên; không dịch cứng nhắc "我/你" thành "tôi/bạn".`,
-          `4. Nếu nhận dạng giọng nói (ASR) hoặc OCR bị sai chính tả đồng âm tiếng Trung, hãy tự hiểu theo ngữ cảnh và dịch đúng nghĩa.`,
+          `LUẬT TUYỆT ĐỐI ĐỂ DỊCH ĐỦ Ý MÀ VẪN HAY, DỄ HIỂU:`,
+          `1. CẤM DỊCH WORD-BY-WORD GIỮ TRẬT TỰ CHỮ HÁN: Phải sắp xếp lại ngữ pháp đúng kiểu người Việt nói (đảo cụm định ngữ trước "的", cấu trúc "把/被", "对...来说", "之所以...是因为", "一...就..."). Tránh từ Hán-Việt sáo rỗng ("tiến hành", "phát sinh", "nói một cách đơn giản", "tên này/cô ả" khi không phải chửi bới).`,
+          `2. NỐI MẠCH CÂU BỊ NGẮT NHỊP: Mọi câu có "cont": true là vế tiếp theo của câu ngay trước đó. Phải dùng từ nối tự nhiên (thì, mà, nên, rồi, hóa ra...) sao cho đọc nối liền 2 câu thành một ý Tiếng Việt mượt mà, tuyệt đối không làm câu bị cụt chủ ngữ hoặc cụt nghĩa.`,
+          `3. ĐỦ Ý & TỰ SỬA LỖI ĐỒNG ÂM (ASR/OCR): Giữ đủ mọi tình tiết, số liệu của TỪNG id trong "items"; nếu Whisper/OCR nghe nhầm chữ đồng âm tiếng Trung khiến câu tối nghĩa, hãy dựa vào toàn đoạn để suy luận đúng nghĩa rồi dịch cho xuôi tai.`,
+          `4. TUYỆT ĐỐI CẤM trả về tiếng Anh hay sót chữ Hán. Chọn đúng xưng hô theo bối cảnh trên, không máy móc dịch "我/你" thành "tôi/bạn".`,
           `5. Giữ câu dịch đủ ý nhưng gãy gọn hợp nhịp nói khoảng "sec" giây.`,
           `6. Chỉ xuất duy nhất 1 JSON hợp lệ (không markdown, không lời mở đầu): {"items":[{"id":1,"translated":"..."}]} đầy đủ mọi id từ 1 đến ${payloadItems.length}.`,
         ]
@@ -1690,9 +1902,10 @@ export async function translateSegmentsWithMuseSpark(params: {
           videoGlossaryBlock,
           trainedBlock,
           `STRICT RULES:`,
-          `1. Translate EVERY clause and word completely into ${langMeta.en}. Do NOT omit details or summarize. NEVER leave Chinese characters untranslated.`,
-          `2. Fix any ASR/OCR homophone typos using full context.`,
-          `3. Output ONLY valid JSON (no markdown prose): {"items":[{"id":1,"translated":"..."}]} with all IDs 1..${payloadItems.length}.`,
+          `1. Translate EVERY clause naturally into idiomatic ${langMeta.en} (never stiff word-for-word calques). Do NOT omit details or summarize. NEVER leave Chinese characters untranslated.`,
+          `2. Items marked "cont": true grammatically continue the previous line — keep sentence flow seamless.`,
+          `3. Fix any ASR/OCR homophone typos using full context.`,
+          `4. Output ONLY valid JSON (no markdown prose): {"items":[{"id":1,"translated":"..."}]} with all IDs 1..${payloadItems.length}.`,
         ]
           .filter(Boolean)
           .join('\n');
@@ -1894,16 +2107,90 @@ export async function translateSegmentsWithMuseSpark(params: {
     }
   }
 
-  // Repair Layer 3: Gemini Teacher quality audit & auto-learn any remaining omissions/awkward phrasing
+  let geminiAuditedAll = false;
   if (translatedResults.length > 0) {
-    onProgress?.('Gemini Teacher đang soát lại toàn bộ bản dịch của Muse để chống sót chữ...');
-    await geminiAuditAndRescueMuseTranslation({
+    onProgress?.('Gemini Teacher đang biên tập lại mạch thoại & sửa câu khó hiểu...');
+    const auditRes = await geminiAuditAndRescueMuseTranslationWithStatus({
       segments: translatedResults,
       videoTitle,
       targetLanguage: config.targetLanguage,
       pronounGuide: bible.pronounGuide,
       onProgress,
     });
+    geminiAuditedAll = auditRes.auditedAll;
+  }
+
+  if (isVi && !geminiAuditedAll && translatedResults.length >= 4) {
+    const POLISH_WINDOW = 34;
+    const totalPolishWindows = Math.ceil(translatedResults.length / POLISH_WINDOW);
+    onProgress?.(
+      `AI Muse đang biên tập rà soát chéo toàn bộ ${translatedResults.length} câu cho mượt mà & dễ hiểu...`
+    );
+    let musePolishedCount = 0;
+
+    for (let p = 0; p < translatedResults.length; p += POLISH_WINDOW) {
+      const wIdx = Math.floor(p / POLISH_WINDOW);
+      const slice = translatedResults.slice(p, p + POLISH_WINDOW);
+      const prevBridge =
+        p > 0
+          ? translatedResults
+              .slice(Math.max(0, p - 2), p)
+              .map((s) => `- "${s.sourceText}" => "${s.translatedText}"`)
+              .join('\n')
+          : '';
+      const polishPayload = slice.map((seg, idx) => ({
+        id: idx + 1,
+        sec: Number(Math.max(0.5, seg.endSec - seg.startSec).toFixed(1)),
+        source: seg.sourceText,
+        draft: seg.translatedText,
+      }));
+
+      try {
+        const polishPrompt = [
+          `Bạn là Đạo diễn lồng tiếng Việt cao cấp đang đọc rà soát toàn bộ kịch bản vừa dịch cho video "${videoTitle || 'Video ngắn'}".`,
+          `Bối cảnh: ${bible.genre} — ${bible.contextSummary}.`,
+          `Quy tắc xưng hô CỐ ĐỊNH: ${bible.pronounGuide}.`,
+          prevBridge ? `Câu liền trước để giữ mạch nối:\n${prevBridge}` : '',
+          `Kịch bản hiện tại (gốc Trung -> nháp Tiếng Việt):\n${JSON.stringify(polishPayload)}`,
+          `NHIỆM VỤ BIÊN TẬP LÀM MƯỢT LỜI THOẠI:`,
+          `1. SỬA MỌI DÒNG bị một trong các bệnh sau:`,
+          `   - Dịch word-by-word giữ nguyên cấu trúc chữ Hán khiến câu nghe sượng, lủng củng, khó hiểu hoặc Hán-Việt nặng nề.`,
+          `   - Đứt mạch giữa 2 dòng liên tiếp (bị chia vế ở bản gốc nên dịch riêng lẻ bị cụt nghĩa). Phải chỉnh vế trước/sau ăn khớp tự nhiên thành câu Việt hoàn chỉnh.`,
+          `   - Sai nghĩa do Whisper nghe nhầm chữ đồng âm tiếng Trung — suy luận theo cả đoạn để sửa đúng nghĩa thực tế.`,
+          `   - Đổi xưng hô lung tung giữa các đoạn hoặc sót chữ/còn chữ Hán/tiếng Anh.`,
+          `2. Câu nào đã ĐỦ Ý, ĐÚNG XƯNG HÔ và NGHE MƯỢT DỄ HIỂU thì BỎ QUA không cần xuất lại.`,
+          `3. Chỉ xuất DUY NHẤT JSON hợp lệ: {"corrections":[{"id":1,"fixedTranslation":"..."}]}. Nếu mọi câu đều mượt xuất {"corrections":[]}.`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const polishRes = await chatWithMuse2ApiSparkFailover(
+          [{ role: 'user', content: polishPrompt }],
+          {
+            timeoutSec: 95,
+            label: `vi-polish-${wIdx + 1}/${totalPolishWindows}`,
+          }
+        );
+        const fixMap = parsePolishCorrections(polishRes.text, slice.length);
+        for (const [id, fixed] of fixMap.entries()) {
+          const seg = slice[id - 1];
+          if (
+            seg &&
+            fixed !== seg.translatedText &&
+            !localTranslationNeedsRepair(fixed, seg.sourceText, 'vi')
+          ) {
+            seg.translatedText = fixed;
+            musePolishedCount += 1;
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (musePolishedCount > 0) {
+      onProgress?.(`AI Muse đã chuốt mượt lại ${musePolishedCount} câu thoại cho tự nhiên & dễ hiểu.`);
+    }
   }
 
   return translatedResults;
