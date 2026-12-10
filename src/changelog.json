@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.64",
+    "date": "10/12/2026",
+    "title": "Update pull-from-leechvideobili.yml",
+    "changes": [
+      "Update pull-from-leechvideobili.yml"
+    ]
+  },
+  {
     "version": "1.0.63",
     "date": "10/12/2026",
     "title": "Tối ưu dịch thoại tiếng Việt, tăng tốc VieNeu-TTS & đồng bộ thông minh theo file mới nhất",
