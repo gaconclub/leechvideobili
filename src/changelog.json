@@ -1,5 +1,15 @@
 [
   {
+    "version": "1.0.63",
+    "date": "10/12/2026",
+    "title": "Tối ưu dịch thoại tiếng Việt, tăng tốc VieNeu-TTS & đồng bộ thông minh theo file mới nhất",
+    "changes": [
+      "Nâng cấp dịch thoại tiếng Việt tự nhiên, gom câu theo ngữ cảnh và chống dịch từng từ trên Gemini, AI Muse và Ollama.",
+      "Tăng tốc tổng hợp giọng VieNeu-TTS bằng persistent worker pool tối ưu cho CPU đa nhân.",
+      "Đồng bộ hai chiều thông minh giữa leechvideobili và leechvideonew theo timestamp commit mới nhất của từng file, tự động gộp changelog và giữ tên phiên bản mới nhất."
+    ]
+  },
+  {
     "version": "1.0.62",
     "date": "10/12/2026",
     "title": "Update pull-from-leechvideobili.yml",

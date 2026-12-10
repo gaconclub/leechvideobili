@@ -11,12 +11,12 @@ jobs:
     if: github.repository == 'gaconclub/leechvideobili'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout leechvideobili
+      - name: Checkout leechvideobili (full history)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
-      - name: Sync main to gaconclub/leechvideonew
+      - name: Smart timestamp-first sync to gaconclub/leechvideonew
         env:
           TARGET_TOKEN: ${{ secrets.SYNC_TO_NEW_TOKEN }}
         run: |
@@ -26,20 +26,25 @@ jobs:
           fi
 
           SOURCE_SHA=$(git rev-parse --short HEAD)
-          git clone --depth 1 --branch main "https://x-access-token:${TARGET_TOKEN}@github.com/gaconclub/leechvideonew.git" target_repo
+          TARGET_DIR="${{ runner.temp }}/target_repo"
+          rm -rf "${TARGET_DIR}"
+          git clone --branch main "https://x-access-token:${TARGET_TOKEN}@github.com/gaconclub/leechvideonew.git" "${TARGET_DIR}"
 
-          git -C target_repo config user.name "github-actions[bot]"
-          git -C target_repo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "${TARGET_DIR}" config user.name "github-actions[bot]"
+          git -C "${TARGET_DIR}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # Dong bo sach se toan bo code tu leechvideobili sang leechvideonew, giu nguyen .git va .github cua leechvideonew
-          rsync -a --delete --exclude='.git' --exclude='.github' ./ target_repo/
+          # Dong bo theo file cap nhat gan day nhat (tranh ghi de file cu len file moi) va hop nhat version/changelog
+          node scripts/smart-sync-repos.mjs --source . --target "${TARGET_DIR}"
 
-          cd target_repo
+          # Bao ve tuyet doi .github cua leechvideonew
+          git -C "${TARGET_DIR}" checkout -- .github 2>/dev/null || true
+
+          cd "${TARGET_DIR}"
           git add -A
           if ! git diff --cached --quiet; then
-            git commit -m "chore: auto-sync ${SOURCE_SHA} from gaconclub/leechvideobili"
+            git commit -m "chore: smart-sync ${SOURCE_SHA} from gaconclub/leechvideobili"
             git push origin HEAD:main
-            echo "Da dong bo thanh cong commit ${SOURCE_SHA} sang gaconclub/leechvideonew!"
+            echo "Da dong bo thong minh commit ${SOURCE_SHA} sang gaconclub/leechvideonew!"
           else
-            echo "gaconclub/leechvideonew da o ban moi nhat (${SOURCE_SHA})."
+            echo "gaconclub/leechvideonew da o trang thai moi nhat hoac giu cac file moi hon."
           fi

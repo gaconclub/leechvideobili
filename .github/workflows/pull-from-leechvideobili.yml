@@ -13,33 +13,38 @@ jobs:
     if: github.repository == 'gaconclub/leechvideonew'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout leechvideonew
+      - name: Checkout leechvideonew (full history)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Pull latest changes from leechvideobili
+      - name: Smart timestamp-first pull from leechvideobili
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          BEFORE_SHA=$(git rev-parse HEAD)
-          git remote add upstream https://github.com/gaconclub/leechvideobili.git
-          git fetch upstream main
+          UPSTREAM_DIR="${{ runner.temp }}/upstream_repo"
+          rm -rf "${UPSTREAM_DIR}"
+          git clone --branch main https://github.com/gaconclub/leechvideobili.git "${UPSTREAM_DIR}"
 
-          git merge upstream/main --allow-unrelated-histories -X theirs --no-commit || true
-          if [ -n "$(git ls-files -u)" ]; then
-            git checkout --theirs . || true
+          SYNC_SCRIPT="${UPSTREAM_DIR}/scripts/smart-sync-repos.mjs"
+          if [ -f "scripts/smart-sync-repos.mjs" ]; then
+            LOCAL_TS=$(git log -1 --format=%ct -- scripts/smart-sync-repos.mjs || echo 0)
+            UPSTREAM_TS=$(git -C "${UPSTREAM_DIR}" log -1 --format=%ct -- scripts/smart-sync-repos.mjs || echo 0)
+            if [ "${LOCAL_TS:-0}" -gt "${UPSTREAM_TS:-0}" ]; then
+              SYNC_SCRIPT="scripts/smart-sync-repos.mjs"
+            fi
           fi
 
-          # Xoa sach moi file .github moi phat sinh tu upstream roi khoi phuc nguyen trang .github cua leechvideonew
-          git rm -rf --ignore-unmatch .github >/dev/null 2>&1 || true
-          rm -rf .github
-          git checkout "$BEFORE_SHA" -- .github 2>/dev/null || true
+          node "${SYNC_SCRIPT}" --source "${UPSTREAM_DIR}" --target .
 
-          if [ -n "$(git status --porcelain)" ] || [ -f .git/MERGE_HEAD ]; then
-            git commit -m "chore: sync latest updates from gaconclub/leechvideobili"
+          # Khong bao gio sua doi .github de tranh loi quyen workflows khi push bang GITHUB_TOKEN
+          git checkout -- .github 2>/dev/null || true
+
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "chore: smart-sync latest updates from gaconclub/leechvideobili"
             git push origin main
           else
-            echo "Already up to date."
+            echo "Already up to date (no newer files from leechvideobili)."
           fi
