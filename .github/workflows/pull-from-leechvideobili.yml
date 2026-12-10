@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   sync:
+    if: github.repository == 'gaconclub/leechvideonew'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout leechvideonew

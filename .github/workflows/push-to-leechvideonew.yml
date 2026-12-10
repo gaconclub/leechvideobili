@@ -8,42 +8,38 @@ on:
 
 jobs:
   sync:
+    if: github.repository == 'gaconclub/leechvideobili'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout leechvideobili
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Sync main to gaconclub/leechvideonew
         env:
           TARGET_TOKEN: ${{ secrets.SYNC_TO_NEW_TOKEN }}
         run: |
           if [ -z "${TARGET_TOKEN}" ]; then
-            echo "Missing SYNC_TO_NEW_TOKEN secret; skipping push."
-            exit 0
+            echo "::error::Chua cau hinh Repository Secret 'SYNC_TO_NEW_TOKEN' trong gaconclub/leechvideobili (Settings -> Secrets and variables -> Actions -> Repository secrets)."
+            exit 1
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          SOURCE_SHA=$(git rev-parse --short HEAD)
+          git clone --depth 1 --branch main "https://x-access-token:${TARGET_TOKEN}@github.com/gaconclub/leechvideonew.git" target_repo
 
-          git clone https://x-access-token:${TARGET_TOKEN}@github.com/gaconclub/leechvideonew.git target_repo
+          git -C target_repo config user.name "github-actions[bot]"
+          git -C target_repo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Dong bo sach se toan bo code tu leechvideobili sang leechvideonew, giu nguyen .git va .github cua leechvideonew
+          rsync -a --delete --exclude='.git' --exclude='.github' ./ target_repo/
+
           cd target_repo
-          BEFORE_SHA=$(git rev-parse HEAD)
-
-          git remote add source ..
-          git fetch source main
-          git merge source/main --allow-unrelated-histories -X theirs --no-commit || true
-          if [ -n "$(git ls-files -u)" ]; then
-            git checkout --theirs . || true
-          fi
-
-          # Giữ nguyên thư mục workflow riêng của leechvideonew
-          git checkout "$BEFORE_SHA" -- .github 2>/dev/null || true
-
-          if [ -n "$(git status --porcelain)" ] || [ -f .git/MERGE_HEAD ]; then
-            git commit -m "chore: auto-sync from gaconclub/leechvideobili"
-            git push origin main
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: auto-sync ${SOURCE_SHA} from gaconclub/leechvideobili"
+            git push origin HEAD:main
+            echo "Da dong bo thanh cong commit ${SOURCE_SHA} sang gaconclub/leechvideonew!"
           else
-            echo "Already up to date."
+            echo "gaconclub/leechvideonew da o ban moi nhat (${SOURCE_SHA})."
           fi
