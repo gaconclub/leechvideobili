@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.60",
+    "version": "1.0.61",
     "date": "10/12/2026",
-    "title": "feat(muse2api): support dynamic parallel execution and increase default concurrency",
+    "title": "feat(ocr): enhance local OCR subtitle box detection and timed windows",
     "changes": [
-      "feat(muse2api): support dynamic parallel execution and increase default concurrency"
+      "feat(ocr): enhance local OCR subtitle box detection and timed windows"
     ]
   },
   {

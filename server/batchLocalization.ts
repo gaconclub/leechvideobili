@@ -18,6 +18,7 @@ import {
 import {
   detectLocalAiStatus,
   detectSubtitleBoxOffline,
+  hasRapidOcrAvailable,
   normalizeOllamaUrl,
   runLocalAudioFirstOcrPipeline,
   runMuseAudioFirstOcrPipeline,
@@ -53,12 +54,26 @@ export interface LocalizedDialogueSegment {
   translatedText: string;
 }
 
+export interface TimedSubtitleRect {
+  xPercent: number;
+  yPercent: number;
+  wPercent: number;
+  hPercent: number;
+}
+
+export interface TimedSubtitleWindow {
+  startSec: number;
+  endSec: number;
+  rects: TimedSubtitleRect[];
+}
+
 export interface DetectedSubtitleBox {
   hasHardsub: boolean;
   xPercent: number;
   yPercent: number;
   wPercent: number;
   hPercent: number;
+  timedBoxes?: TimedSubtitleWindow[];
 }
 
 const LANGUAGE_META: Record<
@@ -529,16 +544,17 @@ async function detectChineseSubtitleRegion(
   fallbackTopPercent: number,
   fallbackHeightPercent: number
 ): Promise<DetectedSubtitleBox> {
+  const compactH = Math.max(4, Math.min(12, fallbackHeightPercent || 7));
   const fallback: DetectedSubtitleBox = {
     hasHardsub: true,
-    xPercent: 10,
+    xPercent: 20,
     yPercent: fallbackTopPercent,
-    wPercent: 80,
-    hPercent: fallbackHeightPercent,
+    wPercent: 60,
+    hPercent: compactH,
   };
 
   try {
-    const sampleFractions = [0.24, 0.72];
+    const sampleFractions = [0.18, 0.40, 0.64, 0.84];
     const parts: any[] = [];
 
     for (let i = 0; i < sampleFractions.length; i += 1) {
@@ -556,9 +572,9 @@ async function detectChineseSubtitleRegion(
             '-frames:v',
             '1',
             '-vf',
-            'scale=480:-2',
+            'scale=720:-2',
             '-q:v',
-            '7',
+            '6',
             framePath,
           ],
           15_000
@@ -583,10 +599,10 @@ async function detectChineseSubtitleRegion(
 
     parts.push({
       text:
-        'Inspect these video frames. Locate any burned-in Chinese subtitles (hardcoded dialogue captions, usually near the bottom third or center-bottom of the frame). ' +
-        'Return a TIGHT horizontal & vertical bounding box wrapping ONLY the actual Chinese subtitle characters across these frames as percentages of frame width/height (0-100). ' +
-        'Measure vertical height (yPercent and hPercent) accurately to match whether this video uses 1-line (~4-7%) or multi-line (~8-16%) subtitles. ' +
-        'Do NOT include empty left/right margins, side watermarks, channel logos, or UI buttons — keep edges tight with only ~1% padding around the text glyphs. If there are NO burned-in subtitles at all, set hasHardsub=false.',
+        'Inspect these video frames. Locate any burned-in Chinese subtitles (hardcoded dialogue captions, usually centered near the bottom). ' +
+        'Return an ULTRA-TIGHT bounding box wrapping ONLY the visible Chinese character strokes as percentages of frame width/height (0-100). ' +
+        'CRITICAL: Do NOT over-pad horizontally or vertically — keep xPercent/wPercent tight around the typical subtitle text width (e.g. 25-65%) and hPercent tight to actual line height (3.5-6.5% for 1-line, 7-11% for 2-line). ' +
+        'Ignore empty left/right margins, side watermarks, corner logos, or UI buttons. If there are NO burned-in Chinese subtitles, set hasHardsub=false.',
     });
 
     const result = await runGeminiWithModelFallback<any>({
@@ -624,19 +640,19 @@ async function detectChineseSubtitleRegion(
         durationSec,
         workDir,
         fallbackTopPercent,
-        fallbackHeightPercent,
+        fallbackHeightPercent: compactH,
       });
     }
     if (!result.hasHardsub) {
       return { hasHardsub: false, xPercent: 0, yPercent: 0, wPercent: 0, hPercent: 0 };
     }
 
-    const xPercent = Math.min(44, Math.max(1, Number(result.xPercent) || 10));
-    const yPercent = Math.min(92, Math.max(42, Number(result.yPercent) || fallbackTopPercent));
-    const maxW = Math.max(16, 98 - xPercent);
-    const wPercent = Math.min(maxW, Math.max(16, Number(result.wPercent) || 78));
-    const maxH = Math.max(4, 98 - yPercent);
-    const hPercent = Math.min(Math.min(28, maxH), Math.max(4, Number(result.hPercent) || fallbackHeightPercent));
+    const xPercent = Math.min(46, Math.max(1, Number(result.xPercent) || 20));
+    const yPercent = Math.min(93, Math.max(40, Number(result.yPercent) || fallbackTopPercent));
+    const maxW = Math.max(6, 98 - xPercent);
+    const wPercent = Math.min(maxW, Math.max(6, Number(result.wPercent) || 58));
+    const maxH = Math.max(2.5, 98 - yPercent);
+    const hPercent = Math.min(Math.min(24, maxH), Math.max(2.5, Number(result.hPercent) || compactH));
 
     return { hasHardsub: true, xPercent, yPercent, wPercent, hPercent };
   } catch {
@@ -645,7 +661,7 @@ async function detectChineseSubtitleRegion(
       durationSec,
       workDir,
       fallbackTopPercent,
-      fallbackHeightPercent,
+      fallbackHeightPercent: compactH,
     }).catch(() => fallback);
   }
 }
@@ -1705,40 +1721,23 @@ export async function applyBatchLocalizationToVideo(params: {
   const safeW = Math.max(2, Math.floor(media.width / 2) * 2);
   const safeH = Math.max(2, Math.floor(media.height / 2) * 2);
 
-  // 1. Resolve subtitle box BEFORE transcription ONLY for Gemini/Hybrid modes;
-  // for Local/Muse modes, transcription + OCR runs FIRST so any detectedBox from OCR is reused
-  // without spawning Python + RapidOCR twice!
+  // 1. Subtitle box setup (resolved right after transcription/OCR so we reuse any full-video OCR
+  //    timedBoxes without running RapidOCR twice, and always prefer pixel-tight RapidOCR over coarse LLM boxes)
   let removedBox: DetectedSubtitleBox | null = null;
-  const compactFallbackH = 10;
+  let fullOcrScannedClean = false;
+  const compactFallbackH = 7;
   const resolveExplicitSubFallback = (detected: DetectedSubtitleBox): DetectedSubtitleBox => {
     if (config.subRemoveMode === 'auto_detect' || detected.hasHardsub) {
       return detected;
     }
     return {
       hasHardsub: true,
-      xPercent: 10,
+      xPercent: 20,
       yPercent: config.subBandTopPercent,
-      wPercent: 80,
+      wPercent: 60,
       hPercent: compactFallbackH,
     };
   };
-
-  if (
-    config.removeChineseSub &&
-    config.subRemoveMode !== 'none' &&
-    config.aiBrainMode !== 'local' &&
-    config.aiBrainMode !== 'muse'
-  ) {
-    onProgress?.(84, 'AI đang đo vị trí & chiều cao sub trên từng video...');
-    const detected = await detectChineseSubtitleRegion(
-      inputVideoPath,
-      media.durationSec,
-      workDir,
-      config.subBandTopPercent,
-      compactFallbackH
-    );
-    removedBox = resolveExplicitSubFallback(detected);
-  }
 
   // 2. Extract audio (and optional hardsub OCR) + transcribe + context-translate
   const allSegments: LocalizedDialogueSegment[] = [];
@@ -1825,12 +1824,12 @@ export async function applyBatchLocalizationToVideo(params: {
       onProgress,
     });
     allSegments.push(...localResult.segments);
-    if (
-      config.removeChineseSub &&
-      config.subRemoveMode !== 'none' &&
-      localResult.detectedBox?.hasHardsub
-    ) {
-      removedBox = localResult.detectedBox;
+    if (config.removeChineseSub && config.subRemoveMode !== 'none') {
+      if (localResult.detectedBox?.hasHardsub) {
+        removedBox = localResult.detectedBox;
+      } else if (localResult.detectedBox && !localResult.detectedBox.hasHardsub) {
+        fullOcrScannedClean = true;
+      }
     }
   } else if (config.aiBrainMode === 'muse') {
     const museResult = await runMuseAudioFirstOcrPipeline({
@@ -1843,12 +1842,12 @@ export async function applyBatchLocalizationToVideo(params: {
       onProgress,
     });
     allSegments.push(...museResult.segments);
-    if (
-      config.removeChineseSub &&
-      config.subRemoveMode !== 'none' &&
-      museResult.detectedBox?.hasHardsub
-    ) {
-      removedBox = museResult.detectedBox;
+    if (config.removeChineseSub && config.subRemoveMode !== 'none') {
+      if (museResult.detectedBox?.hasHardsub) {
+        removedBox = museResult.detectedBox;
+      } else if (museResult.detectedBox && !museResult.detectedBox.hasHardsub) {
+        fullOcrScannedClean = true;
+      }
     }
   } else if (config.aiBrainMode === 'hybrid') {
     try {
@@ -1874,12 +1873,12 @@ export async function applyBatchLocalizationToVideo(params: {
           onProgress,
         });
         allSegments.push(...localResult.segments);
-        if (
-          config.removeChineseSub &&
-          config.subRemoveMode !== 'none' &&
-          localResult.detectedBox?.hasHardsub
-        ) {
-          removedBox = localResult.detectedBox;
+        if (config.removeChineseSub && config.subRemoveMode !== 'none') {
+          if (localResult.detectedBox?.hasHardsub) {
+            removedBox = localResult.detectedBox;
+          } else if (localResult.detectedBox && !localResult.detectedBox.hasHardsub) {
+            fullOcrScannedClean = true;
+          }
         }
       } else {
         throw geminiErr;
@@ -1890,17 +1889,32 @@ export async function applyBatchLocalizationToVideo(params: {
     allSegments.push(...geminiSegs);
   }
 
-  // If subtitle removal is enabled and local/muse pipeline didn't already capture an OCR subtitle box,
-  // run the quick 5-frame offline detector now (skips double RapidOCR startup whenever OCR already ran!).
+  // If subtitle removal is enabled and OCR didn't already capture timed subtitle boxes,
+  // prefer RapidOCR pixel-tight timed scanning whenever available (even in Gemini/Hybrid modes),
+  // falling back to 4-frame Gemini Vision only if RapidOCR is not installed.
   if (config.removeChineseSub && config.subRemoveMode !== 'none' && !removedBox) {
-    onProgress?.(89, 'RapidOCR (Offline) đang đo vị trí & chiều cao sub trên từng video...');
-    const detected = await detectSubtitleBoxOffline({
-      videoPath: inputVideoPath,
-      durationSec: media.durationSec,
-      workDir,
-      fallbackTopPercent: config.subBandTopPercent,
-      fallbackHeightPercent: compactFallbackH,
-    });
+    let detected: DetectedSubtitleBox;
+    if (fullOcrScannedClean) {
+      detected = { hasHardsub: false, xPercent: 0, yPercent: 0, wPercent: 0, hPercent: 0 };
+    } else if (await hasRapidOcrAvailable()) {
+      onProgress?.(89, 'RapidOCR đang quét từng khung hình để đo khít chữ sub Trung...');
+      detected = await detectSubtitleBoxOffline({
+        videoPath: inputVideoPath,
+        durationSec: media.durationSec,
+        workDir,
+        fallbackTopPercent: config.subBandTopPercent,
+        fallbackHeightPercent: compactFallbackH,
+      });
+    } else {
+      onProgress?.(89, 'AI đang đo vùng chữ sub trên từng video...');
+      detected = await detectChineseSubtitleRegion(
+        inputVideoPath,
+        media.durationSec,
+        workDir,
+        config.subBandTopPercent,
+        compactFallbackH
+      );
+    }
     removedBox = resolveExplicitSubFallback(detected);
   }
 
@@ -2310,6 +2324,10 @@ export async function applyBatchLocalizationToVideo(params: {
       evenH >= 24
   );
   if (shouldRemoveSub && removedBox) {
+    const timed = Array.isArray(removedBox.timedBoxes) && removedBox.timedBoxes.length > 0
+      ? removedBox.timedBoxes
+      : null;
+
     const rx = Math.max(
       2,
       Math.min(evenW - 18, Math.floor(((evenW * removedBox.xPercent) / 100) / 2) * 2)
@@ -2327,27 +2345,242 @@ export async function applyBatchLocalizationToVideo(params: {
       Math.min(evenH - ry - 2, Math.floor(((evenH * removedBox.hPercent) / 100) / 2) * 2)
     );
 
+    const toLocalDrawingEvent = (
+      startSec: number,
+      endSec: number,
+      rects: TimedSubtitleRect[],
+      offsetX: number,
+      offsetY: number,
+      canvasW: number,
+      canvasH: number,
+      tag: string
+    ) => {
+      const pathParts: string[] = [];
+      for (const r of rects) {
+        const px1 = Math.max(0, Math.min(canvasW - 8, Math.floor((evenW * r.xPercent) / 100) - offsetX));
+        const py1 = Math.max(0, Math.min(canvasH - 8, Math.floor((evenH * r.yPercent) / 100) - offsetY));
+        const px2 = Math.min(
+          canvasW,
+          Math.max(px1 + 8, Math.ceil((evenW * (r.xPercent + r.wPercent)) / 100) - offsetX)
+        );
+        const py2 = Math.min(
+          canvasH,
+          Math.max(py1 + 8, Math.ceil((evenH * (r.yPercent + r.hPercent)) / 100) - offsetY)
+        );
+        pathParts.push(`m ${px1} ${py1} l ${px2} ${py1} ${px2} ${py2} ${px1} ${py2}`);
+      }
+      return `Dialogue: 0,${formatAssTimestamp(startSec)},${formatAssTimestamp(endSec)},Mask,,0,0,0,,{${tag}}${pathParts.join(' ')}`;
+    };
+
+    const writeMaskAss = async (
+      fileName: string,
+      canvasW: number,
+      canvasH: number,
+      offsetX: number,
+      offsetY: number,
+      tag: string
+    ) => {
+      const header = [
+        '[Script Info]',
+        'ScriptType: v4.00+',
+        `PlayResX: ${canvasW}`,
+        `PlayResY: ${canvasH}`,
+        '',
+        '[V4+ Styles]',
+        'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+        'Style: Mask,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1',
+        '',
+        '[Events]',
+        'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      ];
+      const events = timed
+        ? timed.map((w) =>
+            toLocalDrawingEvent(w.startSec, w.endSec, w.rects, offsetX, offsetY, canvasW, canvasH, tag)
+          )
+        : [
+            toLocalDrawingEvent(
+              0,
+              Math.max(5, media.durationSec + 2),
+              [
+                {
+                  xPercent: removedBox.xPercent,
+                  yPercent: removedBox.yPercent,
+                  wPercent: removedBox.wPercent,
+                  hPercent: removedBox.hPercent,
+                },
+              ],
+              offsetX,
+              offsetY,
+              canvasW,
+              canvasH,
+              tag
+            ),
+          ];
+      const outPath = path.join(workDir, fileName);
+      await fs.promises.writeFile(outPath, [...header, ...events, ''].join('\n'), 'utf8');
+      return outPath;
+    };
+
     if (config.subRemoveMode === 'black_bar') {
-      videoFilterParts.push(
-        `${currentVLabel}drawbox=x=${rx}:y=${ry}:w=${rw}:h=${rh}:color=black@0.92:t=fill[vclean]`
-      );
-      currentVLabel = '[vclean]';
+      if (timed) {
+        const blackAss = await writeMaskAss(
+          'sub_black_mask.ass',
+          evenW,
+          evenH,
+          0,
+          0,
+          '\\pos(0,0)\\an7\\p1\\bord0\\shad0\\blur1.2\\c&H000000&\\alpha&H14&'
+        );
+        videoFilterParts.push(`${currentVLabel}ass='${escapeFilterPath(blackAss)}'[vclean]`);
+        currentVLabel = '[vclean]';
+      } else {
+        videoFilterParts.push(
+          `${currentVLabel}drawbox=x=${rx}:y=${ry}:w=${rw}:h=${rh}:color=black@0.92:t=fill[vclean]`
+        );
+        currentVLabel = '[vclean]';
+      }
     } else if (config.subRemoveMode === 'delogo_band') {
-      videoFilterParts.push(`${currentVLabel}delogo=x=${rx}:y=${ry}:w=${rw}:h=${rh}[vclean]`);
-      currentVLabel = '[vclean]';
+      if (timed) {
+        type DelogoWin = { s: number; e: number; x: number; y: number; w: number; h: number };
+        let windows: DelogoWin[] = timed.map((w) => {
+          const x1 = Math.min(...w.rects.map((r) => r.xPercent));
+          const y1 = Math.min(...w.rects.map((r) => r.yPercent));
+          const x2 = Math.max(...w.rects.map((r) => r.xPercent + r.wPercent));
+          const y2 = Math.max(...w.rects.map((r) => r.yPercent + r.hPercent));
+          const dx = Math.max(2, Math.min(evenW - 12, Math.floor((evenW * x1) / 100)));
+          const dy = Math.max(2, Math.min(evenH - 12, Math.floor((evenH * y1) / 100)));
+          const dw = Math.max(8, Math.min(evenW - dx - 2, Math.ceil((evenW * (x2 - x1)) / 100)));
+          const dh = Math.max(8, Math.min(evenH - dy - 2, Math.ceil((evenH * (y2 - y1)) / 100)));
+          return { s: w.startSec, e: w.endSec, x: dx, y: dy, w: dw, h: dh };
+        });
+
+        // Collapse excess windows cleanly if very long video so FFmpeg filtergraph remains compact
+        while (windows.length > 55) {
+          let bestIdx = 0;
+          let bestCost = Infinity;
+          for (let i = 0; i < windows.length - 1; i += 1) {
+            const a = windows[i];
+            const b = windows[i + 1];
+            const cost =
+              Math.max(0, b.s - a.e) * 10 +
+              Math.abs(a.x - b.x) +
+              Math.abs(a.y - b.y) +
+              Math.abs(a.w - b.w);
+            if (cost < bestCost) {
+              bestCost = cost;
+              bestIdx = i;
+            }
+          }
+          const a = windows[bestIdx];
+          const b = windows[bestIdx + 1];
+          const nx = Math.min(a.x, b.x);
+          const ny = Math.min(a.y, b.y);
+          const nx2 = Math.max(a.x + a.w, b.x + b.w);
+          const ny2 = Math.max(a.y + a.h, b.y + b.h);
+          windows.splice(bestIdx, 2, {
+            s: Math.min(a.s, b.s),
+            e: Math.max(a.e, b.e),
+            x: nx,
+            y: ny,
+            w: Math.min(evenW - nx - 2, nx2 - nx),
+            h: Math.min(evenH - ny - 2, ny2 - ny),
+          });
+        }
+
+        // Prevent overlapping delogo passes on the same frame
+        for (let i = 0; i < windows.length - 1; i += 1) {
+          if (windows[i].e >= windows[i + 1].s) {
+            windows[i].e = Number(Math.max(windows[i].s + 0.05, windows[i + 1].s - 0.01).toFixed(2));
+          }
+        }
+        windows = windows.filter((w) => w.e - w.s >= 0.05);
+
+        if (windows.length > 0) {
+          const delogoChain = windows
+            .map(
+              (w) =>
+                `delogo=x=${w.x}:y=${w.y}:w=${w.w}:h=${w.h}:enable='between(t,${w.s.toFixed(2)},${w.e.toFixed(2)})'`
+            )
+            .join(',');
+          videoFilterParts.push(`${currentVLabel}${delogoChain}[vclean]`);
+          currentVLabel = '[vclean]';
+        } else {
+          videoFilterParts.push(`${currentVLabel}delogo=x=${rx}:y=${ry}:w=${rw}:h=${rh}[vclean]`);
+          currentVLabel = '[vclean]';
+        }
+      } else {
+        videoFilterParts.push(`${currentVLabel}delogo=x=${rx}:y=${ry}:w=${rw}:h=${rh}[vclean]`);
+        currentVLabel = '[vclean]';
+      }
     } else {
-      // 'blur_band' or 'auto_detect' -> clamp boxblur luma & chroma radii strictly to cropped plane sizes
-      // so FFmpeg never aborts with -22 ("Invalid chroma_param radius") on narrow/short subtitle boxes.
-      const minBoxDim = Math.min(rw, rh);
+      // 'blur_band' or 'auto_detect' -> feathered ASS alpha-mask blur over ONLY active tight text rects
+      let envX1 = rx;
+      let envY1 = ry;
+      let envX2 = rx + rw;
+      let envY2 = ry + rh;
+      const allRectHeightsPx: number[] = [];
+
+      if (timed) {
+        const xs1: number[] = [];
+        const ys1: number[] = [];
+        const xs2: number[] = [];
+        const ys2: number[] = [];
+        for (const w of timed) {
+          for (const r of w.rects) {
+            xs1.push(Math.floor((evenW * r.xPercent) / 100));
+            ys1.push(Math.floor((evenH * r.yPercent) / 100));
+            xs2.push(Math.ceil((evenW * (r.xPercent + r.wPercent)) / 100));
+            ys2.push(Math.ceil((evenH * (r.yPercent + r.hPercent)) / 100));
+            allRectHeightsPx.push(Math.max(12, Math.round((evenH * r.hPercent) / 100)));
+          }
+        }
+        if (xs1.length > 0) {
+          envX1 = Math.min(...xs1);
+          envY1 = Math.min(...ys1);
+          envX2 = Math.max(...xs2);
+          envY2 = Math.max(...ys2);
+        }
+      } else {
+        allRectHeightsPx.push(rh);
+      }
+
+      const featherPad = 8;
+      const envX = Math.max(0, Math.min(evenW - 24, Math.floor((envX1 - featherPad) / 2) * 2));
+      const envY = Math.max(0, Math.min(evenH - 24, Math.floor((envY1 - featherPad) / 2) * 2));
+      const envW = Math.max(24, Math.min(evenW - envX, Math.ceil((envX2 - envX + featherPad) / 2) * 2));
+      const envH = Math.max(24, Math.min(evenH - envY, Math.ceil((envY2 - envY + featherPad) / 2) * 2));
+
+      allRectHeightsPx.sort((a, b) => a - b);
+      const medianRectH = allRectHeightsPx[Math.floor(allRectHeightsPx.length / 2)] || envH;
+      const minBoxDim = Math.min(envW, envH);
       const chromaMinDim = Math.floor(minBoxDim / 2);
-      const lumaRadius = Math.max(1, Math.min(12, Math.floor((minBoxDim - 2) / 2)));
+      const targetBlur = Math.max(4, Math.min(10, Math.round(medianRectH * 0.16)));
+      const lumaRadius = Math.max(1, Math.min(targetBlur, Math.floor((minBoxDim - 2) / 2)));
       const chromaRadius = Math.max(0, Math.min(lumaRadius, Math.floor((chromaMinDim - 2) / 2)));
       const chromaPower = chromaRadius > 0 ? 2 : 0;
+
+      const blurMaskAss = await writeMaskAss(
+        'sub_blur_mask.ass',
+        envW,
+        envH,
+        envX,
+        envY,
+        '\\pos(0,0)\\an7\\p1\\bord0\\shad0\\blur2.5\\c&HFFFFFF&'
+      );
+
       videoFilterParts.push(`${currentVLabel}split=2[vbg][vsubsrc]`);
       videoFilterParts.push(
-        `[vsubsrc]crop=${rw}:${rh}:${rx}:${ry},boxblur=luma_radius=${lumaRadius}:luma_power=2:chroma_radius=${chromaRadius}:chroma_power=${chromaPower}[vsubblur]`
+        `[vsubsrc]crop=${envW}:${envH}:${envX}:${envY},split=3[vbandorig][vbandblursrc][vbandmasksrc]`
       );
-      videoFilterParts.push(`[vbg][vsubblur]overlay=${rx}:${ry}[vclean]`);
+      videoFilterParts.push(
+        `[vbandblursrc]boxblur=luma_radius=${lumaRadius}:luma_power=2:chroma_radius=${chromaRadius}:chroma_power=${chromaPower},format=yuva420p[vbandblur]`
+      );
+      videoFilterParts.push(
+        `[vbandmasksrc]drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill,ass='${escapeFilterPath(blurMaskAss)}',format=gray,lut=y=clip((val-16)*255/219\\,0\\,255)[vbandmask]`
+      );
+      videoFilterParts.push(`[vbandblur][vbandmask]alphamerge[vbandblura]`);
+      videoFilterParts.push(`[vbandorig][vbandblura]overlay=0:0:format=yuv420[vbandclean]`);
+      videoFilterParts.push(`[vbg][vbandclean]overlay=${envX}:${envY}[vclean]`);
       currentVLabel = '[vclean]';
     }
   }
