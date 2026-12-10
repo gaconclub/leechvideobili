@@ -8448,6 +8448,7 @@ export function resetOfflineTtsCache(): void {
   cachedOfflineTts = null;
   cachedVieNeuPythonCmd = null;
   cachedVieNeuVoices = null;
+  shutdownAllVieNeuWorkers();
 }
 
 function getVieNeuScriptPath(): string {
@@ -8737,9 +8738,268 @@ export async function listVieNeuVoices(forceRefresh = false): Promise<{
   };
 }
 
+class VieNeuPersistentWorker {
+  readonly slotIndex: number;
+  readonly threads: number;
+  private proc: ReturnType<typeof spawn> | null = null;
+  private stdoutBuf = '';
+  private readyPromise: Promise<void> | null = null;
+  private resolveReady: (() => void) | null = null;
+  private rejectReady: ((err: Error) => void) | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private nextReqId = 1;
+  private inFlight = new Map<
+    number,
+    {
+      resolve: (ok: boolean) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
+  private queue: Promise<void> = Promise.resolve();
+  private disposed = false;
+
+  constructor(slotIndex: number, threads: number) {
+    this.slotIndex = slotIndex;
+    this.threads = threads;
+  }
+
+  isAlive(): boolean {
+    return !this.disposed && Boolean(this.proc) && this.proc!.exitCode === null && !this.proc!.killed;
+  }
+
+  private bumpIdleTimer(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      this.dispose();
+    }, 8 * 60_000);
+    if (typeof this.idleTimer.unref === 'function') {
+      this.idleTimer.unref();
+    }
+  }
+
+  private handleStdoutChunk(chunk: Buffer | string): void {
+    this.stdoutBuf += chunk.toString('utf8');
+    let nlIdx = this.stdoutBuf.indexOf('\n');
+    while (nlIdx >= 0) {
+      const line = this.stdoutBuf.slice(0, nlIdx).trim();
+      this.stdoutBuf = this.stdoutBuf.slice(nlIdx + 1);
+      if (line.startsWith('{') && line.endsWith('}')) {
+        try {
+          const msg = JSON.parse(line);
+          if (msg?.ready) {
+            this.resolveReady?.();
+            this.resolveReady = null;
+            this.rejectReady = null;
+          } else if (msg?.id !== undefined && msg?.id !== null) {
+            const reqId = Number(msg.id);
+            const pending = this.inFlight.get(reqId);
+            if (pending) {
+              this.inFlight.delete(reqId);
+              clearTimeout(pending.timer);
+              pending.resolve(Boolean(msg.ok));
+            }
+          } else if (msg?.ok === false && msg?.error && this.rejectReady) {
+            this.rejectReady(new Error(String(msg.error)));
+            this.resolveReady = null;
+            this.rejectReady = null;
+          }
+        } catch {
+          // ignore non-JSON debug line
+        }
+      }
+      nlIdx = this.stdoutBuf.indexOf('\n');
+    }
+  }
+
+  private ensureStarted(pySpec: { cmd: string; prefixArgs: string[] }): Promise<void> {
+    if (this.readyPromise && this.isAlive()) {
+      return this.readyPromise;
+    }
+    this.dispose(false);
+    this.disposed = false;
+
+    this.readyPromise = new Promise<void>((resolve, reject) => {
+      this.resolveReady = resolve;
+      this.rejectReady = reject;
+
+      const args = [
+        ...pySpec.prefixArgs,
+        getVieNeuScriptPath(),
+        '--mode',
+        'v3turbo',
+        '--threads',
+        String(this.threads),
+        '--worker',
+      ];
+      const child = spawn(pySpec.cmd, args, {
+        cwd: process.cwd(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUNBUFFERED: '1',
+        },
+      });
+      this.proc = child;
+      this.stdoutBuf = '';
+
+      const bootTimer = setTimeout(() => {
+        if (this.rejectReady) {
+          this.rejectReady(new Error('VieNeu worker khởi động quá thời gian chờ.'));
+          this.resolveReady = null;
+          this.rejectReady = null;
+          this.dispose();
+        }
+      }, 150_000);
+
+      child.stdout?.on('data', (d) => this.handleStdoutChunk(d));
+      child.on('error', (err) => {
+        clearTimeout(bootTimer);
+        if (this.rejectReady) {
+          this.rejectReady(err instanceof Error ? err : new Error(String(err)));
+          this.resolveReady = null;
+          this.rejectReady = null;
+        }
+        this.failAllInFlight(err instanceof Error ? err : new Error(String(err)));
+      });
+      child.on('close', (code) => {
+        clearTimeout(bootTimer);
+        const closeErr = new Error(`VieNeu worker exited (${code ?? 'null'})`);
+        if (this.rejectReady) {
+          this.rejectReady(closeErr);
+          this.resolveReady = null;
+          this.rejectReady = null;
+        }
+        this.failAllInFlight(closeErr);
+        this.proc = null;
+        this.readyPromise = null;
+      });
+    });
+
+    return this.readyPromise;
+  }
+
+  private failAllInFlight(err: Error): void {
+    for (const [id, pending] of this.inFlight.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+      this.inFlight.delete(id);
+    }
+  }
+
+  synthesize(
+    pySpec: { cmd: string; prefixArgs: string[] },
+    text: string,
+    outPath: string,
+    voice?: string
+  ): Promise<boolean> {
+    const task = this.queue.then(async () => {
+      await this.ensureStarted(pySpec);
+      if (!this.proc?.stdin || !this.isAlive()) {
+        throw new Error('VieNeu worker không sẵn sàng.');
+      }
+      this.bumpIdleTimer();
+      const id = this.nextReqId++;
+      const payload = JSON.stringify({
+        id,
+        text,
+        out: outPath,
+        voice: voice || '',
+      });
+
+      const ok = await new Promise<boolean>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.inFlight.delete(id);
+          reject(new Error('VieNeu synthesis item timeout'));
+        }, 90_000);
+        this.inFlight.set(id, { resolve, reject, timer });
+        try {
+          this.proc!.stdin!.write(`${payload}\n`, 'utf8');
+        } catch (err) {
+          this.inFlight.delete(id);
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+
+      this.bumpIdleTimer();
+      return ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 1000;
+    });
+
+    this.queue = task.then(
+      () => undefined,
+      () => undefined
+    );
+    return task;
+  }
+
+  dispose(markDisposed = true): void {
+    if (markDisposed) this.disposed = true;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    this.failAllInFlight(new Error('VieNeu worker stopped'));
+    if (this.proc) {
+      try {
+        this.proc.stdin?.end();
+      } catch {
+        // ignore
+      }
+      try {
+        this.proc.kill();
+      } catch {
+        // ignore
+      }
+      this.proc = null;
+    }
+    this.readyPromise = null;
+  }
+}
+
+const vieneuWorkerPool = new Map<number, VieNeuPersistentWorker>();
+
+function shutdownAllVieNeuWorkers(): void {
+  for (const w of vieneuWorkerPool.values()) {
+    w.dispose();
+  }
+  vieneuWorkerPool.clear();
+}
+
+function resolveVieNeuWorkerSizing(itemCount: number): { workerCount: number; threadsPerWorker: number } {
+  const cpuCount = Math.max(2, os.cpus()?.length || 4);
+  const totalRamGb = os.totalmem() / (1024 * 1024 * 1024);
+  // Dual warm workers tuned for 6C/12T + 16GB RAM (e.g. Ryzen 5 5500GT): 2 x 6 threads, ~2.2GB RAM
+  if (itemCount >= 6 && cpuCount >= 8 && totalRamGb >= 12) {
+    return {
+      workerCount: 2,
+      threadsPerWorker: Math.max(3, Math.min(6, Math.floor(cpuCount / 2))),
+    };
+  }
+  return {
+    workerCount: 1,
+    threadsPerWorker: Math.max(2, Math.min(8, Math.floor(cpuCount * 0.75))),
+  };
+}
+
+function getOrCreateVieNeuWorker(slotIndex: number, threads: number): VieNeuPersistentWorker {
+  const existing = vieneuWorkerPool.get(slotIndex);
+  if (existing && existing.threads === threads) {
+    return existing;
+  }
+  if (existing) {
+    existing.dispose();
+  }
+  const worker = new VieNeuPersistentWorker(slotIndex, threads);
+  vieneuWorkerPool.set(slotIndex, worker);
+  return worker;
+}
+
 export async function synthesizeOfflineVoiceBatchVieNeu(
   items: { index: number; text: string; out: string; voice?: string }[],
-  defaultVoice?: string
+  defaultVoice?: string,
+  onItemDone?: (unitIndex: number, ok: boolean, completedCount: number, totalCount: number) => void | Promise<void>
 ): Promise<Map<number, boolean>> {
   const statusMap = new Map<number, boolean>();
   if (items.length === 0) return statusMap;
@@ -8747,46 +9007,139 @@ export async function synthesizeOfflineVoiceBatchVieNeu(
   const pySpec = await resolveVieNeuPythonCommand();
   if (!pySpec) return statusMap;
 
-  const batchPath = path.join(path.dirname(items[0].out), `vieneu_batch_${Date.now()}.json`);
-  try {
-    fs.writeFileSync(
-      batchPath,
-      JSON.stringify(
-        items.map((it) => ({
-          text: it.text.replace(/[\r\n]+/g, ' ').trim(),
-          out: it.out,
-          voice: it.voice || defaultVoice || '',
-        })),
-        null,
-        2
-      ),
-      'utf8'
-    );
+  // Deduplicate identical (voice + text) lines within the batch so repeated cues synthesize once
+  interface UniqueSynthGroup {
+    cleanText: string;
+    voice: string;
+    primaryItem: { index: number; text: string; out: string; voice?: string };
+    clones: { index: number; text: string; out: string; voice?: string }[];
+  }
+  const groupByKey = new Map<string, UniqueSynthGroup>();
+  const uniqueGroups: UniqueSynthGroup[] = [];
 
-    const args = [...pySpec.prefixArgs, getVieNeuScriptPath(), '--mode', 'v3turbo', '--batch-json', batchPath];
-    if (defaultVoice?.trim()) {
-      args.push('--voice', defaultVoice.trim());
+  for (const item of items) {
+    const cleanText = item.text.replace(/[\r\n]+/g, ' ').trim();
+    const voice = (item.voice || defaultVoice || '').trim();
+    if (!cleanText) {
+      statusMap.set(item.index, false);
+      continue;
     }
-
-    const res = await spawnPromise(pySpec.cmd, args, process.cwd(), Math.max(180_000, items.length * 35_000));
-    const parsed = parseLastJsonObject(res.stdout);
-    const results = Array.isArray(parsed?.results) ? parsed.results : [];
-
-    for (let i = 0; i < items.length; i += 1) {
-      const target = items[i];
-      const itemRes = results.find((r: any) => Number(r?.index) === i);
-      const exists = fs.existsSync(target.out) && fs.statSync(target.out).size > 1000;
-      statusMap.set(target.index, Boolean((itemRes?.ok ?? true) && exists));
+    const dedupKey = `${voice.toLowerCase()}|${cleanText.toLowerCase()}`;
+    const existingGroup = groupByKey.get(dedupKey);
+    if (existingGroup) {
+      existingGroup.clones.push(item);
+    } else {
+      const grp: UniqueSynthGroup = { cleanText, voice, primaryItem: item, clones: [] };
+      groupByKey.set(dedupKey, grp);
+      uniqueGroups.push(grp);
     }
-  } finally {
-    try {
-      if (fs.existsSync(batchPath)) fs.unlinkSync(batchPath);
-    } catch {
-      // ignore
+  }
+
+  let completedCount = items.length - uniqueGroups.reduce((s, g) => s + 1 + g.clones.length, 0);
+  const { workerCount, threadsPerWorker } = resolveVieNeuWorkerSizing(uniqueGroups.length);
+  const workers = Array.from({ length: Math.min(workerCount, Math.max(1, uniqueGroups.length)) }, (_, slot) =>
+    getOrCreateVieNeuWorker(slot, threadsPerWorker)
+  );
+
+  let cursor = 0;
+  let workerPoolFailed = false;
+
+  const runWorkerLoop = async (worker: VieNeuPersistentWorker) => {
+    while (cursor < uniqueGroups.length) {
+      const grp = uniqueGroups[cursor];
+      cursor += 1;
+      let ok = false;
+      try {
+        ok = await worker.synthesize(pySpec, grp.cleanText, grp.primaryItem.out, grp.voice || undefined);
+      } catch {
+        workerPoolFailed = true;
+        // Fallback single-shot spawn only if the persistent worker crashed
+        try {
+          ok = await synthesizeOfflineVoiceWavOneShot(
+            pySpec,
+            grp.cleanText,
+            grp.primaryItem.out,
+            grp.voice || undefined,
+            threadsPerWorker
+          );
+        } catch {
+          ok = false;
+        }
+      }
+
+      statusMap.set(grp.primaryItem.index, ok);
+      completedCount += 1;
+      if (onItemDone) {
+        await onItemDone(grp.primaryItem.index, ok, completedCount, items.length);
+      }
+
+      for (const clone of grp.clones) {
+        let cloneOk = false;
+        if (ok && fs.existsSync(grp.primaryItem.out)) {
+          try {
+            fs.mkdirSync(path.dirname(clone.out), { recursive: true });
+            await fs.promises.copyFile(grp.primaryItem.out, clone.out);
+            cloneOk = fs.existsSync(clone.out) && fs.statSync(clone.out).size > 1000;
+          } catch {
+            cloneOk = false;
+          }
+        }
+        statusMap.set(clone.index, cloneOk);
+        completedCount += 1;
+        if (onItemDone) {
+          await onItemDone(clone.index, cloneOk, completedCount, items.length);
+        }
+      }
+    }
+  };
+
+  await Promise.all(workers.map((w) => runWorkerLoop(w)));
+
+  if (workerPoolFailed) {
+    // Re-ensure unhealthy worker slot doesn't stay poisoned for future videos
+    for (const w of workers) {
+      if (!w.isAlive()) w.dispose();
     }
   }
 
   return statusMap;
+}
+
+async function synthesizeOfflineVoiceWavOneShot(
+  pySpec: { cmd: string; prefixArgs: string[] },
+  cleanText: string,
+  outWavPath: string,
+  preferredVoice?: string,
+  threads = 6
+): Promise<boolean> {
+  const txtPath = `${outWavPath}.txt`;
+  try {
+    fs.mkdirSync(path.dirname(outWavPath), { recursive: true });
+    fs.writeFileSync(txtPath, cleanText, 'utf8');
+    const args = [
+      ...pySpec.prefixArgs,
+      getVieNeuScriptPath(),
+      '--mode',
+      'v3turbo',
+      '--threads',
+      String(threads),
+      '--text-file',
+      txtPath,
+      '--out',
+      outWavPath,
+    ];
+    if (preferredVoice?.trim()) {
+      args.push('--voice', preferredVoice.trim());
+    }
+    const r = await spawnPromise(pySpec.cmd, args, process.cwd(), 120_000);
+    return r.code === 0 && fs.existsSync(outWavPath) && fs.statSync(outWavPath).size > 1000;
+  } finally {
+    try {
+      if (fs.existsSync(txtPath)) fs.unlinkSync(txtPath);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export async function synthesizeOfflineVoiceWav(
@@ -8806,32 +9159,16 @@ export async function synthesizeOfflineVoiceWav(
   if (detected.engineId === 'vieneu') {
     const pySpec = await resolveVieNeuPythonCommand();
     if (pySpec) {
-      const txtPath = `${outWavPath}.txt`;
+      const { threadsPerWorker } = resolveVieNeuWorkerSizing(1);
       try {
-        fs.writeFileSync(txtPath, cleanText, 'utf8');
-        const args = [
-          ...pySpec.prefixArgs,
-          getVieNeuScriptPath(),
-          '--mode',
-          'v3turbo',
-          '--text-file',
-          txtPath,
-          '--out',
-          outWavPath,
-        ];
-        if (preferredVoice?.trim()) {
-          args.push('--voice', preferredVoice.trim());
-        }
-        const r = await spawnPromise(pySpec.cmd, args, process.cwd(), 120_000);
-        if (r.code === 0 && fs.existsSync(outWavPath) && fs.statSync(outWavPath).size > 1000) {
-          return true;
-        }
-      } finally {
-        try {
-          if (fs.existsSync(txtPath)) fs.unlinkSync(txtPath);
-        } catch {
-          // ignore
-        }
+        const warmWorker = getOrCreateVieNeuWorker(0, threadsPerWorker);
+        const warmOk = await warmWorker.synthesize(pySpec, cleanText, outWavPath, preferredVoice);
+        if (warmOk) return true;
+      } catch {
+        // fallback cleanly to one-shot spawn below
+      }
+      if (await synthesizeOfflineVoiceWavOneShot(pySpec, cleanText, outWavPath, preferredVoice, threadsPerWorker)) {
+        return true;
       }
     }
   }

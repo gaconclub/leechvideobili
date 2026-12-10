@@ -1132,7 +1132,7 @@ function mergeCompactDialogueSegmentsForTts(
     const clean = seg.translatedText.replace(/\s+/g, ' ').trim();
     if (!clean) continue;
     const prevGroup = rawGroups[rawGroups.length - 1];
-    if (prevGroup && prevGroup.length < 3) {
+    if (prevGroup && prevGroup.length < 4) {
       const lastSeg = prevGroup[prevGroup.length - 1];
       const firstSeg = prevGroup[0];
       const gap = seg.startSec - lastSeg.endSec;
@@ -1144,7 +1144,7 @@ function mergeCompactDialogueSegmentsForTts(
         seg.speakerGender === 'neutral' ||
         firstSeg.speakerGender === 'neutral';
 
-      if (compatibleSpeaker && gap <= 0.34 && combinedSpan <= 9.2 && combinedChars <= 185) {
+      if (compatibleSpeaker && gap <= 0.42 && combinedSpan <= 10.5 && combinedChars <= 210) {
         prevGroup.push(seg);
         continue;
       }
@@ -2010,6 +2010,36 @@ export async function applyBatchLocalizationToVideo(params: {
         `Đang tổng hợp giọng VieNeu-TTS tiếng Việt (${ttsUnits.length} lượt thoại)...`
       );
 
+      // Pipeline FFmpeg time-fitting (4 concurrent workers) right alongside VieNeu synthesis
+      const FIT_CONCURRENCY = 4;
+      let activeFits = 0;
+      const fitWaiters: Array<() => void> = [];
+      const fitPromises: Array<Promise<void>> = [];
+      const unitByIndex = new Map<number, MergedTtsUnit>(ttsUnits.map((u) => [u.index, u]));
+      const fittedSet = new Set<number>();
+
+      const enqueueTimeFit = (unit: MergedTtsUnit, rawWav: string) => {
+        if (fittedSet.has(unit.index)) return;
+        fittedSet.add(unit.index);
+        const task = (async () => {
+          while (activeFits >= FIT_CONCURRENCY) {
+            await new Promise<void>((res) => fitWaiters.push(res));
+          }
+          activeFits += 1;
+          try {
+            if (fs.existsSync(rawWav)) {
+              await timeFitAndPlaceUnit(unit, rawWav);
+            }
+          } catch {
+            // Skip single failed line without aborting whole video
+          } finally {
+            activeFits -= 1;
+            fitWaiters.shift()?.();
+          }
+        })();
+        fitPromises.push(task);
+      };
+
       let batchStatus = new Map<number, boolean>();
       if (detected.engineId === 'vieneu') {
         const batchItems = ttsUnits.map((unit) => ({
@@ -2020,36 +2050,44 @@ export async function applyBatchLocalizationToVideo(params: {
         }));
         batchStatus = await synthesizeOfflineVoiceBatchVieNeu(
           batchItems,
-          config.vieneuVoiceId || undefined
+          config.vieneuVoiceId || undefined,
+          (unitIdx, ok, doneCount, totalCount) => {
+            const unit = unitByIndex.get(unitIdx);
+            if (ok && unit) {
+              enqueueTimeFit(unit, path.join(workDir, `seg_raw_${unit.index}.wav`));
+            }
+            const pct = 90 + Math.min(5, Math.round((doneCount / Math.max(1, totalCount)) * 5));
+            onProgress?.(
+              pct,
+              `VieNeu-TTS: đang đọc & khớp nhịp (${doneCount}/${totalCount} lượt)...`
+            );
+          }
         );
       }
 
-      let completedTts = 0;
       for (const unit of ttsUnits) {
         const rawWav = path.join(workDir, `seg_raw_${unit.index}.wav`);
+        const ok = Boolean(batchStatus.get(unit.index) && fs.existsSync(rawWav));
+        if (ok) {
+          enqueueTimeFit(unit, rawWav);
+          continue;
+        }
         try {
-          let ok = Boolean(batchStatus.get(unit.index) && fs.existsSync(rawWav));
-          if (!ok) {
-            ok = await synthesizeOfflineVoiceWav(
-              unit.text,
-              rawWav,
-              config.vieneuVoiceId || undefined
-            );
-          }
-          if (ok && fs.existsSync(rawWav)) {
-            await timeFitAndPlaceUnit(unit, rawWav);
+          const singleOk = await synthesizeOfflineVoiceWav(
+            unit.text,
+            rawWav,
+            config.vieneuVoiceId || undefined
+          );
+          if (singleOk && fs.existsSync(rawWav)) {
+            enqueueTimeFit(unit, rawWav);
           }
         } catch {
           // Skip single failed line without aborting whole video
-        } finally {
-          completedTts += 1;
-          const pct = 92 + Math.min(4, Math.round((completedTts / ttsUnits.length) * 4));
-          onProgress?.(
-            pct,
-            `Đang khớp nhịp VieNeu-TTS (${completedTts}/${ttsUnits.length} lượt)...`
-          );
         }
       }
+
+      await Promise.all(fitPromises);
+      onProgress?.(95, `Hoàn tất ghép ${placedClips.length}/${ttsUnits.length} lượt thoại VieNeu-TTS...`);
     };
 
     if (config.voiceEngine === 'vieneu') {
@@ -2181,6 +2219,35 @@ export async function applyBatchLocalizationToVideo(params: {
             `Gemini TTS hết hạn mức -> Đang đọc bù ${failedUnits.length} lượt bằng VieNeu-TTS Offline...`
           );
           let batchStatus = new Map<number, boolean>();
+          const fitPromises: Array<Promise<void>> = [];
+          const unitByIndex = new Map<number, MergedTtsUnit>(failedUnits.map((u) => [u.index, u]));
+          const fittedSet = new Set<number>();
+          let activeFits = 0;
+          const fitWaiters: Array<() => void> = [];
+
+          const enqueueFallbackFit = (unit: MergedTtsUnit, rawWav: string) => {
+            if (fittedSet.has(unit.index)) return;
+            fittedSet.add(unit.index);
+            fitPromises.push(
+              (async () => {
+                while (activeFits >= 4) {
+                  await new Promise<void>((res) => fitWaiters.push(res));
+                }
+                activeFits += 1;
+                try {
+                  if (fs.existsSync(rawWav)) {
+                    await timeFitAndPlaceUnit(unit, rawWav);
+                  }
+                } catch {
+                  // track below
+                } finally {
+                  activeFits -= 1;
+                  fitWaiters.shift()?.();
+                }
+              })()
+            );
+          };
+
           if (offlineCheck.engineId === 'vieneu' && failedUnits.length >= 2) {
             const batchItems = failedUnits.map((unit) => ({
               index: unit.index,
@@ -2190,9 +2257,20 @@ export async function applyBatchLocalizationToVideo(params: {
             }));
             batchStatus = await synthesizeOfflineVoiceBatchVieNeu(
               batchItems,
-              config.vieneuVoiceId || undefined
+              config.vieneuVoiceId || undefined,
+              (unitIdx, ok, doneCount, totalCount) => {
+                const u = unitByIndex.get(unitIdx);
+                if (ok && u) {
+                  enqueueFallbackFit(u, path.join(workDir, `seg_raw_${u.index}.wav`));
+                }
+                onProgress?.(
+                  95,
+                  `VieNeu-TTS đang đọc bù (${doneCount}/${totalCount} lượt)...`
+                );
+              }
             );
           }
+
           const stillUnfixed: MergedTtsUnit[] = [];
           for (const unit of failedUnits) {
             const rawWav = path.join(workDir, `seg_raw_${unit.index}.wav`);
@@ -2206,7 +2284,7 @@ export async function applyBatchLocalizationToVideo(params: {
                 );
               }
               if (ok && fs.existsSync(rawWav)) {
-                await timeFitAndPlaceUnit(unit, rawWav);
+                enqueueFallbackFit(unit, rawWav);
               } else {
                 stillUnfixed.push(unit);
               }
@@ -2214,6 +2292,7 @@ export async function applyBatchLocalizationToVideo(params: {
               stillUnfixed.push(unit);
             }
           }
+          await Promise.all(fitPromises);
           failedUnits = stillUnfixed;
         }
       }
