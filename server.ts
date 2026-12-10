@@ -117,9 +117,10 @@ import {
 } from './server/muse2api';
 import {
   deleteMuseTrainingItem,
+  getActiveMuseTrainingJob,
   getMuseTrainingState,
   resetMuseTrainingStore,
-  runGeminiMuseTrainingSession,
+  startGeminiMuseTrainingJob,
   updateMuseTrainingConfig,
 } from './server/museTrainer';
 import {
@@ -1033,7 +1034,8 @@ async function downloadSingleStreamWithRetry(
   candidates: string[],
   destPath: string,
   headers: Record<string, string>,
-  onProgress: (downloaded: number, total: number, speed: number) => void
+  onProgress: (downloaded: number, total: number, speed: number) => void,
+  expectedMinTotalSize = 0
 ): Promise<void> {
   let lastError: Error | null = null;
   const deadMirrors = new Set<string>();
@@ -1066,7 +1068,8 @@ async function downloadSingleStreamWithRetry(
         continue;
       }
 
-      const total = Number(res.headers.get('content-length') || 0);
+      const headerTotal = Number(res.headers.get('content-length') || 0);
+      const total = headerTotal > 0 ? headerTotal : expectedMinTotalSize;
       let downloaded = 0;
       const startTime = Date.now();
       const reader = res.body.getReader();
@@ -1089,6 +1092,9 @@ async function downloadSingleStreamWithRetry(
         }
         if (total > 0 && downloaded < total) {
           throw new Error(`Tải thiếu dữ liệu (${downloaded}/${total} bytes)`);
+        }
+        if (downloaded <= 0) {
+          throw new Error('Luồng video trả về dữ liệu rỗng');
         }
         return;
       } finally {
@@ -1185,7 +1191,7 @@ async function downloadFileWithProgress(
 
   const MIN_PARALLEL_SIZE = 4 * 1024 * 1024; // 4 MiB
   if (!supportsRange || totalSize < MIN_PARALLEL_SIZE) {
-    return downloadSingleStreamWithRetry(workingCandidates, destPath, streamHeaders, onProgress);
+    return downloadSingleStreamWithRetry(workingCandidates, destPath, streamHeaders, onProgress, totalSize);
   }
 
   const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks
@@ -1266,6 +1272,18 @@ async function downloadFileWithProgress(
             throw err;
           }
 
+          const contentRangeHeader = res.headers.get('content-range') || '';
+          const crMatch = contentRangeHeader.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
+          if (crMatch) {
+            const actualStart = Number(crMatch[1]);
+            if (actualStart !== resumeStart) {
+              await res.body.cancel().catch(() => {});
+              throw new Error(
+                `Máy chủ trả sai vị trí đoạn #${chunk.index + 1} (${actualStart} != ${resumeStart})`
+              );
+            }
+          }
+
           const reader = res.body.getReader();
           let writeOffset = resumeStart;
 
@@ -1275,9 +1293,24 @@ async function downloadFileWithProgress(
             if (done) break;
             if (value && value.byteLength > 0) {
               const remainingAllowed = chunk.end - writeOffset + 1;
-              if (remainingAllowed <= 0) break;
+              if (remainingAllowed <= 0) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
               const sliceLen = Math.min(value.byteLength, remainingAllowed);
-              await fh.write(value, 0, sliceLen, writeOffset);
+              let writtenTotal = 0;
+              while (writtenTotal < sliceLen) {
+                const { bytesWritten } = await fh.write(
+                  value,
+                  writtenTotal,
+                  sliceLen - writtenTotal,
+                  writeOffset + writtenTotal
+                );
+                if (bytesWritten <= 0) {
+                  throw new Error(`Không ghi được dữ liệu đoạn #${chunk.index + 1} vào đĩa`);
+                }
+                writtenTotal += bytesWritten;
+              }
               writeOffset += sliceLen;
               chunkReceived[chunk.index] += sliceLen;
               totalDownloaded += sliceLen;
@@ -1310,6 +1343,18 @@ async function downloadFileWithProgress(
       })
     );
 
+    const incompleteIdx = chunks.findIndex(
+      (c, i) => chunkReceived[i] < c.end - c.start + 1
+    );
+    if (incompleteIdx >= 0) {
+      throw new Error(`Tải thiếu đoạn #${incompleteIdx + 1} của video gốc`);
+    }
+    await fh.sync().catch(() => {});
+    const st = await fh.stat();
+    if (st.size < totalSize || totalDownloaded < totalSize) {
+      throw new Error(`Tải thiếu dữ liệu tệp gốc (${totalDownloaded}/${totalSize} bytes)`);
+    }
+
     emitProgress(true);
   } catch (err: any) {
     chunkPipelineFailed = true;
@@ -1321,10 +1366,71 @@ async function downloadFileWithProgress(
   if (chunkPipelineFailed) {
     const remainingHealthy = workingCandidates.filter((u) => !deadMirrors.has(u));
     if (remainingHealthy.length > 0) {
-      return downloadSingleStreamWithRetry(remainingHealthy, destPath, streamHeaders, onProgress);
+      return downloadSingleStreamWithRetry(
+        remainingHealthy,
+        destPath,
+        streamHeaders,
+        onProgress,
+        totalSize
+      );
     }
     throw chunkFailureError || new Error('HTTP 567 khi tải luồng dữ liệu');
   }
+}
+
+async function downloadBiliDurlSegments(
+  durlList: any[],
+  destPath: string,
+  headers: Record<string, string>,
+  onProgress: (downloaded: number, total: number, speed: number) => void,
+  tempFiles: string[]
+): Promise<void> {
+  const validSegments = (Array.isArray(durlList) ? durlList : [])
+    .filter((seg) => getCandidateUrls(seg).length > 0)
+    .sort((a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0));
+  if (validSegments.length === 0) {
+    throw new Error('Không tìm thấy đường dẫn luồng durl hợp lệ');
+  }
+  if (validSegments.length === 1) {
+    await downloadFileWithProgress(getCandidateUrls(validSegments[0]), destPath, headers, onProgress);
+    return;
+  }
+
+  const segDir = path.dirname(destPath);
+  const segTag = crypto.randomBytes(4).toString('hex');
+  const segmentPaths: string[] = [];
+  const totalKnownBytes = validSegments.reduce((acc, s) => acc + (Number(s?.size) || 0), 0);
+  let completedBytes = 0;
+
+  for (let i = 0; i < validSegments.length; i += 1) {
+    const segUrls = getCandidateUrls(validSegments[i]);
+    const segPath = path.join(segDir, `durl_seg_${segTag}_${i}.flv`);
+    tempFiles.push(segPath);
+    await downloadFileWithProgress(segUrls, segPath, headers, (dl, segTotal, speed) => {
+      const denom = totalKnownBytes > 0 ? totalKnownBytes : Math.max(1, segTotal * validSegments.length);
+      onProgress(completedBytes + dl, denom, speed);
+    });
+    completedBytes += fs.existsSync(segPath) ? fs.statSync(segPath).size : 0;
+    segmentPaths.push(segPath);
+  }
+
+  const concatTxtPath = path.join(segDir, `durl_concat_${segTag}.txt`);
+  tempFiles.push(concatTxtPath);
+  const concatLines = segmentPaths.map(
+    (p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`
+  );
+  fs.writeFileSync(concatTxtPath, concatLines.join('\n'), 'utf8');
+  await runFfmpeg([
+    '-f',
+    'concat',
+    '-safe',
+    '0',
+    '-i',
+    concatTxtPath,
+    '-c',
+    'copy',
+    destPath,
+  ]);
 }
 
 function runFfmpeg(args: string[]): Promise<void> {
@@ -4306,6 +4412,7 @@ async function downloadBilibiliViaYtDlpFallback(opts: {
     '8',
     '--fragment-retries',
     '8',
+    '--abort-on-unavailable-fragments',
     '--socket-timeout',
     '25',
     '--retry-sleep',
@@ -4756,9 +4863,9 @@ async function processDownloadJob(
 
       // Legacy durl fallback (when playurl returned durl OR when DASH mirrors all returned HTTP 567)
       if (!resolvedSource) {
-        const durlStreams: any[] = [];
+        const durlLists: any[][] = [];
         if (Array.isArray(data.durl) && data.durl.length > 0) {
-          durlStreams.push(data.durl[0]);
+          durlLists.push(data.durl);
         } else {
           const fallbackQueries = [
             `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(
@@ -4772,7 +4879,7 @@ async function processDownloadJob(
             try {
               const dJson = await fetchBiliJson(durlApi, params.sessdata);
               if (dJson?.code === 0 && Array.isArray(dJson?.data?.durl) && dJson.data.durl.length > 0) {
-                durlStreams.push(dJson.data.durl[0]);
+                durlLists.push(dJson.data.durl);
               }
             } catch {
               // ignore API probe error
@@ -4780,24 +4887,28 @@ async function processDownloadJob(
           }
         }
 
-        if (durlStreams.length > 0) {
+        if (durlLists.length > 0) {
           const cacheDir = getRawCacheDir(durlCacheKey);
           job.rawCacheKey = durlCacheKey;
           fs.mkdirSync(cacheDir, { recursive: true });
           const rawPath = path.join(cacheDir, 'raw.mp4');
 
-          for (const dItem of durlStreams) {
-            const durlCandidates = getCandidateUrls(dItem);
-            if (durlCandidates.length === 0) continue;
+          for (const dList of durlLists) {
             const rawPart = path.join(cacheDir, `raw_${jobId.slice(0, 8)}.part`);
             tempFiles.push(rawPart);
             try {
-              await downloadFileWithProgress(durlCandidates, rawPart, headers, (dl, total, speed) => {
-                job.downloadedBytes = dl;
-                job.totalBytes = total;
-                job.speedBytesPerSec = speed;
-                job.progress = total > 0 ? Math.min(80, Math.round((dl / total) * 80)) : 40;
-              });
+              await downloadBiliDurlSegments(
+                dList,
+                rawPart,
+                headers,
+                (dl, total, speed) => {
+                  job.downloadedBytes = dl;
+                  job.totalBytes = total;
+                  job.speedBytesPerSec = speed;
+                  job.progress = total > 0 ? Math.min(80, Math.round((dl / total) * 80)) : 40;
+                },
+                tempFiles
+              );
               fs.renameSync(rawPart, rawPath);
               writeRawCacheMeta(durlCacheKey, { files: { raw: rawPath } });
               hasCachedRawSource = true;
@@ -5030,6 +5141,7 @@ async function processYouTubeDownloadJob(
         '10',
         '--fragment-retries',
         '10',
+        '--abort-on-unavailable-fragments',
         '--socket-timeout',
         '25',
         '--retry-sleep',
@@ -5637,16 +5749,13 @@ async function startServer() {
                 }
               }
             } else if (playJson?.code === 0 && data?.durl?.length) {
-              const durlUrls = getCandidateUrls(data.durl[0]);
-              if (durlUrls.length > 0) {
-                const dTmp = `${outPath}.durl.tmp`;
-                tmpFiles.push(dTmp);
-                await downloadFileWithProgress(durlUrls, dTmp, biliHeaders, () => {});
-                await runFfmpeg(['-i', dTmp, '-c', 'copy', '-movflags', '+faststart', outPath]);
-                if (fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000) {
-                  saveClipToCache(outPath);
-                  return { ok: true };
-                }
+              const dTmp = `${outPath}.durl.tmp`;
+              tmpFiles.push(dTmp);
+              await downloadBiliDurlSegments(data.durl, dTmp, biliHeaders, () => {}, tmpFiles);
+              await runFfmpeg(['-i', dTmp, '-c', 'copy', '-movflags', '+faststart', outPath]);
+              if (fs.existsSync(outPath) && fs.statSync(outPath).size > 20_000) {
+                saveClipToCache(outPath);
+                return { ok: true };
               }
             }
           }
@@ -5678,6 +5787,7 @@ async function startServer() {
       '5',
       '--fragment-retries',
       '5',
+      '--abort-on-unavailable-fragments',
       '--socket-timeout',
       '25',
       '-f',
@@ -7596,25 +7706,29 @@ async function startServer() {
   // ==========================================
   app.get('/api/muse-trainer/state', (_req, res) => {
     try {
-      res.json({ ok: true, state: getMuseTrainingState() });
+      res.json({
+        ok: true,
+        state: getMuseTrainingState(),
+        activeJob: getActiveMuseTrainingJob(),
+      });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'Không tải được giáo trình Muse Trainer.' });
     }
   });
 
-  app.post('/api/muse-trainer/train', async (req, res) => {
+  app.post('/api/muse-trainer/train', (req, res) => {
     try {
       const { customSamples, targetLanguage, focusStyle } = (req.body || {}) as {
         customSamples?: string;
         targetLanguage?: any;
         focusStyle?: any;
       };
-      const session = await runGeminiMuseTrainingSession({
+      const job = startGeminiMuseTrainingJob({
         customSamples,
         targetLanguage,
         focusStyle,
       });
-      res.json({ ok: true, session, state: getMuseTrainingState() });
+      res.json({ ok: true, job, state: getMuseTrainingState() });
     } catch (err: any) {
       res.status(400).json({
         ok: false,

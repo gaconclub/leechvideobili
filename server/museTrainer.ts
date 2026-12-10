@@ -252,8 +252,30 @@ export function deleteMuseTrainingItem(
   return getMuseTrainingState();
 }
 
+export interface MuseTrainingJobState {
+  jobId: string;
+  status: 'running' | 'completed' | 'error';
+  stepLabel: string;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  targetLanguage: BatchDubLanguage;
+  focusStyle: BatchTranslationStyle;
+  session?: MuseTrainingSessionRecord;
+  error?: string;
+}
+
+let activeTrainingJob: MuseTrainingJobState | null = null;
+
+export function getActiveMuseTrainingJob(): MuseTrainingJobState | null {
+  return activeTrainingJob ? { ...activeTrainingJob } : null;
+}
+
 export function resetMuseTrainingStore(): MuseTranslationTrainingStore & { geminiAvailable: boolean } {
   trainingStore = createDefaultStore();
+  if (activeTrainingJob?.status !== 'running') {
+    activeTrainingJob = null;
+  }
   saveStore();
   return getMuseTrainingState();
 }
@@ -341,8 +363,8 @@ async function runGeminiTrainerCall<T>(params: {
   models?: string[];
   rounds?: number;
 }): Promise<T> {
-  const baseModels = params.models || ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
-  const rounds = Math.max(1, params.rounds ?? 4);
+  const baseModels = params.models || ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+  const rounds = Math.max(1, params.rounds ?? 2);
   const deadModels = new Set<string>();
   let lastErr: any = null;
   let hadTransientFailure = false;
@@ -502,7 +524,8 @@ function parseCustomSampleLines(rawSamples: string): string[] {
 async function runMuseOnExamItems(
   items: { id: number; text: string }[],
   targetLanguage: BatchDubLanguage,
-  focusStyle: BatchTranslationStyle
+  focusStyle: BatchTranslationStyle,
+  onProgress?: (msg: string) => void
 ): Promise<Map<number, string>> {
   const trainedBlock = buildMuseTrainedPromptBlock(targetLanguage, {
     sourceSample: items.map((i) => i.text).join('\n'),
@@ -539,7 +562,13 @@ async function runMuseOnExamItems(
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ],
-    { timeoutSec: 95, label: 'muse-trainer-exam' }
+    {
+      timeoutSec: 55,
+      label: 'muse-trainer-exam',
+      onRotateNotice: (accountLabel, attempt, total) => {
+        onProgress?.(`Đang gửi bài thi cho AI Muse (${accountLabel}, tài khoản ${attempt}/${total})...`);
+      },
+    }
   );
   return parseJsonItemsFromMuseText(res.text, items.length);
 }
@@ -569,7 +598,7 @@ export async function runGeminiMuseTrainingSession(params: {
   const customLines = parseCustomSampleLines(params.customSamples || '');
   const usedCustomSamples = customLines.length > 0;
 
-  params.onProgress?.('Gemini Teacher đang chuẩn bị bộ đề thực chiến & đáp án chuẩn...');
+  params.onProgress?.('Bước 1/5: Gemini Teacher đang chuẩn bị bộ đề thực chiến & đáp án chuẩn...');
 
   interface ExamGenResponse {
     examItems: { id: number; source: string; geminiGold: string; trapNote: string }[];
@@ -634,11 +663,12 @@ export async function runGeminiMuseTrainingSession(params: {
   }
 
   // Step 2: Baseline test on Muse
-  params.onProgress?.(`AI Muse đang làm bài kiểm tra đầu vào (${examList.length} câu)...`);
+  params.onProgress?.(`Bước 2/5: AI Muse đang làm bài kiểm tra đầu vào (${examList.length} câu)...`);
   const baselineMap = await runMuseOnExamItems(
     examList.map((e) => ({ id: e.id, text: e.source })),
     targetLanguage,
-    focusStyle
+    focusStyle,
+    (msg) => params.onProgress?.(`Bước 2/5: ${msg}`)
   );
 
   const baselineSubmission = examList.map((e) => ({
@@ -649,7 +679,7 @@ export async function runGeminiMuseTrainingSession(params: {
   }));
 
   // Step 3: Gemini Teacher grades & distills upgraded curriculum
-  params.onProgress?.('Gemini Teacher đang chấm bài, soi lỗi sót chữ & soạn giáo trình nâng cấp cho Muse...');
+  params.onProgress?.('Bước 3/5: Gemini Teacher đang chấm bài, soi lỗi sót chữ & soạn giáo trình nâng cấp...');
 
   interface GradeAndDistillResponse {
     overallScore: number;
@@ -808,11 +838,12 @@ export async function runGeminiMuseTrainingSession(params: {
   saveStore();
 
   // Step 5: Post-Training Verification Exam (fresh tricky test + hardest misses)
-  params.onProgress?.('Đang kiểm tra lại năng lực AI Muse sau khi nạp giáo trình Gemini mới...');
+  params.onProgress?.('Bước 4/5: Đang kiểm tra lại năng lực AI Muse sau khi nạp giáo trình mới...');
   const retestMap = await runMuseOnExamItems(
     examList.map((e) => ({ id: e.id, text: e.source })),
     targetLanguage,
-    focusStyle
+    focusStyle,
+    (msg) => params.onProgress?.(`Bước 4/5: ${msg}`)
   );
 
   const retestSubmission = examList.map((e) => ({
@@ -828,6 +859,7 @@ export async function runGeminiMuseTrainingSession(params: {
     naturalnessScore: number;
   }
 
+  params.onProgress?.('Bước 5/5: Gemini Teacher đang chấm điểm đối chiếu Trước → Sau...');
   let gradeAfter: RetestGradeResponse;
   try {
     gradeAfter = await runGeminiTrainerCall<RetestGradeResponse>({
@@ -919,6 +951,72 @@ export async function runGeminiMuseTrainingSession(params: {
   return sessionRecord;
 }
 
+export function startGeminiMuseTrainingJob(params: {
+  customSamples?: string;
+  targetLanguage?: BatchDubLanguage;
+  focusStyle?: BatchTranslationStyle;
+}): MuseTrainingJobState {
+  if (!hasAnyEnabledGeminiAccount()) {
+    throw new Error(
+      'Chưa có API Key Gemini khả dụng để làm thầy hướng dẫn Muse. Hãy thêm API Key ở Cài đặt > Kết nối API Gemini.'
+    );
+  }
+
+  const now = Date.now();
+  if (activeTrainingJob?.status === 'running' && now - activeTrainingJob.startedAt < 12 * 60 * 1000) {
+    return { ...activeTrainingJob };
+  }
+
+  const targetLanguage: BatchDubLanguage = params.targetLanguage || 'vi';
+  const focusStyle: BatchTranslationStyle = params.focusStyle || 'natural_drama';
+  const jobId = `mjob_${now}_${crypto.randomBytes(2).toString('hex')}`;
+
+  const job: MuseTrainingJobState = {
+    jobId,
+    status: 'running',
+    stepLabel: 'Đang khởi động phiên huấn luyện Gemini → Muse...',
+    startedAt: now,
+    updatedAt: now,
+    targetLanguage,
+    focusStyle,
+  };
+  activeTrainingJob = job;
+
+  void runGeminiMuseTrainingSession({
+    customSamples: params.customSamples,
+    targetLanguage,
+    focusStyle,
+    onProgress: (label) => {
+      if (activeTrainingJob && activeTrainingJob.jobId === jobId && activeTrainingJob.status === 'running') {
+        activeTrainingJob.stepLabel = label;
+        activeTrainingJob.updatedAt = Date.now();
+      }
+    },
+  })
+    .then((session) => {
+      if (activeTrainingJob && activeTrainingJob.jobId === jobId) {
+        activeTrainingJob.status = 'completed';
+        activeTrainingJob.stepLabel = 'Huấn luyện hoàn tất!';
+        activeTrainingJob.session = session;
+        activeTrainingJob.finishedAt = Date.now();
+        activeTrainingJob.updatedAt = Date.now();
+      }
+    })
+    .catch((err: any) => {
+      if (activeTrainingJob && activeTrainingJob.jobId === jobId) {
+        activeTrainingJob.status = 'error';
+        activeTrainingJob.stepLabel = 'Huấn luyện gặp lỗi';
+        activeTrainingJob.error = String(
+          err?.message || err || 'Quá trình Gemini huấn luyện Muse thất bại.'
+        );
+        activeTrainingJob.finishedAt = Date.now();
+        activeTrainingJob.updatedAt = Date.now();
+      }
+    });
+
+  return { ...job };
+}
+
 export interface GeminiVideoBriefingForMuse {
   genre: string;
   contextSummary: string;
@@ -958,7 +1056,7 @@ export async function geminiPrepareBriefingForMuse(params: {
 
     const data = await runGeminiTrainerCall<BriefingResp>({
       label: 'muse-live-prebrief',
-      models: ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+      models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
       prompt: [
         `Bạn là Đạo diễn dịch thuật Gemini chuẩn bị "giáo án ngữ cảnh" trước khi giao cho AI Muse dịch video này sang ${
           params.targetLanguage === 'vi' ? 'Tiếng Việt' : params.targetLanguage
@@ -1081,7 +1179,7 @@ export async function geminiAuditAndRescueMuseTranslation(params: {
 
       const audited = await runGeminiTrainerCall<AuditResp>({
         label: 'muse-live-audit',
-        models: ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+        models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
         prompt: [
           `Bạn là Gemini Teacher kiểm tra lại bản dịch nháp của AI Muse cho video "${params.videoTitle || 'Video ngắn'}".`,
           `Ngôn ngữ đích: ${params.targetLanguage === 'vi' ? '100% Tiếng Việt có dấu tự nhiên' : params.targetLanguage}.`,

@@ -541,7 +541,7 @@ export default function App() {
     localStorage.setItem('bilibatch_studio_defaults', JSON.stringify({ ...next, schemaVersion: 5 }));
   }, []);
 
-  const fetchChunkWithRetry = async (url: string): Promise<ArrayBuffer> => {
+  const fetchChunkWithRetry = async (url: string, expectedBytes?: number): Promise<ArrayBuffer> => {
     let lastErr: Error | null = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
@@ -559,7 +559,13 @@ export default function App() {
           }
           lastErr = new Error(msg);
         } else {
-          return await res.arrayBuffer();
+          const buf = await res.arrayBuffer();
+          if (expectedBytes && expectedBytes > 0 && buf.byteLength !== expectedBytes) {
+            throw new Error(
+              `Đoạn video bị tải thiếu dữ liệu (${buf.byteLength}/${expectedBytes} bytes)`
+            );
+          }
+          return buf;
         }
       } catch (err: any) {
         lastErr = err instanceof Error ? err : new Error(String(err));
@@ -582,7 +588,8 @@ export default function App() {
   ): Promise<Blob | null> => {
     const CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB per request (well under 32 MiB proxy limit)
     if (totalSize <= CHUNK_SIZE) {
-      const buf = await fetchChunkWithRetry(`${baseUrl}?offset=0&limit=${Math.max(1, totalSize)}`);
+      const expected = Math.max(1, totalSize);
+      const buf = await fetchChunkWithRetry(`${baseUrl}?offset=0&limit=${expected}`, totalSize > 0 ? totalSize : undefined);
       if (onChunk) {
         await onChunk(buf);
         return null;
@@ -594,14 +601,20 @@ export default function App() {
     let offset = 0;
     while (offset < totalSize) {
       const limit = Math.min(CHUNK_SIZE, totalSize - offset);
-      const buf = await fetchChunkWithRetry(`${baseUrl}?offset=${offset}&limit=${limit}`);
-      if (buf.byteLength === 0) break;
+      const buf = await fetchChunkWithRetry(`${baseUrl}?offset=${offset}&limit=${limit}`, limit);
+      if (buf.byteLength === 0) {
+        throw new Error(`Tệp video bị tải thiếu dữ liệu (${offset}/${totalSize} bytes)`);
+      }
       if (onChunk) {
         await onChunk(buf);
       } else {
         parts.push(buf);
       }
       offset += buf.byteLength;
+    }
+
+    if (offset < totalSize) {
+      throw new Error(`Tệp video bị tải thiếu dữ liệu (${offset}/${totalSize} bytes)`);
     }
 
     return onChunk ? null : new Blob(parts, { type: contentType || 'application/octet-stream' });
