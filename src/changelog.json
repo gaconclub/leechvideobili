@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.55",
+    "version": "1.0.56",
     "date": "10/12/2026",
-    "title": "feat(server): add model prioritization and cooldown to muse trainer",
+    "title": "feat(server): support video transforms and watermark filters in localization",
     "changes": [
-      "feat(server): add model prioritization and cooldown to muse trainer"
+      "feat(server): support video transforms and watermark filters in localization"
     ]
   },
   {

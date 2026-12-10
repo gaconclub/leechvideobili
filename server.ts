@@ -4184,6 +4184,8 @@ async function maybeApplyBatchLocalization(params: {
   localization?: Partial<BatchLocalizationConfig>;
   customLogoFile?: string | null;
   customLogo?: CustomLogoParam;
+  videoTransform?: VideoTransformParam;
+  watermarkDelogoFilter?: string | null;
   tempFiles: string[];
   tempDirs: string[];
 }): Promise<void> {
@@ -4197,6 +4199,8 @@ async function maybeApplyBatchLocalization(params: {
     localization,
     customLogoFile,
     customLogo,
+    videoTransform,
+    watermarkDelogoFilter,
     tempFiles,
     tempDirs,
   } = params;
@@ -4229,6 +4233,8 @@ async function maybeApplyBatchLocalization(params: {
     workDir,
     customLogoFile,
     customLogo,
+    videoTransform,
+    watermarkDelogoFilter,
     onProgress: (pct, stepLabel) => {
       job.progress = Math.max(job.progress, Math.min(99, Math.round(pct)));
       job.stepLabel = stepLabel;
@@ -4415,6 +4421,7 @@ async function processDownloadJob(
   const localizationActive = Boolean(normalizedLoc?.enabled && params.format !== 'mp3' && params.format !== 'm4a');
   let hasCachedRawSource = false;
   let preLocSourcePath: string | undefined;
+  let deferredDelogoFilter: string | null = null;
 
   try {
     job.status = 'downloading';
@@ -4466,7 +4473,7 @@ async function processDownloadJob(
       const needsDims =
         (params.watermark && params.watermark !== 'none') ||
         (!localizationActive && Boolean(customLogoFile)) ||
-        transform.hasZoom;
+        (!localizationActive && transform.hasZoom);
 
       let dims: { width: number; height: number } | null = null;
       if (needsDims) {
@@ -4474,7 +4481,7 @@ async function processDownloadJob(
         if (!dims && opts.widthHint && opts.heightHint) {
           dims = { width: opts.widthHint, height: opts.heightHint };
         }
-        if (!dims && ((!localizationActive && customLogoFile) || transform.hasZoom)) {
+        if (!dims && ((!localizationActive && customLogoFile) || (!localizationActive && transform.hasZoom))) {
           dims = { width: 1920, height: 1080 };
         }
       }
@@ -4487,15 +4494,11 @@ async function processDownloadJob(
         }
       }
 
-      const hasCustomOps =
-        Boolean(delogoFilter) ||
-        transform.hasMirror ||
-        transform.hasZoom ||
-        transform.hasSpeed ||
-        (!localizationActive && Boolean(customLogoFile));
-
-      // Avoid double transcoding when Batch Localization is active and no pre-filters are applied
-      if (localizationActive && !hasCustomOps) {
+      // Optimal Single-Pass Pipeline when Batch Localization is active:
+      // Keep original video+audio untouched (0 re-encode!) so speech/OCR analysis reads raw 1.0x un-mirrored frames,
+      // then apply delogo, mirror, zoom, speed, subtitle removal, ASS subs & dubbing in ONE final encode pass.
+      if (localizationActive) {
+        deferredDelogoFilter = delogoFilter;
         if (opts.separateAudioPath && opts.hasAudioStream) {
           const fastMuxPath = path.join(DOWNLOAD_DIR, `${jobId}_preloc.mkv`);
           tempFiles.push(fastMuxPath);
@@ -4525,7 +4528,7 @@ async function processDownloadJob(
         finalPath,
         delogoFilter,
         dims,
-        customLogoFile: localizationActive ? null : customLogoFile,
+        customLogoFile,
         customLogo: params.customLogo,
         transform,
       });
@@ -4872,6 +4875,8 @@ async function processDownloadJob(
       localization: params.localization,
       customLogoFile,
       customLogo: params.customLogo,
+      videoTransform: params.videoTransform,
+      watermarkDelogoFilter: deferredDelogoFilter,
       tempFiles,
       tempDirs,
     });
@@ -5163,6 +5168,7 @@ async function processYouTubeDownloadJob(
     const finalPath = path.join(DOWNLOAD_DIR, `${jobId}.${params.format}`);
 
     let preLocSourcePath: string | undefined;
+    let deferredDelogoFilterYt: string | null = null;
     const normalizedLocYt = params.localization?.enabled
       ? normalizeBatchLocalizationConfig(params.localization)
       : null;
@@ -5205,14 +5211,14 @@ async function processYouTubeDownloadJob(
       const needsDims =
         (params.watermark && params.watermark !== 'none') ||
         (!localizationActiveYt && Boolean(customLogoFile)) ||
-        transform.hasZoom;
+        (!localizationActiveYt && transform.hasZoom);
 
       let dims: { width: number; height: number } | null = null;
       let delogoFilter: string | null = null;
 
       if (needsDims) {
         dims = await probeVideoDimensions(rawPath);
-        if (!dims && ((!localizationActiveYt && customLogoFile) || transform.hasZoom)) {
+        if (!dims && ((!localizationActiveYt && customLogoFile) || (!localizationActiveYt && transform.hasZoom))) {
           dims = { width: 1920, height: 1080 };
         }
         if (dims && params.watermark && params.watermark !== 'none') {
@@ -5224,15 +5230,10 @@ async function processYouTubeDownloadJob(
         }
       }
 
-      const hasCustomOps =
-        Boolean(delogoFilter) ||
-        transform.hasMirror ||
-        transform.hasZoom ||
-        transform.hasSpeed ||
-        (!localizationActiveYt && Boolean(customLogoFile));
-
-      if (localizationActiveYt && !hasCustomOps) {
-        // Skip redundant first transcode when Batch Localization will encode final output directly
+      if (localizationActiveYt) {
+        // Optimal Single-Pass Pipeline: pass raw untouched source straight to speech/OCR/dubbing,
+        // and apply delogo + frame/speed edits in the single final encode pass.
+        deferredDelogoFilterYt = delogoFilter;
         preLocSourcePath = rawPath;
       } else {
         const forceMp4Transcode =
@@ -5247,7 +5248,7 @@ async function processYouTubeDownloadJob(
           finalPath,
           delogoFilter,
           dims,
-          customLogoFile: localizationActiveYt ? null : customLogoFile,
+          customLogoFile,
           customLogo: params.customLogo,
           transform,
           forceMp4Transcode,
@@ -5265,6 +5266,8 @@ async function processYouTubeDownloadJob(
       localization: params.localization,
       customLogoFile,
       customLogo: params.customLogo,
+      videoTransform: params.videoTransform,
+      watermarkDelogoFilter: deferredDelogoFilterYt,
       tempFiles,
       tempDirs,
     });

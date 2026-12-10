@@ -473,6 +473,21 @@ function buildAtempoChain(factor: number): string {
   return `atempo=${clamped.toFixed(4)}`;
 }
 
+function buildFullRangeAtempoFilter(speed: number): string {
+  const filters: string[] = [];
+  let remaining = speed;
+  while (remaining > 2.0 + 1e-4) {
+    filters.push('atempo=2.0');
+    remaining /= 2.0;
+  }
+  while (remaining < 0.5 - 1e-4) {
+    filters.push('atempo=0.5');
+    remaining /= 0.5;
+  }
+  filters.push(`atempo=${Number(remaining.toFixed(4))}`);
+  return filters.join(',');
+}
+
 async function detectChineseSubtitleRegion(
   videoPath: string,
   durationSec: number,
@@ -1577,6 +1592,12 @@ async function mixDubbedTrack(params: {
   }
 }
 
+export interface BatchVideoTransformInput {
+  speed?: number;
+  mirror?: 'none' | 'horizontal' | 'vertical';
+  zoomPercent?: number;
+}
+
 export async function applyBatchLocalizationToVideo(params: {
   inputVideoPath: string;
   outputVideoPath: string;
@@ -1592,6 +1613,8 @@ export async function applyBatchLocalizationToVideo(params: {
     opacity?: number;
     margin?: number;
   };
+  videoTransform?: BatchVideoTransformInput;
+  watermarkDelogoFilter?: string | null;
   onProgress?: (progressPercent: number, stepLabel: string) => void;
 }): Promise<{
   segmentsCount: number;
@@ -1606,10 +1629,30 @@ export async function applyBatchLocalizationToVideo(params: {
     workDir,
     customLogoFile,
     customLogo,
+    videoTransform,
+    watermarkDelogoFilter,
     onProgress,
   } = params;
   const config = normalizeBatchLocalizationConfig(params.config);
   const langMeta = LANGUAGE_META[config.targetLanguage];
+
+  const speedRaw =
+    typeof videoTransform?.speed === 'number' && Number.isFinite(videoTransform.speed)
+      ? videoTransform.speed
+      : 1;
+  const speed = Math.min(2.0, Math.max(0.5, Number(speedRaw.toFixed(2))));
+  const hasSpeed = Math.abs(speed - 1) > 0.005;
+  const mirror: 'none' | 'horizontal' | 'vertical' =
+    videoTransform?.mirror === 'horizontal' || videoTransform?.mirror === 'vertical'
+      ? videoTransform.mirror
+      : 'none';
+  const hasMirror = mirror !== 'none';
+  const zoomRaw =
+    typeof videoTransform?.zoomPercent === 'number' && Number.isFinite(videoTransform.zoomPercent)
+      ? videoTransform.zoomPercent
+      : 100;
+  const zoomPercent = Math.min(150, Math.max(50, Math.round(zoomRaw)));
+  const hasZoom = Math.abs(zoomPercent - 100) >= 1;
 
   if (!fs.existsSync(workDir)) {
     fs.mkdirSync(workDir, { recursive: true });
@@ -2152,12 +2195,19 @@ export async function applyBatchLocalizationToVideo(params: {
   // Resolve final output dimensions (Original / 9:16 / 16:9 / 1:1)
   const { outW, outH } = resolveOutputDimensions(safeW, safeH, config.aspectRatio);
 
-  // 5. Build optional ASS subtitle file at final output resolution
+  // 5. Build optional ASS subtitle file at final output resolution (scaled to speed if speed != 1.0)
   let assPath: string | null = null;
   if (config.burnNewSubtitles && allSegments.length > 0) {
+    const assSegments = hasSpeed
+      ? allSegments.map((s) => ({
+          ...s,
+          startSec: Number((s.startSec / speed).toFixed(2)),
+          endSec: Number(Math.max(s.startSec / speed + 0.25, s.endSec / speed).toFixed(2)),
+        }))
+      : allSegments;
     assPath = path.join(workDir, 'localized_subs.ass');
     const assContent = buildAssSubtitleFile({
-      segments: allSegments,
+      segments: assSegments,
       width: outW,
       height: outH,
       config,
@@ -2166,8 +2216,15 @@ export async function applyBatchLocalizationToVideo(params: {
     await fs.promises.writeFile(assPath, assContent, 'utf8');
   }
 
-  // 6. Final FFmpeg render: remove Chinese sub -> reframe aspect ratio -> burn new ASS subtitles -> mix dubbed audio
-  onProgress?.(98, 'Đang xóa sub Trung & dựng video sẵn sàng đăng...');
+  // 6. Final single-pass FFmpeg render:
+  //    delogo watermark -> remove Chinese sub (measured on original frame) -> mirror/zoom/aspect -> speed -> burn ASS + logo -> mix & speed-sync dubbed audio
+  const hasFinalTransforms = Boolean(watermarkDelogoFilter) || hasMirror || hasZoom || hasSpeed;
+  onProgress?.(
+    98,
+    hasFinalTransforms
+      ? 'Đang chỉnh sửa khung hình/tốc độ, xóa sub gốc & ghép hoàn chỉnh (1 lần mã hóa)...'
+      : 'Đang xóa sub Trung & dựng video sẵn sàng đăng...'
+  );
 
   const hasUsableOriginalAudio = media.hasAudio
     ? await probeAudioStreamDecodable(inputVideoPath)
@@ -2181,11 +2238,17 @@ export async function applyBatchLocalizationToVideo(params: {
   const videoFilterParts: string[] = [];
   let currentVLabel = '[0:v]';
 
-  // Ensure even dimensions + yuv420p before spatial crop/delogo/boxblur filters
+  // Ensure PTS starts at 0 + even dimensions + yuv420p before spatial crop/delogo/boxblur filters
   const evenW = Math.max(2, Math.floor(safeW / 2) * 2);
   const evenH = Math.max(2, Math.floor(safeH / 2) * 2);
-  videoFilterParts.push(`${currentVLabel}scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[veven]`);
+  videoFilterParts.push(`${currentVLabel}setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[veven]`);
   currentVLabel = '[veven]';
+
+  // Remove watermark delogo (coordinates computed on original un-mirrored/un-zoomed dimensions)
+  if (watermarkDelogoFilter) {
+    videoFilterParts.push(`${currentVLabel}${watermarkDelogoFilter}[vwmclean]`);
+    currentVLabel = '[vwmclean]';
+  }
 
   const shouldRemoveSub = Boolean(
     removedBox &&
@@ -2238,6 +2301,33 @@ export async function applyBatchLocalizationToVideo(params: {
     }
   }
 
+  // Apply mirror (after sub/watermark cleanup, BEFORE new subtitles & logo so text is never flipped)
+  if (mirror === 'horizontal') {
+    videoFilterParts.push(`${currentVLabel}hflip[vmirror]`);
+    currentVLabel = '[vmirror]';
+  } else if (mirror === 'vertical') {
+    videoFilterParts.push(`${currentVLabel}vflip[vmirror]`);
+    currentVLabel = '[vmirror]';
+  }
+
+  // Apply zoom (after sub cleanup so Chinese subs are already removed before cropping/padding)
+  if (hasZoom) {
+    const z = zoomPercent / 100;
+    const sw = Math.max(2, Math.floor((evenW * z) / 2) * 2);
+    const sh = Math.max(2, Math.floor((evenH * z) / 2) * 2);
+    if (sw < evenW || sh < evenH) {
+      videoFilterParts.push(
+        `${currentVLabel}scale=${sw}:${sh},pad=${evenW}:${evenH}:(ow-iw)/2:(oh-ih)/2:black[vzoom]`
+      );
+      currentVLabel = '[vzoom]';
+    } else if (sw > evenW || sh > evenH) {
+      videoFilterParts.push(
+        `${currentVLabel}scale=${sw}:${sh},crop=${evenW}:${evenH}:(iw-ow)/2:(ih-oh)/2[vzoom]`
+      );
+      currentVLabel = '[vzoom]';
+    }
+  }
+
   // Apply target aspect ratio conversion (9:16, 16:9, 1:1) if requested
   if (config.aspectRatio !== 'original') {
     if (config.aspectFitMode === 'cover') {
@@ -2260,6 +2350,12 @@ export async function applyBatchLocalizationToVideo(params: {
       videoFilterParts.push(`[vfbgblur][vffgfit]overlay=(W-w)/2:(H-h)/2,setsar=1[vframed]`);
     }
     currentVLabel = '[vframed]';
+  }
+
+  // Apply final video speed (ASS timestamps are scaled by 1/speed and audio gets matching atempo)
+  if (hasSpeed) {
+    videoFilterParts.push(`${currentVLabel}setpts=PTS/${speed}[vspeed]`);
+    currentVLabel = '[vspeed]';
   }
 
   const hasCustomLogo = Boolean(customLogoFile && fs.existsSync(customLogoFile));
@@ -2310,6 +2406,7 @@ export async function applyBatchLocalizationToVideo(params: {
       );
     }
 
+    const speedAtempo = hasSpeed ? `,${buildFullRangeAtempoFilter(speed)}` : '';
     const audioArgs: string[] = [];
     const codecArgs =
       format === 'webm'
@@ -2333,21 +2430,21 @@ export async function applyBatchLocalizationToVideo(params: {
           `[${dubInputIdx}:a]asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.12,alimiter=limit=0.95[adub]`
         );
         filterParts.push(
-          `[abg][adub]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,alimiter=limit=0.96,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]`
+          `[abg][adub]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,alimiter=limit=0.96${speedAtempo},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]`
         );
       } else if (audioMode === 'dub_only_safe') {
         filterParts.push(
-          `[${dubInputIdx}:a]asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.05[aout]`
+          `[${dubInputIdx}:a]asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.05${speedAtempo},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]`
         );
       } else {
         filterParts.push(
-          `[${dubInputIdx}:a]asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.1,alimiter=limit=0.95,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]`
+          `[${dubInputIdx}:a]asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.1,alimiter=limit=0.95${speedAtempo},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]`
         );
       }
       audioArgs.push('-map', '[aout]', ...codecArgs);
     } else if (hasUsableOriginalAudio) {
       filterParts.push(
-        `[0:a]asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]`
+        `[0:a]asetpts=PTS-STARTPTS,aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo${speedAtempo},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]`
       );
       audioArgs.push('-map', '[aout]', ...codecArgs);
     } else {
@@ -2365,15 +2462,16 @@ export async function applyBatchLocalizationToVideo(params: {
     ];
   };
 
-  // Scale render ceiling cleanly by video duration (minimum 30 min, up to 2 hours)
+  // Scale render ceiling cleanly by expected output duration (minimum 30 min, up to 2 hours)
   // while resetting a 4-minute stall watchdog whenever FFmpeg emits progress frames.
+  const expectedOutSec = Math.max(0.5, hasSpeed ? media.durationSec / speed : media.durationSec);
   const renderTimeoutOpts: RunProcessOptions = {
-    hardTimeoutMs: Math.max(1_800_000, Math.min(7_200_000, Math.round(media.durationSec * 12_000) + 300_000)),
+    hardTimeoutMs: Math.max(1_800_000, Math.min(7_200_000, Math.round(expectedOutSec * 12_000) + 300_000)),
     inactivityTimeoutMs: 240_000,
     onStderr: (chunk) => {
       const encodedSec = parseFfmpegTimeSec(chunk);
-      if (encodedSec !== null && media.durationSec > 0) {
-        const ratio = Math.max(0, Math.min(1, encodedSec / media.durationSec));
+      if (encodedSec !== null && expectedOutSec > 0) {
+        const ratio = Math.max(0, Math.min(1, encodedSec / expectedOutSec));
         const pct = Math.min(99, 97 + Math.round(ratio * 2));
         onProgress?.(
           pct,
