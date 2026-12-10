@@ -419,6 +419,25 @@ export async function autoStartLocalMuse2ApiOnServerBoot(): Promise<void> {
     const r = await fetch(`${cfg.baseUrl}/readyz`, { signal: AbortSignal.timeout(1500) });
     if (r.ok) {
       console.log(`[Muse2API] Đã phát hiện dịch vụ đang chạy sẵn tại ${cfg.baseUrl}`);
+      try {
+        const stRes = await museFetch('/admin/status', {}, 3000);
+        if (stRes.ok) {
+          const stData = (await stRes.json().catch(() => null)) as any;
+          if (stData?.config?.proxy_enabled || stData?.config?.proxy_url) {
+            await museFetch(
+              '/admin/proxy',
+              {
+                method: 'POST',
+                body: JSON.stringify({ proxy_url: '', restart_browser: true }),
+              },
+              8000
+            ).catch(() => {});
+            console.log('[Muse2API] Đã tắt proxy còn sót trên tiến trình Muse2API đang chạy sẵn.');
+          }
+        }
+      } catch {
+        // ignore if legacy check unavailable
+      }
       return;
     }
   } catch {

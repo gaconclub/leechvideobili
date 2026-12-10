@@ -93,6 +93,22 @@ class MuseEngine:
             if self.proc and self.proc.poll() is None and self.browser:
                 return
 
+            # Xóa mọi cấu hình proxy cũ còn sót trên đĩa nếu có
+            had_stale_proxy_file = False
+            for stale_name in ("proxy_config.json", ".cdp_proxy"):
+                stale_path = os.path.join(self.cfg.data_dir, stale_name)
+                if os.path.isfile(stale_path):
+                    try:
+                        with open(stale_path, encoding="utf-8") as sf:
+                            if sf.read().strip():
+                                had_stale_proxy_file = True
+                    except Exception:
+                        had_stale_proxy_file = True
+                    try:
+                        os.remove(stale_path)
+                    except OSError:
+                        pass
+
             env = dict(os.environ)
             env.setdefault("HOME", self.cfg.home_dir)
             env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
@@ -113,8 +129,34 @@ class MuseEngine:
                 try:
                     v = http_json(self._debug_url(), timeout=1)
                     if v and "webSocketDebuggerUrl" in v:
-                        self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
-                        return
+                        candidate = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                        is_proxied_proc = had_stale_proxy_file
+                        try:
+                            sys_info = candidate.send("SystemInfo.getInfo", timeout=3)
+                            cmd_line = str((sys_info or {}).get("result", {}).get("commandLine") or "")
+                            if "--proxy-server" in cmd_line:
+                                is_proxied_proc = True
+                        except Exception:
+                            pass
+                        if is_proxied_proc:
+                            log.warning("Phát hiện trình duyệt Chromium cũ đang chạy kèm proxy — đóng để khởi động lại kết nối trực tiếp...")
+                            try:
+                                candidate.send("Browser.close", timeout=3)
+                            except Exception:
+                                pass
+                            try:
+                                candidate.close()
+                            except Exception:
+                                pass
+                            for _ in range(20):
+                                time.sleep(0.25)
+                                try:
+                                    http_json(self._debug_url(), timeout=0.5)
+                                except Exception:
+                                    break
+                        else:
+                            self.browser = candidate
+                            return
                 except Exception:
                     pass
 
@@ -154,6 +196,10 @@ class MuseEngine:
                         except Exception:
                             pass
                     self._active_contexts.clear()
+                try:
+                    self.browser.send("Browser.close", timeout=3)
+                except Exception:
+                    pass
                 try:
                     self.browser.close()
                 except Exception:
@@ -418,7 +464,9 @@ class MuseEngine:
                     || document.querySelector('button[aria-label*="停止"]'));
                 var mainEl = document.querySelector('main, [role="main"]') || document.body;
                 var bodyTxt = mainEl ? (mainEl.innerText || '') : '';
-                var hasStuck = bodyTxt.indexOf('Still sending') !== -1 || bodyTxt.indexOf('Connecting...') !== -1;
+                var h = document.querySelector('[data-hatch-shell-hydration-state]');
+                var isHydrating = !!(h && h.getAttribute('data-hatch-shell-hydration-state') !== 'hydrated');
+                var hasStuck = isHydrating || bodyTxt.indexOf('Still sending') !== -1 || bodyTxt.indexOf('Connecting...') !== -1;
                 if (hasStop || hasStuck || hasAtts || !_pickTa()) return true;
                 if (forChat) {
                     return bubbleCount >= 24;
@@ -519,11 +567,18 @@ class MuseEngine:
             time.sleep(0.25)
             try:
                 if page.js("(function(){" + self._PICK_TA_FN + "return !!_pickTa();})()"):
+                    ws_ok = self._wait_ws_ready(page, timeout=15.0)
+                    if not ws_ok and not retried_nav:
+                        ws_state = getattr(self, "_last_ws_state", "?")
+                        log.warning("ensure_page: trang mở được ô nhập nhưng WebSocket/hydration chậm (state=%s) — thử nạp lại /thread/new...", ws_state)
+                        retried_nav = True
+                        page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+                        time.sleep(0.6)
+                        ws_ok = self._wait_ws_ready(page, timeout=15.0)
                     self.page = page
                     self.current_acc_id = account_id
-                    ws_ok = self._wait_ws_ready(page, timeout=20.0)
                     if not ws_ok:
-                        log.warning("ensure_page: trang mở được ô nhập nhưng WebSocket/hydration chậm (state=%s)", getattr(self, "_last_ws_state", "?"))
+                        log.warning("ensure_page: vẫn chưa xác nhận ready sau khi mở trang (state=%s)", getattr(self, "_last_ws_state", "?"))
                     return page
                 # 若超过 22s 页面已 complete 但仍未渲染出 textarea 且非登录页，尝试重导航一次
                 if not retried_nav and (time.time() - t_nav) > 22.0 and (deadline - time.time()) > 15.0:
@@ -1164,23 +1219,28 @@ class MuseEngine:
         t_sent = time.time()
         deadline = t_sent + timeout
         first_token_deadline = min(deadline, t_sent + 40.0)
+        active_first_token_deadline = min(deadline, t_sent + 75.0)
         sent, last, stable = "", None, 0
         got_first = False
 
         # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
-        while time.time() < first_token_deadline:
+        while True:
+            now_t = time.time()
             if stop_event is not None and stop_event.is_set():
                 return
             time.sleep(0.06)
             cnt, cur, has_stop = self._poll_chat()
             if not cur or (cnt <= base_agent and cur == base_text):
-                if time.time() - t_sent > 14.0:
+                if now_t - t_sent > 14.0:
                     try:
                         tail = self.page.js("document.body.innerText.slice(-500)") or ""
                     except Exception:
                         tail = ""
                     if "Still sending" in tail or "Connecting..." in tail:
                         raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
+                limit = active_first_token_deadline if has_stop else first_token_deadline
+                if now_t >= limit:
+                    break
                 continue
 
             delta = cur[len(sent):] if cur.startswith(sent) else cur
@@ -1211,11 +1271,11 @@ class MuseEngine:
                 last, stable = cur, 0
             else:
                 stable += 1
-                # Stop 按钮消失说明前端生成彻底结束，连续 3 次（约 0.18s）无新文本即正常退出
-                if not has_stop and stable >= 3:
+                # Stop 按钮消失后等待约 0.72s（12 次采样）确认 React DOM 完全渲染完毕再退出，避免末尾截断
+                if not has_stop and stable >= 12:
                     return
-                # Stop 按钮仍在时绝不过早截断（模型思考、代码块或网络抖动），允许等待至 stable >= 80（约 5s）防卡死
-                if has_stop and stable >= 80:
+                # Stop 按钮仍在时绝不过早截断（长 JSON 翻译/模型思考/网络抖动），允许最多等待约 24s（400 * 0.06s）
+                if has_stop and stable >= 400:
                     return
 
         raise MuseGenerationError("等待助手回复超时")

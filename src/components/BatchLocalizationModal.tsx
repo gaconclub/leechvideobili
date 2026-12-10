@@ -18,6 +18,7 @@ import {
   Cloud,
   ShieldCheck,
   Sparkles,
+  GraduationCap,
 } from 'lucide-react';
 import {
   BATCH_DUB_LANGUAGES,
@@ -39,6 +40,7 @@ import {
   OfflineTtsVoiceOption,
 } from '../types/bilibili';
 import { fetchWithNetworkRetry, formatFriendlyFetchError } from '../utils/networkFetch';
+import { MuseTrainerModal, MuseTrainingStateView } from './MuseTrainerModal';
 
 interface BatchLocalizationModalProps {
   isOpen: boolean;
@@ -196,6 +198,9 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
     error?: string;
   } | null>(null);
   const [museLoading, setMuseLoading] = useState(false);
+  const [museTrainerState, setMuseTrainerState] = useState<MuseTrainingStateView | null>(null);
+  const [showMuseTrainerModal, setShowMuseTrainerModal] = useState(false);
+  const [togglingMuseCoach, setTogglingMuseCoach] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
 
@@ -322,6 +327,40 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
     }
   };
 
+  const fetchMuseTrainerState = async () => {
+    try {
+      const res = await fetchWithNetworkRetry('/api/muse-trainer/state', undefined, {
+        retries: 1,
+        baseDelayMs: 600,
+      });
+      const data = await res.json();
+      if (res.ok && data?.ok) {
+        setMuseTrainerState(data.state as MuseTrainingStateView);
+      }
+    } catch {
+      // ignore non-fatal
+    }
+  };
+
+  const handleToggleMuseCoachPerVideo = async (enabled: boolean) => {
+    setTogglingMuseCoach(true);
+    try {
+      const res = await fetch('/api/muse-trainer/config', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ geminiCoachPerVideo: enabled }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.ok) {
+        setMuseTrainerState(data.state as MuseTrainingStateView);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setTogglingMuseCoach(false);
+    }
+  };
+
   const handleInstallLocalPython = async () => {
     setLocalPyInstalling(true);
     setLocalAiError('');
@@ -385,6 +424,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
       void fetchVieNeuVoices();
       void fetchLocalAiStatus(merged.localOllamaUrl, false);
       void fetchMuseStatus();
+      void fetchMuseTrainerState();
     } else {
       stopPreviewAudio();
     }
@@ -1192,6 +1232,49 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   </div>
                 )}
 
+                {isMuseMode && (
+                  <div className="rounded-xl bg-violet-500/10 border border-violet-500/30 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <GraduationCap className="w-4 h-4 text-violet-600 dark:text-violet-300 shrink-0" />
+                        <div className="text-[11px]">
+                          <div className="font-bold text-slate-900 dark:text-white">
+                            Gemini Đào Tạo &amp; Soát Sót Chữ cho AI Muse
+                            {museTrainerState ? ` · Giáo trình v${museTrainerState.playbookVersion}` : ''}
+                          </div>
+                          <div className="text-slate-600 dark:text-slate-300">
+                            {museTrainerState?.lastScoreAfter !== undefined
+                              ? `Điểm dịch gần nhất: ${museTrainerState.lastScoreBefore ?? 0} → ${museTrainerState.lastScoreAfter}/100 (Đủ chữ: ${museTrainerState.lastCompletenessAfter ?? 0}%)`
+                              : 'Tích hợp sẵn luật chống sót chữ, từ điển lóng & câu mẫu chuẩn từ Gemini.'}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowMuseTrainerModal(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold text-white bg-gradient-to-r from-violet-600 to-cyan-500 hover:brightness-110 cursor-pointer shrink-0"
+                      >
+                        <GraduationCap className="w-3.5 h-3.5" />
+                        <span>Huấn luyện Muse với Gemini</span>
+                      </button>
+                    </div>
+                    {museTrainerState && (
+                      <label className="flex items-center justify-between gap-2 pt-1.5 border-t border-violet-500/20 text-[11px] cursor-pointer">
+                        <span className="text-slate-700 dark:text-slate-200">
+                          Để Gemini kèm cặp sửa lỗi đồng âm &amp; rà sót chữ trực tiếp trên từng video khi Muse dịch
+                        </span>
+                        <input
+                          type="checkbox"
+                          disabled={togglingMuseCoach}
+                          checked={museTrainerState.geminiCoachPerVideo}
+                          onChange={(e) => void handleToggleMuseCoachPerVideo(e.target.checked)}
+                          className="w-4 h-4 accent-violet-500 rounded cursor-pointer"
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
+
                 {isMuseMode && draft.voiceEngine !== 'vieneu' && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
                     <span>
@@ -1707,6 +1790,14 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
           </div>
         </div>
       </div>
+
+      <MuseTrainerModal
+        isOpen={showMuseTrainerModal}
+        onClose={() => setShowMuseTrainerModal(false)}
+        defaultLanguage={draft.targetLanguage}
+        defaultStyle={draft.translationStyle}
+        onStateChanged={(next) => setMuseTrainerState(next)}
+      />
     </div>
   );
 };

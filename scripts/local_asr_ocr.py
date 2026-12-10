@@ -178,18 +178,18 @@ def task_asr(
     transcribe_kwargs: dict = {
         "vad_filter": True,
         "vad_parameters": {
-            "min_silence_duration_ms": 280,
-            "speech_pad_ms": 220,
-            "threshold": 0.40,
+            "min_silence_duration_ms": 180,
+            "speech_pad_ms": 280,
+            "threshold": 0.28,
         },
         "beam_size": 5,
         "best_of": 5,
         "temperature": [0.0, 0.2],
         "condition_on_previous_text": False,
-        "repetition_penalty": 1.12,
-        "no_speech_threshold": 0.52,
-        "log_prob_threshold": -0.95,
-        "compression_ratio_threshold": 2.15,
+        "repetition_penalty": 1.10,
+        "no_speech_threshold": 0.68,
+        "log_prob_threshold": -1.35,
+        "compression_ratio_threshold": 2.35,
     }
 
     if hint_language == "zh":
@@ -344,10 +344,12 @@ def task_ocr(
 
         lines = []
         for pts, txt, score in ocr_items:
-            if score < 0.56 or not txt:
+            if score < 0.48 or not txt:
                 continue
-            # Filter tiny single-symbol noise / watermarks
-            if len(normalize_for_compare(txt)) < 2:
+            # Filter tiny single-symbol noise / watermarks (keep valid 1-char CJK exclamations/words if high confidence)
+            clean_cmp = normalize_for_compare(txt)
+            has_cjk_char = bool(re.search(r"[\u4e00-\u9fff]", txt))
+            if len(clean_cmp) < 1 or (not has_cjk_char and len(clean_cmp) < 2):
                 continue
             lines.append((pts, txt, score))
 
