@@ -432,7 +432,7 @@ async function runGeminiTrainerCall<T>(params: {
         }
         if (isTransient) {
           hadTransientFailure = true;
-          trainerModelCooldownUntil.set(model, Date.now() + 10_000);
+          trainerModelCooldownUntil.set(model, Date.now() + 45_000);
         }
       }
     }
