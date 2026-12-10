@@ -116,6 +116,13 @@ import {
   testMuse2ApiAccount,
 } from './server/muse2api';
 import {
+  deleteMuseTrainingItem,
+  getMuseTrainingState,
+  resetMuseTrainingStore,
+  runGeminiMuseTrainingSession,
+  updateMuseTrainingConfig,
+} from './server/museTrainer';
+import {
   addGeminiAccount,
   deleteGeminiAccount,
   getGeminiPoolSummary,
@@ -7578,6 +7585,71 @@ async function startServer() {
       res.json(data);
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Không lấy được danh sách tệp media Muse2API.' });
+    }
+  });
+
+  // ==========================================
+  // GEMINI -> MUSE TRANSLATION TRAINER
+  // ==========================================
+  app.get('/api/muse-trainer/state', (_req, res) => {
+    try {
+      res.json({ ok: true, state: getMuseTrainingState() });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Không tải được giáo trình Muse Trainer.' });
+    }
+  });
+
+  app.post('/api/muse-trainer/train', async (req, res) => {
+    try {
+      const { customSamples, targetLanguage, focusStyle } = (req.body || {}) as {
+        customSamples?: string;
+        targetLanguage?: any;
+        focusStyle?: any;
+      };
+      const session = await runGeminiMuseTrainingSession({
+        customSamples,
+        targetLanguage,
+        focusStyle,
+      });
+      res.json({ ok: true, session, state: getMuseTrainingState() });
+    } catch (err: any) {
+      res.status(400).json({
+        ok: false,
+        error: err?.message || 'Quá trình Gemini huấn luyện Muse thất bại.',
+      });
+    }
+  });
+
+  app.patch('/api/muse-trainer/config', (req, res) => {
+    try {
+      const { geminiCoachPerVideo, masterRules, addGlossary } = (req.body || {}) as {
+        geminiCoachPerVideo?: boolean;
+        masterRules?: string[];
+        addGlossary?: { source: string; target: string; note?: string };
+      };
+      const state = updateMuseTrainingConfig({ geminiCoachPerVideo, masterRules, addGlossary });
+      res.json({ ok: true, state });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'Không cập nhật được cấu hình Muse Trainer.' });
+    }
+  });
+
+  app.delete('/api/muse-trainer/item/:kind/:id', (req, res) => {
+    try {
+      const kind = req.params.kind === 'glossary' ? 'glossary' : 'fewShot';
+      const state = deleteMuseTrainingItem(kind, req.params.id);
+      res.json({ ok: true, state });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'Không xóa được mục khỏi giáo trình.' });
+    }
+  });
+
+  app.post('/api/muse-trainer/reset', (_req, res) => {
+    try {
+      const state = resetMuseTrainingStore();
+      res.json({ ok: true, state });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Không đặt lại được giáo trình Muse.' });
     }
   });
 

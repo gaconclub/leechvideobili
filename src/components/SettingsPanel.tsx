@@ -23,6 +23,7 @@ import {
   Mic,
   Bot,
   Globe,
+  GraduationCap,
 } from 'lucide-react';
 import {
   AiProviderId,
@@ -42,6 +43,7 @@ import { VOICE_OPTIONS } from './studio/studioConfig';
 import { GeminiApiSettingsTab } from './GeminiApiSettingsTab';
 import { XingchiApiSettingsTab } from './XingchiApiSettingsTab';
 import { AlibabaModelStudioSection } from './AlibabaModelStudioSection';
+import { MuseTrainerModal, MuseTrainingStateView } from './MuseTrainerModal';
 
 interface SettingsPanelProps {
   perSiteCookies: PerSiteCookies;
@@ -103,6 +105,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [busyMuse2Action, setBusyMuse2Action] = useState<string>('');
   const [installingVieNeu, setInstallingVieNeu] = useState(false);
   const [vieNeuNotice, setVieNeuNotice] = useState('');
+  const [museTrainerState, setMuseTrainerState] = useState<MuseTrainingStateView | null>(null);
+  const [showMuseTrainerModal, setShowMuseTrainerModal] = useState(false);
 
   useEffect(() => {
     setCookieDraft(perSiteCookies[selectedSite] || '');
@@ -163,9 +167,25 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     }
   };
 
+  const fetchMuseTrainerState = async () => {
+    try {
+      const res = await fetchWithNetworkRetry('/api/muse-trainer/state', undefined, {
+        retries: 1,
+        baseDelayMs: 600,
+      });
+      const data = await res.json();
+      if (res.ok && data?.ok) {
+        setMuseTrainerState(data.state as MuseTrainingStateView);
+      }
+    } catch {
+      // ignore non-fatal
+    }
+  };
+
   useEffect(() => {
     void fetchCapabilities();
     void fetchMuse2Status();
+    void fetchMuseTrainerState();
   }, []);
 
   const currentSiteMeta = COOKIE_SITES.find((s) => s.id === selectedSite) || COOKIE_SITES[0];
@@ -1260,6 +1280,32 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   {muse2Error}
                 </div>
               )}
+
+              {/* Gemini -> Muse Translation Trainer Launcher */}
+              <div className="rounded-xl bg-violet-500/10 border border-violet-500/30 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-start gap-2.5 max-w-2xl">
+                  <GraduationCap className="w-4 h-4 text-violet-600 dark:text-violet-300 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      Gemini Đào Tạo Dịch Thuật Cho AI Muse
+                      {museTrainerState ? ` (Giáo trình v${museTrainerState.playbookVersion})` : ''}
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                      Huấn luyện AI Muse khắc phục lỗi sót chữ, thiếu đoạn, sai xưng hô và bật chế độ Gemini rà soát lại trực tiếp từng video.
+                      {museTrainerState?.lastScoreAfter !== undefined &&
+                        ` Điểm gần nhất: ${museTrainerState.lastScoreBefore ?? 0} → ${museTrainerState.lastScoreAfter}/100 (Đủ chữ: ${museTrainerState.lastCompletenessAfter ?? 0}%).`}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowMuseTrainerModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-violet-600 to-cyan-500 hover:brightness-110 cursor-pointer shrink-0"
+                >
+                  <GraduationCap className="w-4 h-4" />
+                  <span>Mở phòng huấn luyện Muse</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -1630,6 +1676,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
         </section>
       </div>
+
+      <MuseTrainerModal
+        isOpen={showMuseTrainerModal}
+        onClose={() => setShowMuseTrainerModal(false)}
+        onStateChanged={(next) => setMuseTrainerState(next)}
+      />
     </div>
   );
 };
