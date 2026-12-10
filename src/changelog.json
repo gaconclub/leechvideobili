@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.62",
+    "date": "10/12/2026",
+    "title": "Update pull-from-leechvideobili.yml",
+    "changes": [
+      "Update pull-from-leechvideobili.yml"
+    ]
+  },
+  {
     "version": "1.0.61",
     "date": "10/12/2026",
     "title": "feat(ocr): enhance local OCR subtitle box detection and timed windows",

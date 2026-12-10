@@ -140,13 +140,13 @@ const LANGUAGE_META: Record<
 
 const STYLE_INSTRUCTIONS: Record<BatchLocalizationConfig['translationStyle'], string> = {
   natural_drama:
-    'Translate like a seasoned Vietnamese short-drama/film dubbing scriptwriter: reorder grammar completely into natural spoken Vietnamese (NEVER copy Chinese word-for-word clause order), keep emotions, relationships, slang, and punchlines crystal clear on first listen.',
+    'Translate like a professional short-drama/film dubbing adapter: preserve emotions, relationships, slang, and punchlines naturally in the target language so it sounds like native spoken dialogue.',
   energetic_review:
-    'Translate in a lively, punchy, captivating Vietnamese TikTok/Shorts storytelling & movie-review voice: short, idiomatic, easy-to-follow spoken sentences with smooth transitions.',
+    'Translate in a lively, punchy, captivating social-media storytelling / movie-review voice (TikTok/Reels/Shorts style), keeping sentences crisp and hooked.',
   documentary:
-    'Translate cleanly, clearly, and authoritatively like a polished documentary or educational narrator with zero stiff machine-translated phrasing.',
+    'Translate cleanly, clearly, and authoritatively like a polished documentary or educational narrator.',
   literal:
-    'Translate faithfully and accurately while reordering modifiers and clauses into smooth, grammatical spoken Vietnamese.',
+    'Translate faithfully and accurately while keeping natural spoken grammar for voiceover.',
 };
 
 function sanitizeHexColor(raw: unknown, fallback: string): string {
@@ -930,109 +930,6 @@ async function repairUntranslatedSegmentsWithGemini(params: {
   }
 }
 
-async function polishVietnameseDialogueWithGemini(params: {
-  segments: LocalizedDialogueSegment[];
-  videoTitle: string;
-  config: BatchLocalizationConfig;
-  onNotice?: (message: string) => void;
-}): Promise<void> {
-  const { segments, videoTitle, config, onNotice } = params;
-  if (config.targetLanguage !== 'vi' || segments.length < 4) return;
-
-  const styleRule = STYLE_INSTRUCTIONS[config.translationStyle];
-  const BATCH_SIZE = 45;
-  let polishedCount = 0;
-
-  for (let i = 0; i < segments.length; i += BATCH_SIZE) {
-    const slice = segments.slice(i, i + BATCH_SIZE);
-    const prevBridge =
-      i > 0
-        ? segments
-            .slice(Math.max(0, i - 2), i)
-            .map((s) => `- "${s.sourceText}" => "${s.translatedText}"`)
-            .join('\n')
-        : '';
-    const payload = slice.map((seg, idx) => ({
-      id: idx + 1,
-      sec: Number(Math.max(0.5, seg.endSec - seg.startSec).toFixed(1)),
-      source: seg.sourceText,
-      draft: seg.translatedText,
-    }));
-
-    try {
-      const corrections = await runGeminiWithModelFallback<any[]>({
-        models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
-        rounds: 2,
-        baseBackoffMs: 1200,
-        distributeKeys: true,
-        label: 'batch-vi-polish',
-        onNotice,
-        runner: async (ai, model) => {
-          const resp = await ai.models.generateContent({
-            model,
-            contents: {
-              parts: [
-                {
-                  text: [
-                    `Bạn là Đạo diễn lồng tiếng Việt cao cấp biên tập lại lời thoại cho video "${videoTitle || 'Video ngắn'}".`,
-                    `Phong cách: ${styleRule}`,
-                    prevBridge ? `Câu liền trước để giữ mạch nối:\n${prevBridge}` : '',
-                    `Danh sách câu thoại hiện tại (gốc -> nháp tiếng Việt):\n${JSON.stringify(payload)}`,
-                    `NHIỆM VỤ BIÊN TẬP LÀM MƯỢT & DỄ HIỂU:`,
-                    `1. CHỈ trả về các dòng cần sửa nếu bản nháp mắc lỗi: dịch word-by-word ngược ngữ pháp Việt, câu tối nghĩa/lủng củng khó hiểu, dùng từ Hán-Việt sáo rỗng, đứt mạch giữa 2 câu liên tiếp, sai nghĩa do nghe nhầm đồng âm, hoặc đổi xưng hô không nhất quán.`,
-                    `2. Câu nào đã tự nhiên, đủ ý và dễ hiểu rồi thì BỎ QUA không đưa vào kết quả.`,
-                    `3. Bản "fixedTranslation" phải thuần Việt tự nhiên, nghe 1 lần hiểu ngay, đủ ý và nói gọn vừa "sec" giây.`,
-                  ]
-                    .filter(Boolean)
-                    .join('\n'),
-                },
-              ],
-            },
-            config: {
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.NUMBER },
-                    fixedTranslation: { type: Type.STRING },
-                  },
-                  required: ['id', 'fixedTranslation'],
-                },
-              },
-            },
-          });
-          const parsed = JSON.parse((resp.text || '[]').trim());
-          return Array.isArray(parsed) ? parsed : [];
-        },
-      });
-
-      for (const corr of corrections) {
-        const localIdx = Number(corr?.id) - 1;
-        const fixed = String(corr?.fixedTranslation || '').replace(/\s+/g, ' ').trim();
-        if (
-          localIdx >= 0 &&
-          localIdx < slice.length &&
-          fixed &&
-          !hasUntranslatedCjk(fixed, 'vi') &&
-          !hasUnexpectedEnglishLeak(fixed, 'vi') &&
-          fixed !== slice[localIdx].translatedText
-        ) {
-          slice[localIdx].translatedText = fixed;
-          polishedCount += 1;
-        }
-      }
-    } catch {
-      // Non-fatal polish step
-    }
-  }
-
-  if (polishedCount > 0) {
-    onNotice?.(`Đã biên tập & làm mượt thêm ${polishedCount} câu thoại tiếng Việt cho dễ hiểu hơn!`);
-  }
-}
-
 async function transcribeAndTranslateChunk(params: {
   chunkAudioPath: string;
   chunkOffsetSec: number;
@@ -1081,9 +978,9 @@ async function transcribeAndTranslateChunk(params: {
         : '',
       extraStrictHint,
       `STRICT RULES:`,
-      `1. Cover the ENTIRE clip from 0.0s to ${chunkDurationSec.toFixed(1)}s without skipping ANY sentence. Group tiny breath fragments into complete, meaningful spoken-sentence cues (roughly 2.0s to 8.0s per cue where speakers stay the same) with ACCURATE monotonic non-overlapping startSec and endSec.`,
-      `2. IDIOMATIC VIETNAMESE / TARGET WORD ORDER (NO WORD-BY-WORD CALQUES): Rearrange Chinese modifiers ("的", "把/被", "对...来说", "之所以...") into crisp, everyday spoken ${langMeta.nameEn} so listeners understand immediately on first hearing. Understand full context & speaker roles (lovers anh/em, family bố/mẹ-con, friends tao/mày or tớ/cậu, workplace tôi/sếp/anh/chị, period drama ta/ngươi/huynh/muội, narrator anh ấy/cô ấy) consistently — NEVER translate "我/你" stiffly as "tôi/bạn", NEVER leak English sentences when target is Vietnamese, and NEVER leave Chinese characters untranslated.`,
-      `3. CRITICAL TIMING SYNC: Keep each translatedText concise enough to be spoken comfortably within (endSec - startSec) seconds in ${langMeta.nameEn}, while smoothly connecting consecutive clauses if one sentence spans multiple cues.`,
+      `1. Cover the ENTIRE clip from 0.0s to ${chunkDurationSec.toFixed(1)}s without skipping ANY sentence. Group fragments into natural speaking-turn dubbing cues (roughly 2.0s to 8.0s per cue where speakers stay the same) with ACCURATE monotonic non-overlapping startSec and endSec.`,
+      `2. Understand the FULL context, speaker roles, and relationships (e.g., lovers anh/em, family bố/mẹ-con, close friends tao/mày or tớ/cậu, workplace tôi/sếp/anh/chị, period drama ta/ngươi/huynh/muội, narrator anh ấy/cô ấy) so pronouns & honorifics are 100% natural and consistent — NEVER translate "我/你" mechanically as "tôi/bạn" in intimate/family/heated scenes, NEVER leak English sentences when target is Vietnamese, and NEVER leave Chinese characters untranslated (unless target is Japanese).`,
+      `3. CRITICAL TIMING SYNC: Keep each translatedText concise enough to be spoken comfortably within (endSec - startSec) seconds in ${langMeta.nameEn}.`,
       `4. Ignore background songs/instrumental lyrics unless spoken narration/dialogue. If there is genuinely NO speech at all, return [].`,
       `5. Return pure JSON matching the schema.`,
     ]
@@ -1906,12 +1803,6 @@ export async function applyBatchLocalizationToVideo(params: {
     // Repair pass: ensure zero segments were left untranslated in Chinese/source after model fallback
     if (out.length > 0) {
       await repairUntranslatedSegmentsWithGemini({
-        segments: out,
-        videoTitle,
-        config,
-        onNotice: (msg) => onProgress?.(89, msg),
-      });
-      await polishVietnameseDialogueWithGemini({
         segments: out,
         videoTitle,
         config,

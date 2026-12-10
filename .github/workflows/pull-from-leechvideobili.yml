@@ -10,7 +10,6 @@ permissions:
 
 jobs:
   sync:
-    if: github.repository == 'gaconclub/leechvideonew'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout leechvideonew
@@ -33,6 +32,8 @@ jobs:
           fi
 
           # Giữ nguyên thư mục workflow của leechvideonew
+          git rm -rf --ignore-unmatch .github >/dev/null 2>&1 || true
+          rm -rf .github
           git checkout "$BEFORE_SHA" -- .github 2>/dev/null || true
 
           if [ -n "$(git status --porcelain)" ] || [ -f .git/MERGE_HEAD ]; then
