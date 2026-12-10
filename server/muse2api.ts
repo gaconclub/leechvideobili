@@ -353,6 +353,7 @@ export async function startLocalMuse2ApiProcess(forceProbe = true): Promise<{ ok
     ...process.env,
     PYTHONUNBUFFERED: '1',
     MUSE2API_PORT: port,
+    MUSE2API_CONCURRENCY: process.env.MUSE2API_CONCURRENCY || '6',
   };
   if (cfg.apiKey && !env.MUSE2API_KEY) {
     env.MUSE2API_KEY = cfg.apiKey;
@@ -720,6 +721,55 @@ export async function listHealthyMuse2ApiAccounts(): Promise<{ id: string; label
   }
 }
 
+export async function getReadyMuseSparkAccounts(): Promise<{
+  readyAccounts: { id: string; label: string }[];
+  maxConcurrency: number;
+}> {
+  try {
+    const st: any = await getMuse2ApiStatus(false);
+    const rawList = Array.isArray(st.accounts) ? st.accounts : [];
+    const enabled = rawList.filter((a: any) => a && a.enabled !== false && (a.id || a.account_id));
+    if (enabled.length === 0) {
+      return { readyAccounts: [], maxConcurrency: 1 };
+    }
+
+    const healthy = enabled.filter((a: any) => {
+      const statusStr = String(a.status || '').toLowerCase();
+      if (a.ok === false) return false;
+      if (
+        statusStr === 'error' ||
+        statusStr === 'expired' ||
+        statusStr === 'auth_error' ||
+        statusStr === 'invalid'
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const pool: { id: string; label: string }[] = (healthy.length > 0 ? healthy : enabled).map(
+      (a: any, idx: number) => ({
+        id: String(a.id || a.account_id),
+        label: String(a.label || a.name || a.email || `Muse #${idx + 1}`).trim(),
+      })
+    );
+
+    const now = Date.now();
+    const nonCooling = pool.filter((a: { id: string; label: string }) => (museSparkCooldownUntil.get(a.id) || 0) <= now);
+    const readyAccounts = nonCooling.length > 0 ? nonCooling : pool;
+
+    const reportedCap = Number(st?.config?.max_concurrency);
+    const maxConcurrency =
+      Number.isFinite(reportedCap) && reportedCap >= 1
+        ? Math.min(readyAccounts.length, Math.max(1, Math.round(reportedCap)))
+        : Math.min(6, readyAccounts.length);
+
+    return { readyAccounts, maxConcurrency };
+  } catch {
+    return { readyAccounts: [], maxConcurrency: 1 };
+  }
+}
+
 export async function addMuse2ApiAccount(payload: { label?: string; cookieHeader?: string; batch?: string }) {
   const body: any = {};
   if (payload.batch?.trim()) {
@@ -859,6 +909,7 @@ export async function chatWithMuse2ApiSparkFailover(
   opts?: {
     timeoutSec?: number;
     label?: string;
+    preferredAccountId?: string;
     onRotateNotice?: (accountLabel: string, attempt: number, total: number) => void;
   }
 ): Promise<{ text: string; accountId?: string; accountLabel: string }> {
@@ -911,9 +962,16 @@ export async function chatWithMuse2ApiSparkFailover(
     );
   }
 
-  const startOffset = museSparkRoundRobinCursor % pool.length;
-  museSparkRoundRobinCursor = (museSparkRoundRobinCursor + 1) % pool.length;
-  const rotated = [...pool.slice(startOffset), ...pool.slice(0, startOffset)];
+  let rotated: { id: string; label: string }[];
+  if (opts?.preferredAccountId) {
+    const preferred = pool.find((a) => a.id === opts.preferredAccountId);
+    const others = pool.filter((a) => a.id !== opts.preferredAccountId);
+    rotated = preferred ? [preferred, ...others] : pool;
+  } else {
+    const startOffset = museSparkRoundRobinCursor % pool.length;
+    museSparkRoundRobinCursor = (museSparkRoundRobinCursor + 1) % pool.length;
+    rotated = [...pool.slice(startOffset), ...pool.slice(0, startOffset)];
+  }
 
   const now = Date.now();
   const readyCandidates = rotated.filter((a) => (museSparkCooldownUntil.get(a.id) || 0) <= now);
