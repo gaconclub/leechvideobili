@@ -8,7 +8,11 @@ import type {
   LocalAiStatusInfo,
   LocalWhisperModel,
 } from '../src/types/bilibili';
-import type { DetectedSubtitleBox, LocalizedDialogueSegment } from './batchLocalization';
+import type {
+  DetectedSubtitleBox,
+  LocalizedDialogueSegment,
+  TimedSubtitleWindow,
+} from './batchLocalization';
 import {
   autoStartLocalMuse2ApiOnServerBoot,
   chatWithMuse2ApiSparkFailover,
@@ -604,6 +608,28 @@ export async function transcribeAudioWithLocalWhisper(params: {
   };
 }
 
+function parseTimedBoxesFromOcr(raw: any): TimedSubtitleWindow[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: TimedSubtitleWindow[] = [];
+  for (const w of raw) {
+    const startSec = Math.max(0, Number(w?.startSec) || 0);
+    const endSec = Math.max(startSec + 0.15, Number(w?.endSec) || startSec + 0.5);
+    const rectsRaw = Array.isArray(w?.rects) ? w.rects : [];
+    const rects = rectsRaw
+      .map((r: any) => ({
+        xPercent: Math.max(0.5, Math.min(96, Number(r?.xPercent) || 0)),
+        yPercent: Math.max(30, Math.min(97, Number(r?.yPercent) || 0)),
+        wPercent: Math.max(3, Math.min(98, Number(r?.wPercent) || 0)),
+        hPercent: Math.max(1.8, Math.min(28, Number(r?.hPercent) || 0)),
+      }))
+      .filter((r: any) => r.wPercent >= 3 && r.hPercent >= 1.8);
+    if (rects.length > 0) {
+      out.push({ startSec, endSec, rects });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export async function extractHardsubWithLocalOcr(params: {
   videoPath: string;
   durationSec: number;
@@ -692,15 +718,19 @@ export async function extractHardsubWithLocalOcr(params: {
       }))
       .filter((s: RawTimedCue) => Boolean(s.text));
 
-    const box = parsed.detectedBox?.hasHardsub
-      ? ({
+    const parsedTimed = parseTimedBoxesFromOcr(parsed.detectedBox?.timedBoxes);
+    const box: DetectedSubtitleBox | null = parsed.detectedBox?.hasHardsub
+      ? {
           hasHardsub: true,
-          xPercent: Number(parsed.detectedBox.xPercent) || 4,
+          xPercent: Number(parsed.detectedBox.xPercent) || 20,
           yPercent: Number(parsed.detectedBox.yPercent) || 78,
-          wPercent: Number(parsed.detectedBox.wPercent) || 92,
-          hPercent: Number(parsed.detectedBox.hPercent) || 15,
-        } as DetectedSubtitleBox)
-      : null;
+          wPercent: Number(parsed.detectedBox.wPercent) || 60,
+          hPercent: Number(parsed.detectedBox.hPercent) || 7,
+          ...(parsedTimed ? { timedBoxes: parsedTimed } : {}),
+        }
+      : parsed.detectedBox === null && Number(parsed.framesScanned) >= 6
+        ? { hasHardsub: false, xPercent: 0, yPercent: 0, wPercent: 0, hPercent: 0 }
+        : null;
 
     return { segments, detectedBox: box };
   } catch {
@@ -714,6 +744,11 @@ export async function extractHardsubWithLocalOcr(params: {
   }
 }
 
+export async function hasRapidOcrAvailable(): Promise<boolean> {
+  const pyInfo = await resolveLocalAiPython(false);
+  return Boolean(pyInfo.py && pyInfo.rapidOcrInstalled);
+}
+
 export async function detectSubtitleBoxOffline(params: {
   videoPath: string;
   durationSec: number;
@@ -721,12 +756,13 @@ export async function detectSubtitleBoxOffline(params: {
   fallbackTopPercent: number;
   fallbackHeightPercent: number;
 }): Promise<DetectedSubtitleBox> {
+  const compactH = Math.max(4, Math.min(12, params.fallbackHeightPercent || 7));
   const fallback: DetectedSubtitleBox = {
     hasHardsub: true,
-    xPercent: 10,
+    xPercent: 20,
     yPercent: params.fallbackTopPercent,
-    wPercent: 80,
-    hPercent: params.fallbackHeightPercent,
+    wPercent: 60,
+    hPercent: compactH,
   };
 
   const pyInfo = await resolveLocalAiPython(false);
@@ -737,11 +773,11 @@ export async function detectSubtitleBoxOffline(params: {
   const probeDir = path.join(params.workDir, `ocr_probe_${Date.now()}`);
   fs.mkdirSync(probeDir, { recursive: true });
   const outJson = path.join(params.workDir, 'local_subbox_probe.json');
-  const yOffsetPct = 48;
-  const hRatioPct = 52;
+  const yOffsetPct = 46;
+  const hRatioPct = 54;
 
   try {
-    const sampleFractions = [0.16, 0.34, 0.52, 0.72, 0.86];
+    const sampleFractions = [0.06, 0.14, 0.22, 0.30, 0.38, 0.46, 0.54, 0.62, 0.70, 0.78, 0.86, 0.94];
     for (let i = 0; i < sampleFractions.length; i += 1) {
       const ts = Math.max(0.2, Math.min(params.durationSec - 0.2, params.durationSec * sampleFractions[i]));
       await spawnAsync(
@@ -755,7 +791,7 @@ export async function detectSubtitleBoxOffline(params: {
           '-frames:v',
           '1',
           '-vf',
-          `crop=iw:ih*0.52:0:ih*0.48,scale='min(800,iw)':-2`,
+          `crop=iw:ih*0.54:0:ih*0.46,scale='min(800,iw)':-2`,
           '-q:v',
           '5',
           path.join(probeDir, `frame_${String(i + 1).padStart(4, '0')}.jpg`),
@@ -779,10 +815,11 @@ export async function detectSubtitleBoxOffline(params: {
         String(yOffsetPct),
         '--h-ratio-pct',
         String(hRatioPct),
+        '--probe-only',
         '--out',
         outJson,
       ],
-      35_000
+      45_000
     );
 
     const parsed = fs.existsSync(outJson)
@@ -790,15 +827,35 @@ export async function detectSubtitleBoxOffline(params: {
       : parseLastJson(res.stdout);
 
     if (parsed?.ok && parsed.detectedBox?.hasHardsub) {
-      return {
+      const probeBox: DetectedSubtitleBox = {
         hasHardsub: true,
         xPercent: Number(parsed.detectedBox.xPercent) || fallback.xPercent,
         yPercent: Number(parsed.detectedBox.yPercent) || fallback.yPercent,
         wPercent: Number(parsed.detectedBox.wPercent) || fallback.wPercent,
         hPercent: Number(parsed.detectedBox.hPercent) || fallback.hPercent,
       };
+
+      // Follow up with a fast narrow-strip timed scan (~10-14% frame height) so each subtitle cue
+      // is blurred/removed ONLY at its exact text width & timestamp instead of a full-video bar.
+      if (params.durationSec > 0 && params.durationSec <= 600) {
+        const bandTop = Math.max(35, Math.floor(probeBox.yPercent - 3));
+        const bandHeight = Math.max(10, Math.min(100 - bandTop, Math.ceil(probeBox.hPercent + 6)));
+        const timedRes = await extractHardsubWithLocalOcr({
+          videoPath: params.videoPath,
+          durationSec: params.durationSec,
+          workDir: params.workDir,
+          yOffsetPercent: bandTop,
+          heightPercent: bandHeight,
+          fps: params.durationSec > 240 ? 0.8 : 1.0,
+        }).catch(() => ({ segments: [], detectedBox: null }));
+        if (timedRes.detectedBox?.hasHardsub && timedRes.detectedBox.timedBoxes?.length) {
+          return timedRes.detectedBox;
+        }
+      }
+
+      return probeBox;
     }
-    if (parsed?.ok && parsed.detectedBox === null && parsed.framesScanned >= 3) {
+    if (parsed?.ok && parsed.detectedBox === null && parsed.framesScanned >= 6) {
       return { hasHardsub: false, xPercent: 0, yPercent: 0, wPercent: 0, hPercent: 0 };
     }
     return fallback;
