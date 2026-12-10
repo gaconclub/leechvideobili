@@ -1138,6 +1138,7 @@ export interface GeminiAuditResult {
   auditedBatches: number;
   failedBatches: number;
   auditedAll: boolean;
+  unauditedIndices: number[];
 }
 
 /**
@@ -1158,13 +1159,20 @@ export async function geminiAuditAndRescueMuseTranslationWithStatus(params: {
     !hasAnyEnabledGeminiAccount() ||
     params.segments.length === 0
   ) {
-    return { fixedCount: 0, auditedBatches: 0, failedBatches: 0, auditedAll: false };
+    return {
+      fixedCount: 0,
+      auditedBatches: 0,
+      failedBatches: 0,
+      auditedAll: false,
+      unauditedIndices: params.segments.map((_, idx) => idx),
+    };
   }
 
   let totalFixed = 0;
   let auditedBatches = 0;
   let failedBatches = 0;
-  const BATCH_SIZE = 32;
+  const unauditedIndices: number[] = [];
+  const BATCH_SIZE = 40;
   const learnedMistakes: { source: string; target: string; lesson: string }[] = [];
 
   for (let i = 0; i < params.segments.length; i += BATCH_SIZE) {
@@ -1195,7 +1203,7 @@ export async function geminiAuditAndRescueMuseTranslationWithStatus(params: {
 
       const audited = await runGeminiTrainerCall<AuditResp>({
         label: 'muse-live-audit',
-        models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+        models: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen'],
         prompt: [
           `Bạn là Đạo diễn lồng tiếng Việt cao cấp đang biên tập lại bản dịch nháp của AI Muse cho video "${params.videoTitle || 'Video ngắn'}".`,
           `Ngôn ngữ đích: ${params.targetLanguage === 'vi' ? '100% Tiếng Việt có dấu tự nhiên như lời nói thật' : params.targetLanguage}.`,
@@ -1255,6 +1263,9 @@ export async function geminiAuditAndRescueMuseTranslationWithStatus(params: {
       }
     } catch {
       failedBatches += 1;
+      for (let k = 0; k < slice.length; k += 1) {
+        unauditedIndices.push(i + k);
+      }
     }
   }
 
@@ -1288,6 +1299,7 @@ export async function geminiAuditAndRescueMuseTranslationWithStatus(params: {
     auditedBatches,
     failedBatches,
     auditedAll: auditedBatches > 0 && failedBatches === 0,
+    unauditedIndices,
   };
 }
 

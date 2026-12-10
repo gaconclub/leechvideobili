@@ -2107,8 +2107,9 @@ export async function translateSegmentsWithMuseSpark(params: {
     }
   }
 
-  let geminiAuditedAll = false;
-  if (translatedResults.length > 0) {
+  let unauditedIndices: number[] = [];
+  let geminiAuditedSome = false;
+  if (geminiCoachWillAudit && translatedResults.length > 0) {
     onProgress?.('Gemini Teacher đang biên tập lại mạch thoại & sửa câu khó hiểu...');
     const auditRes = await geminiAuditAndRescueMuseTranslationWithStatus({
       segments: translatedResults,
@@ -2117,24 +2118,36 @@ export async function translateSegmentsWithMuseSpark(params: {
       pronounGuide: bible.pronounGuide,
       onProgress,
     });
-    geminiAuditedAll = auditRes.auditedAll;
+    geminiAuditedSome = auditRes.auditedBatches > 0;
+    unauditedIndices = auditRes.unauditedIndices || [];
+  } else {
+    unauditedIndices = translatedResults.map((_, idx) => idx);
   }
 
-  if (isVi && !geminiAuditedAll && translatedResults.length >= 4) {
+  const polishTargets = geminiAuditedSome
+    ? unauditedIndices
+        .map((idx) => translatedResults[idx])
+        .filter((seg): seg is LocalizedDialogueSegment => Boolean(seg))
+    : translatedResults;
+
+  if (isVi && polishTargets.length >= 4 && (!geminiCoachWillAudit || !geminiAuditedSome || polishTargets.length > 0)) {
     const POLISH_WINDOW = 34;
-    const totalPolishWindows = Math.ceil(translatedResults.length / POLISH_WINDOW);
+    const totalPolishWindows = Math.ceil(polishTargets.length / POLISH_WINDOW);
     onProgress?.(
-      `AI Muse đang biên tập rà soát chéo toàn bộ ${translatedResults.length} câu cho mượt mà & dễ hiểu...`
+      geminiAuditedSome
+        ? `AI Muse đang rà soát bổ sung ${polishTargets.length} câu chưa qua Gemini...`
+        : `AI Muse đang biên tập rà soát chéo toàn bộ ${polishTargets.length} câu cho mượt mà & dễ hiểu...`
     );
     let musePolishedCount = 0;
 
-    for (let p = 0; p < translatedResults.length; p += POLISH_WINDOW) {
+    for (let p = 0; p < polishTargets.length; p += POLISH_WINDOW) {
       const wIdx = Math.floor(p / POLISH_WINDOW);
-      const slice = translatedResults.slice(p, p + POLISH_WINDOW);
+      const slice = polishTargets.slice(p, p + POLISH_WINDOW);
+      const firstSegIdx = slice[0]?.index ?? 0;
       const prevBridge =
-        p > 0
+        firstSegIdx > 0
           ? translatedResults
-              .slice(Math.max(0, p - 2), p)
+              .slice(Math.max(0, firstSegIdx - 2), firstSegIdx)
               .map((s) => `- "${s.sourceText}" => "${s.translatedText}"`)
               .join('\n')
           : '';
@@ -2147,7 +2160,7 @@ export async function translateSegmentsWithMuseSpark(params: {
 
       try {
         const polishPrompt = [
-          `Bạn là Đạo diễn lồng tiếng Việt cao cấp đang đọc rà soát toàn bộ kịch bản vừa dịch cho video "${videoTitle || 'Video ngắn'}".`,
+          `Bạn là Đạo diễn lồng tiếng Việt cao cấp đang đọc rà soát kịch bản vừa dịch cho video "${videoTitle || 'Video ngắn'}".`,
           `Bối cảnh: ${bible.genre} — ${bible.contextSummary}.`,
           `Quy tắc xưng hô CỐ ĐỊNH: ${bible.pronounGuide}.`,
           prevBridge ? `Câu liền trước để giữ mạch nối:\n${prevBridge}` : '',
