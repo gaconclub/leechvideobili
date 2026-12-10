@@ -80,11 +80,11 @@ export interface MuseTranslationTrainingStore {
 }
 
 const DEFAULT_MASTER_RULES: string[] = [
-  'DỊCH ĐỦ 100% MỌI VẾ CÂU, TỪ BỔ NGHĨA, SỐ LIỆU VÀ TÌNH TIẾT: Tuyệt đối không tóm tắt, không cắt bớt chữ, không gộp 2 câu thành 1 câu ngắn, không bỏ sót bất kỳ câu nào trong danh sách.',
-  'GIỮ ĐÚNG ĐỘ DÀI THÔNG TIN: Nếu câu tiếng Trung có 2–3 vế (nguyên nhân - kết quả, điều kiện - hành động, cảm thán + giải thích), bản dịch Tiếng Việt phải thể hiện đầy đủ tất cả các vế đó rồi mới làm gọn câu chữ cho tự nhiên.',
-  'XƯNG HÔ LINH HOẠT NHƯ PHIM VIỆT: Căn cứ quan hệ nhân vật (yêu nhau/vợ chồng: anh-em; gia đình: bố/mẹ-con; bạn thân/cãi vã: tao-mày hoặc tớ-cậu; công sở: tôi-sếp/anh/chị; cổ trang: ta-ngươi/huynh-muội; kể chuyện: anh ấy/cô ấy). Cấm máy móc dịch 我/你 thành tôi/bạn.',
-  'TỰ SỬA LỖI NHẬN DẠNG ĐỒNG ÂM (ASR/OCR): Nếu chữ Hán gốc bị sai chính tả đồng âm hoặc mất nét do OCR, hãy suy luận theo ngữ cảnh toàn đoạn và dịch đúng nghĩa chuẩn.',
-  'THUẦN VIỆT 100% KHÔNG SÓT CHỮ HÁN HAY TIẾNG ANH: Dịch toàn bộ thành ngữ, khẩu ngữ, từ lóng mạng sang cách nói tự nhiên của người Việt; không để sót Hán tự hay giải thích thừa ngoài JSON.',
+  'ĐÚNG NGỮ PHÁP NÓI TIẾNG VIỆT, CẤM DỊCH WORD-BY-WORD: Tuyệt đối không bê nguyên trật tự từ tiếng Trung (cụm định ngữ trước "的", cấu trúc "把/被", "对...来说", "之所以...是因为", "一...就...") sang tiếng Việt. Phải đảo cấu trúc cho mượt mà, nghe phát hiểu ngay như người Việt nói ngoài đời.',
+  'TRÁNH HÁN-VIỆT SÁO RỖNG & TỪ TỐI NGHĨA: Trong hội thoại đời thường/review, tránh dùng từ cứng kiểu dịch máy ("tiến hành", "phát sinh", "nói một cách đơn giản", "cái người mà...", "tên kia/cô ả" khi không phải chửi bới); hãy dùng khẩu ngữ tự nhiên.',
+  'GIỮ MẠCH NỐI GIỮA CÁC CÂU TÁCH NHỊP: Nếu 2–3 câu liên tiếp thực chất là các vế của một câu nói dài bị ngắt nhịp, phải dùng từ nối tự nhiên (thì, mà, nên, rồi, hóa ra...) để đọc liền thành một ý mạch lạc, không bị cụt chủ ngữ hoặc cụt nghĩa.',
+  'ĐỦ Ý KHÔNG CẮT XÉN & TỰ SỬA LỖI ĐỒNG ÂM (ASR/OCR): Giữ đủ mọi tình tiết, số liệu, từ bổ nghĩa; nếu chữ Hán bị Whisper nghe nhầm đồng âm khiến câu vô lý, phải suy luận theo ngữ cảnh để dịch đúng nghĩa thực tế.',
+  'XƯNG HÔ THỐNG NHẤT & THUẦN VIỆT 100%: Chọn đúng vai vế (anh-em, bố/mẹ-con, tao-mày, tớ-cậu, tôi-sếp, ta-ngươi, anh ấy/cô ấy) từ đầu đến cuối; cấm để sót chữ Hán hay tiếng Anh.',
 ];
 
 const DEFAULT_GLOSSARY: MuseGlossaryEntry[] = [
@@ -1041,7 +1041,7 @@ export async function geminiPrepareBriefingForMuse(params: {
   }
 
   try {
-    const compactLines = params.cues.slice(0, 140).map((c, idx) => ({
+    const compactLines = params.cues.slice(0, 180).map((c, idx) => ({
       id: idx + 1,
       text: c.text.slice(0, 180),
     }));
@@ -1063,13 +1063,13 @@ export async function geminiPrepareBriefingForMuse(params: {
         }.`,
         `Tiêu đề video: ${params.videoTitle || 'Video ngắn'}`,
         `Phong cách: ${params.translationStyle}`,
-        `Toàn bộ lời thoại Whisper/OCR (có thể dính lỗi đồng âm ASR):\n${JSON.stringify(compactLines)}`,
-        `Hãy phân tích và trả về JSON:`,
-        `1. "genre": thể loại cụ thể.`,
-        `2. "contextSummary": tóm tắt ngắn mạch truyện & tình huống nhân vật.`,
-        `3. "pronounGuide": quy tắc xưng hô CỐ ĐỊNH cho từng cặp nhân vật trong video (rất chi tiết để AI Muse không dịch cứng "tôi/bạn").`,
-        `4. "videoGlossary": tối đa 10 từ khóa/tên riêng/từ lóng xuất hiện trong video này kèm nghĩa dịch chuẩn.`,
-        `5. "asrFixes": chỉ liệt kê các câu id bị nhận dạng sai đồng âm/rác chữ rõ rệt và bản tiếng Trung đã sửa sạch "fixedSource".`,
+        `Toàn bộ lời thoại Whisper/OCR (có thể dính lỗi đồng âm ASR hoặc mất chữ):\n${JSON.stringify(compactLines)}`,
+        `Hãy phân tích kỹ toàn bộ mạch truyện và trả về JSON:`,
+        `1. "genre": thể loại cụ thể (phim ngắn, tổng tài, gia đình, review phim, chia sẻ đời sống, tin tức...).`,
+        `2. "contextSummary": tóm tắt 2–3 câu rõ ràng về cốt truyện, tình huống đang xảy ra và văn phong người Việt nên dùng để câu thoại dễ hiểu.`,
+        `3. "pronounGuide": quy tắc xưng hô CỐ ĐỊNH cho từng cặp nhân vật/người kể chuyện (chi tiết để AI Muse không đổi xưng hô giữa chừng hay dịch cứng "tôi/bạn").`,
+        `4. "videoGlossary": tối đa 12 từ khóa/tên riêng/từ lóng/thuật ngữ lặp lại trong video kèm nghĩa Tiếng Việt thuần túy dễ hiểu.`,
+        `5. "asrFixes": liệt kê TẤT CẢ các câu id bị Whisper/OCR nhận dạng sai đồng âm, thiếu chữ đầu/cuối, hoặc đọc lên vô nghĩa và cung cấp bản tiếng Trung đã phục hồi chuẩn xác "fixedSource".`,
       ].join('\n'),
       schema: {
         type: Type.OBJECT,
@@ -1133,33 +1133,49 @@ export async function geminiPrepareBriefingForMuse(params: {
   }
 }
 
+export interface GeminiAuditResult {
+  fixedCount: number;
+  auditedBatches: number;
+  failedBatches: number;
+  auditedAll: boolean;
+}
+
 /**
  * Live Per-Video Gemini Teacher Quality Audit & Auto-Learn:
  * Scans Muse's translated segments against the Chinese source & Pronoun Guide,
- * rescues any omitted words/truncated clauses/missed lines/stiff translations,
+ * rescues omitted clauses, Chinese-syntax calques, ASR homophone mistranslations, and broken flow,
  * and saves newly discovered mistakes back into Muse's Playbook automatically.
  */
-export async function geminiAuditAndRescueMuseTranslation(params: {
+export async function geminiAuditAndRescueMuseTranslationWithStatus(params: {
   segments: { index: number; startSec: number; endSec: number; sourceText: string; translatedText: string }[];
   videoTitle: string;
   targetLanguage: BatchDubLanguage;
   pronounGuide: string;
   onProgress?: (msg: string) => void;
-}): Promise<number> {
+}): Promise<GeminiAuditResult> {
   if (
     !trainingStore.geminiCoachPerVideo ||
     !hasAnyEnabledGeminiAccount() ||
     params.segments.length === 0
   ) {
-    return 0;
+    return { fixedCount: 0, auditedBatches: 0, failedBatches: 0, auditedAll: false };
   }
 
   let totalFixed = 0;
+  let auditedBatches = 0;
+  let failedBatches = 0;
   const BATCH_SIZE = 32;
   const learnedMistakes: { source: string; target: string; lesson: string }[] = [];
 
   for (let i = 0; i < params.segments.length; i += BATCH_SIZE) {
     const slice = params.segments.slice(i, i + BATCH_SIZE);
+    const prevBridge =
+      i > 0
+        ? params.segments
+            .slice(Math.max(0, i - 2), i)
+            .map((s) => `- "${s.sourceText}" => "${s.translatedText}"`)
+            .join('\n')
+        : '';
     const payload = slice.map((seg, idx) => ({
       id: idx + 1,
       sec: Number(Math.max(0.5, seg.endSec - seg.startSec).toFixed(1)),
@@ -1181,18 +1197,22 @@ export async function geminiAuditAndRescueMuseTranslation(params: {
         label: 'muse-live-audit',
         models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
         prompt: [
-          `Bạn là Gemini Teacher kiểm tra lại bản dịch nháp của AI Muse cho video "${params.videoTitle || 'Video ngắn'}".`,
-          `Ngôn ngữ đích: ${params.targetLanguage === 'vi' ? '100% Tiếng Việt có dấu tự nhiên' : params.targetLanguage}.`,
+          `Bạn là Đạo diễn lồng tiếng Việt cao cấp đang biên tập lại bản dịch nháp của AI Muse cho video "${params.videoTitle || 'Video ngắn'}".`,
+          `Ngôn ngữ đích: ${params.targetLanguage === 'vi' ? '100% Tiếng Việt có dấu tự nhiên như lời nói thật' : params.targetLanguage}.`,
           `Quy tắc xưng hô đã chốt: ${params.pronounGuide}`,
-          `Danh sách (gốc -> bản dịch Muse):\n${JSON.stringify(payload)}`,
-          `NHIỆM VỤ SOÁT LỖI KHẮT KHE:`,
-          `1. Chỉ cần sửa các dòng có MỘT TRONG CÁC LỖI SAU:`,
-          `   - Sót chữ, thiếu vế câu, bị cụt nghĩa, hoặc Muse tóm tắt mất ý so với câu gốc.`,
-          `   - Còn sót chữ Hán, tiếng Anh lạc quẻ, hoặc lặp lại nguyên văn câu gốc.`,
-          `   - Xưng hô sai mạch truyện (VD dùng "tôi/bạn" gượng gạo) hoặc câu ngô nghê khó hiểu.`,
-          `2. Nếu dòng nào Muse đã dịch ĐỦ CHỮ và TỰ NHIÊN rồi thì KHÔNG đưa vào "corrections" (giữ nguyên).`,
-          `3. Với dòng lỗi, xuất "fixedTranslation" bản dịch hoàn hảo chuẩn Gemini (đủ 100% ý và vừa đọc lồng tiếng trong "sec" giây), kèm "reason" ngắn và đánh dấu "worthyLesson: true" nếu đây là mẫu hay để Muse học thuộc lâu dài.`,
-        ].join('\n'),
+          prevBridge ? `Câu liền trước để nối mạch truyện:\n${prevBridge}` : '',
+          `Danh sách bản gốc & nháp Muse (đọc liên tiếp từ trên xuống dưới để kiểm tra mạch nghĩa):\n${JSON.stringify(payload)}`,
+          `NHIỆM VỤ BIÊN TẬP KHẮT KHE (CHỮA TRIỆT ĐỂ CÂU KHÓ HIỂU):`,
+          `1. SỬA MỌI DÒNG mắc một trong các lỗi sau:`,
+          `   - Dịch word-by-word giữ nguyên trật tự từ tiếng Trung khiến câu lủng củng, tối nghĩa, sượng Hán-Việt hoặc đọc lên không hiểu đang nói gì.`,
+          `   - Dịch sai nghĩa do Whisper/OCR nghe nhầm chữ đồng âm tiếng Trung (hãy đoán đúng chữ gốc theo mạch cả đoạn rồi dịch lại cho có nghĩa hợp lý).`,
+          `   - Đứt mạch giữa 2 câu liên tiếp (vế trước - vế sau rời rạc, lặp chủ ngữ vô duyên hoặc cụt ý). Hãy chỉnh mượt mà sao cho đọc nối nhau thành câu Tiếng Việt hoàn chỉnh.`,
+          `   - Sót chữ, thiếu vế câu, cụt nghĩa, còn sót chữ Hán/tiếng Anh lạc quẻ, hoặc xưng hô lệch vai.`,
+          `2. Câu nào đã ĐỦ Ý, ĐÚNG XƯNG HÔ và NGHE MƯỢT DỄ HIỂU rồi thì KHÔNG cần đưa vào "corrections".`,
+          `3. Với dòng cần sửa, viết "fixedTranslation" thuần Việt tự nhiên, nghe 1 lần hiểu ngay, đủ ý và nói gọn trong khoảng "sec" giây.`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
         schema: {
           type: Type.OBJECT,
           properties: {
@@ -1214,6 +1234,7 @@ export async function geminiAuditAndRescueMuseTranslation(params: {
         },
       });
 
+      auditedBatches += 1;
       for (const corr of audited?.corrections || []) {
         const localIdx = Number(corr?.id) - 1;
         const fixed = String(corr?.fixedTranslation || '').replace(/\s+/g, ' ').trim();
@@ -1226,14 +1247,15 @@ export async function geminiAuditAndRescueMuseTranslation(params: {
               learnedMistakes.push({
                 source: seg.sourceText,
                 target: fixed,
-                lesson: String(corr.reason || 'Gemini soát & sửa lỗi sót chữ').trim(),
+                lesson: String(corr.reason || 'Gemini biên tập mượt mà chuẩn tiếng Việt').trim(),
               });
             }
           }
         }
       }
     } catch {
-      // Non-fatal: keep Muse output if Gemini audit temporarily unavailable
+      failedBatches += 1;
+      // Non-fatal: pure Muse/Ollama polish pass will catch up if Gemini audit is unavailable
     }
   }
 
@@ -1261,7 +1283,23 @@ export async function geminiAuditAndRescueMuseTranslation(params: {
   }
 
   if (totalFixed > 0) {
-    params.onProgress?.(`Gemini Teacher đã soát & sửa bù ${totalFixed} câu Muse dịch thiếu chữ/chưa mượt!`);
+    params.onProgress?.(`Gemini Teacher đã biên tập & làm mượt ${totalFixed} câu thoại khó hiểu!`);
   }
-  return totalFixed;
+  return {
+    fixedCount: totalFixed,
+    auditedBatches,
+    failedBatches,
+    auditedAll: auditedBatches > 0 && failedBatches === 0,
+  };
+}
+
+export async function geminiAuditAndRescueMuseTranslation(params: {
+  segments: { index: number; startSec: number; endSec: number; sourceText: string; translatedText: string }[];
+  videoTitle: string;
+  targetLanguage: BatchDubLanguage;
+  pronounGuide: string;
+  onProgress?: (msg: string) => void;
+}): Promise<number> {
+  const res = await geminiAuditAndRescueMuseTranslationWithStatus(params);
+  return res.fixedCount;
 }
