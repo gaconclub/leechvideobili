@@ -13,6 +13,7 @@ import {
   autoStartLocalMuse2ApiOnServerBoot,
   chatWithMuse2ApiSparkFailover,
   getMuse2ApiStatus,
+  getReadyMuseSparkAccounts,
 } from './muse2api';
 import { hasAnyEnabledGeminiAccount } from './geminiPool';
 import {
@@ -1533,11 +1534,51 @@ export async function translateSegmentsWithMuseSpark(params: {
           .join('\n')}`
       : '';
 
-  const CHUNK_SIZE = 16;
-  const totalChunks = Math.ceil(workingCues.length / CHUNK_SIZE);
-  const translatedResults: LocalizedDialogueSegment[] = [];
+  const { readyAccounts, maxConcurrency } = await getReadyMuseSparkAccounts();
+  const accountCount = readyAccounts.length;
+  const parallelCap = Math.max(1, Math.min(6, accountCount || 1, maxConcurrency || accountCount || 1));
 
-  for (let c = 0; c < totalChunks; c += 1) {
+  // Balance chunk size so all ready AI Muse accounts receive 1 compact chunk simultaneously whenever possible
+  const activeWorkersForWave = Math.min(
+    parallelCap,
+    Math.max(1, Math.floor(workingCues.length / 5))
+  );
+  let CHUNK_SIZE = 15;
+  if (activeWorkersForWave >= 2) {
+    const evenSize = Math.ceil(workingCues.length / activeWorkersForWave);
+    if (evenSize <= 16) {
+      CHUNK_SIZE = Math.max(5, evenSize);
+    }
+  }
+
+  const totalChunks = Math.ceil(workingCues.length / CHUNK_SIZE);
+  const workerCount = Math.min(parallelCap, totalChunks);
+  const chunkResults: LocalizedDialogueSegment[][] = Array.from({ length: totalChunks }, () => []);
+  const geminiCoachWillAudit = Boolean(
+    getMuseTrainingState().geminiCoachPerVideo && hasAnyEnabledGeminiAccount()
+  );
+
+  const readyLabelsPreview = readyAccounts
+    .slice(0, workerCount)
+    .map((a) => a.label)
+    .join(', ');
+  if (workerCount >= 2) {
+    onProgress?.(
+      `Đang gửi đồng bộ ${totalChunks} phân đoạn tới ${workerCount} tài khoản AI Muse (${readyLabelsPreview}) cùng lúc...`
+    );
+  } else {
+    onProgress?.(
+      `AI Muse (muse-spark) đang dịch ${totalChunks} phân đoạn (${langMeta.vi})...`
+    );
+  }
+
+  let completedChunks = 0;
+  let nextChunkCursor = 0;
+
+  const processSingleChunk = async (
+    c: number,
+    preferredAccount?: { id: string; label: string }
+  ): Promise<LocalizedDialogueSegment[]> => {
     const startIdx = c * CHUNK_SIZE;
     const chunk = workingCues.slice(startIdx, startIdx + CHUNK_SIZE);
 
@@ -1547,9 +1588,13 @@ export async function translateSegmentsWithMuseSpark(params: {
       text: cue.text.replace(/(.)\1{5,}/g, '$1$1$1'),
     }));
 
-    const prevContextLines = translatedResults
-      .slice(-3)
-      .map((s) => `- "${s.sourceText}" => "${s.translatedText}"`)
+    const prevSourceLines = workingCues
+      .slice(Math.max(0, startIdx - 2), startIdx)
+      .map((q) => `- "${q.text}"`)
+      .join('\n');
+    const nextSourceLines = workingCues
+      .slice(startIdx + chunk.length, startIdx + chunk.length + 2)
+      .map((q) => `- "${q.text}"`)
       .join('\n');
 
     const trainedBlock = buildMuseTrainedPromptBlock(config.targetLanguage, {
@@ -1595,15 +1640,26 @@ export async function translateSegmentsWithMuseSpark(params: {
           .filter(Boolean)
           .join('\n');
 
-    const userContent = prevContextLines
-      ? isVi
-        ? `Các câu ngay trước đó (CHỈ ĐỂ THAM KHẢO MẠCH TRUYỆN VÀ XƯNG HÔ, KHÔNG DỊCH LẠI):\n${prevContextLines}\n\nHãy dịch ĐẦY ĐỦ KHÔNG SÓT CHỮ ${payloadItems.length} câu sau sang 100% Tiếng Việt:\n${JSON.stringify({ items: payloadItems })}`
-        : `Previous context lines (for continuity only, do not include in output):\n${prevContextLines}\n\nTranslate ALL ${payloadItems.length} items completely into ${langMeta.en}:\n${JSON.stringify({ items: payloadItems })}`
-      : JSON.stringify({ items: payloadItems });
+    const neighborAnchor = [
+      prevSourceLines
+        ? isVi
+          ? `Câu liền trước (CHỈ ĐỂ HIỂU MẠCH TRUYỆN & XƯNG HÔ, KHÔNG DỊCH LẠI):\n${prevSourceLines}`
+          : `Immediately preceding lines (context only, do not output):\n${prevSourceLines}`
+        : '',
+      nextSourceLines
+        ? isVi
+          ? `Câu liền sau (CHỈ ĐỂ HIỂU MẠCH TRUYỆN, KHÔNG DỊCH LẠI):\n${nextSourceLines}`
+          : `Immediately following lines (context only, do not output):\n${nextSourceLines}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
-    onProgress?.(
-      `AI Muse (muse-spark) đang dịch đoạn ${c + 1}/${totalChunks} (${langMeta.vi})...`
-    );
+    const userContent = neighborAnchor
+      ? isVi
+        ? `${neighborAnchor}\n\nHãy dịch ĐẦY ĐỦ KHÔNG SÓT CHỮ ${payloadItems.length} câu sau sang 100% Tiếng Việt:\n${JSON.stringify({ items: payloadItems })}`
+        : `${neighborAnchor}\n\nTranslate ALL ${payloadItems.length} items completely into ${langMeta.en}:\n${JSON.stringify({ items: payloadItems })}`
+      : JSON.stringify({ items: payloadItems });
 
     const sparkRes = await chatWithMuse2ApiSparkFailover(
       [
@@ -1611,13 +1667,17 @@ export async function translateSegmentsWithMuseSpark(params: {
         { role: 'user', content: userContent },
       ],
       {
-        timeoutSec: 95,
+        timeoutSec: 115,
         label: `chunk-${c + 1}/${totalChunks}`,
-        onRotateNotice: (accountLabel) => {
-          onProgress?.(
-            `AI Muse (${accountLabel}) đang dịch đoạn ${c + 1}/${totalChunks} (${langMeta.vi})...`
-          );
-        },
+        preferredAccountId: preferredAccount?.id,
+        onRotateNotice:
+          workerCount === 1
+            ? (accountLabel) => {
+                onProgress?.(
+                  `AI Muse (${accountLabel}) đang dịch đoạn ${c + 1}/${totalChunks} (${langMeta.vi})...`
+                );
+              }
+            : undefined,
       }
     );
 
@@ -1660,7 +1720,11 @@ export async function translateSegmentsWithMuseSpark(params: {
             { role: 'system', content: systemPrompt },
             { role: 'user', content: retryPrompt },
           ],
-          { timeoutSec: 75, label: `repair-${c + 1}` }
+          {
+            timeoutSec: 75,
+            label: `repair-${c + 1}`,
+            preferredAccountId: sparkRes.accountId || preferredAccount?.id,
+          }
         );
         const retryMap = parseOllamaJsonItems(retryRes.text);
         if (retryMap.size < retryItems.length) {
@@ -1679,15 +1743,11 @@ export async function translateSegmentsWithMuseSpark(params: {
           }
         }
       } catch {
-        // non-fatal, single-line rescue runs next
+        // non-fatal, Gemini audit or batch rescue handles remaining misses
       }
     }
 
-    // Repair Layer 2: Only run extra Muse rescue when Gemini Teacher audit is disabled/unavailable,
-    // and rescue stubborn lines in ONE batched call instead of N slow serial browser round-trips.
-    const geminiCoachWillAudit = Boolean(
-      getMuseTrainingState().geminiCoachPerVideo && hasAnyEnabledGeminiAccount()
-    );
+    // Repair Layer 2: Only run extra Muse rescue when Gemini Teacher audit is disabled/unavailable
     const stubbornIdxs = findNeedsRepair();
     if (stubbornIdxs.length > 0 && !geminiCoachWillAudit) {
       const batchStubborn = stubbornIdxs.slice(0, 8).map((idx) => ({
@@ -1701,7 +1761,11 @@ export async function translateSegmentsWithMuseSpark(params: {
           : `Output ONLY JSON {"items":[{"id":...,"translated":"..."}]} translating ALL lines completely into ${langMeta.en}:\n${JSON.stringify({ items: batchStubborn })}`;
         const rescueRes = await chatWithMuse2ApiSparkFailover(
           [{ role: 'user', content: rescuePrompt }],
-          { timeoutSec: 55, label: `rescue-batch-${c + 1}` }
+          {
+            timeoutSec: 55,
+            label: `rescue-batch-${c + 1}`,
+            preferredAccountId: sparkRes.accountId || preferredAccount?.id,
+          }
         );
         const rescueMap = parseOllamaJsonItems(rescueRes.text);
         for (const [k, v] of rescueMap.entries()) {
@@ -1719,12 +1783,13 @@ export async function translateSegmentsWithMuseSpark(params: {
       }
     }
 
+    const out: LocalizedDialogueSegment[] = [];
     chunk.forEach((cue, idx) => {
       const candidate = (translatedMap.get(idx + 1) || '').replace(/\s+/g, ' ').trim();
       const translatedText = candidate || cue.text.replace(/\s+/g, ' ').trim();
       if (!translatedText) return;
-      translatedResults.push({
-        index: translatedResults.length,
+      out.push({
+        index: startIdx + out.length,
         startSec: Number(cue.startSec.toFixed(2)),
         endSec: Number(Math.max(cue.startSec + 0.35, cue.endSec).toFixed(2)),
         speakerGender: 'neutral',
@@ -1733,6 +1798,43 @@ export async function translateSegmentsWithMuseSpark(params: {
         translatedText,
       });
     });
+    return out;
+  };
+
+  await Promise.all(
+    Array.from({ length: workerCount }, (_, workerIdx) =>
+      (async () => {
+        const assignedAccount = readyAccounts[workerIdx % Math.max(1, readyAccounts.length)];
+        while (true) {
+          const c = nextChunkCursor;
+          nextChunkCursor += 1;
+          if (c >= totalChunks) break;
+
+          const resSegs = await processSingleChunk(c, assignedAccount);
+          chunkResults[c] = resSegs;
+          completedChunks += 1;
+          if (workerCount >= 2) {
+            onProgress?.(
+              `AI Muse đang dịch song song (${completedChunks}/${totalChunks} phân đoạn · ${workerCount} tài khoản cùng chạy)...`
+            );
+          } else {
+            onProgress?.(
+              `AI Muse (${assignedAccount?.label || 'Spark'}) xong đoạn ${completedChunks}/${totalChunks}...`
+            );
+          }
+        }
+      })()
+    )
+  );
+
+  const translatedResults: LocalizedDialogueSegment[] = [];
+  for (const segs of chunkResults) {
+    for (const seg of segs) {
+      translatedResults.push({
+        ...seg,
+        index: translatedResults.length,
+      });
+    }
   }
 
   // Repair Layer 3: Gemini Teacher quality audit & auto-learn any remaining omissions/awkward phrasing

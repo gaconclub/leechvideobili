@@ -1602,6 +1602,7 @@ def admin_status(_=Depends(auth)):
         "config": {"site": CFG.site_url, "cdp_port": CFG.cdp_port,
                    "image_timeout": CFG.image_timeout,
                    "video_timeout": CFG.video_timeout,
+                   "max_concurrency": CFG.max_concurrency,
                    "host": CFG.host, "port": CFG.port,
                    "public_base": base},
     }

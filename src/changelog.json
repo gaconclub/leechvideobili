@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.59",
+    "version": "1.0.60",
     "date": "10/12/2026",
-    "title": "refactor(localization): optimize ASR, OCR, and Gemini pool performance",
+    "title": "feat(muse2api): support dynamic parallel execution and increase default concurrency",
     "changes": [
-      "refactor(localization): optimize ASR, OCR, and Gemini pool performance"
+      "feat(muse2api): support dynamic parallel execution and increase default concurrency"
     ]
   },
   {
