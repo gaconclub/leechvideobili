@@ -594,7 +594,9 @@ export async function executeWithGeminiKeyFailover<T>(
   const failedAccounts: { id: string; label: string; error: string }[] = [];
   let lastQuotaOrAuthErr: any = null;
   let lastTransientErr: any = null;
-  const max503KeyAttempts = Math.min(candidates.length, 6);
+  // 503 overload is almost always model/region-wide rather than key-specific:
+  // probe at most 2 distinct keys before bubbling up so model fallback switches immediately.
+  const max503KeyAttempts = Math.min(candidates.length, 2);
   let transient503Count = 0;
 
   for (let i = 0; i < candidates.length; i += 1) {

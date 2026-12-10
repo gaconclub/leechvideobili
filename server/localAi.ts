@@ -14,10 +14,12 @@ import {
   chatWithMuse2ApiSparkFailover,
   getMuse2ApiStatus,
 } from './muse2api';
+import { hasAnyEnabledGeminiAccount } from './geminiPool';
 import {
   buildMuseTrainedPromptBlock,
   geminiAuditAndRescueMuseTranslation,
   geminiPrepareBriefingForMuse,
+  getMuseTrainingState,
 } from './museTrainer';
 
 const DEFAULT_OLLAMA_URL = 'http://127.0.0.1:11434';
@@ -543,7 +545,7 @@ export async function transcribeAudioWithLocalWhisper(params: {
   }
 
   const outJson = path.join(params.workDir, 'local_whisper_asr.json');
-  const threads = Math.max(2, Math.min(8, Math.floor((os.cpus()?.length || 6) * 0.6)));
+  const threads = Math.max(2, Math.min(10, Math.floor((os.cpus()?.length || 6) * 0.75)));
   const whisperTimeoutMs = Math.max(
     900_000,
     Math.min(3_600_000, Math.round((params.durationSec || 120) * 6_000) + 300_000)
@@ -620,7 +622,7 @@ export async function extractHardsubWithLocalOcr(params: {
 
   const yOffsetPct = Math.max(40, Math.min(85, params.yOffsetPercent ?? 62));
   const hRatioPct = Math.max(12, Math.min(100 - yOffsetPct, params.heightPercent ?? (100 - yOffsetPct)));
-  const fps = Math.max(0.5, Math.min(3, params.fps ?? (params.durationSec > 180 ? 1.0 : 2.0)));
+  const fps = Math.max(0.5, Math.min(2.5, params.fps ?? (params.durationSec > 240 ? 0.8 : 1.0)));
 
   try {
     const yFactor = (yOffsetPct / 100).toFixed(3);
@@ -637,9 +639,9 @@ export async function extractHardsubWithLocalOcr(params: {
         '-i',
         params.videoPath,
         '-vf',
-        `fps=${fps},crop=iw:ih*${hFactor}:0:ih*${yFactor},scale='min(960,iw)':-2`,
+        `fps=${fps},crop=iw:ih*${hFactor}:0:ih*${yFactor},scale='min(640,iw)':-2`,
         '-q:v',
-        '5',
+        '6',
         path.join(framesDir, 'frame_%05d.jpg'),
       ],
       { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 180_000 }
@@ -962,14 +964,14 @@ function localTranslationNeedsRepair(
   ) {
     return true;
   }
-  // Catch truncated / over-summarized translations where Muse drops half the words/clauses
+  // Catch genuinely truncated / over-summarized translations while allowing naturally concise Vietnamese phrasing
   if (targetLanguage === 'vi') {
     const cjkCount = countCjkChars(src);
     const trWordCount = tr.split(/\s+/).filter(Boolean).length;
-    if (cjkCount >= 10 && trWordCount < Math.max(4, Math.floor(cjkCount * 0.42))) {
+    if (cjkCount >= 14 && trWordCount < Math.max(3, Math.floor(cjkCount * 0.28))) {
       return true;
     }
-    if (cjkCount === 0 && src.length >= 35 && tr.length < Math.floor(src.length * 0.35)) {
+    if (cjkCount === 0 && src.length >= 45 && tr.length < Math.floor(src.length * 0.30)) {
       return true;
     }
   }
@@ -1531,7 +1533,7 @@ export async function translateSegmentsWithMuseSpark(params: {
           .join('\n')}`
       : '';
 
-  const CHUNK_SIZE = 10;
+  const CHUNK_SIZE = 16;
   const totalChunks = Math.ceil(workingCues.length / CHUNK_SIZE);
   const translatedResults: LocalizedDialogueSegment[] = [];
 
@@ -1681,37 +1683,39 @@ export async function translateSegmentsWithMuseSpark(params: {
       }
     }
 
-    // Repair Layer 2: Single-line rescue for any stubborn line
+    // Repair Layer 2: Only run extra Muse rescue when Gemini Teacher audit is disabled/unavailable,
+    // and rescue stubborn lines in ONE batched call instead of N slow serial browser round-trips.
+    const geminiCoachWillAudit = Boolean(
+      getMuseTrainingState().geminiCoachPerVideo && hasAnyEnabledGeminiAccount()
+    );
     const stubbornIdxs = findNeedsRepair();
-    for (const idx of stubbornIdxs) {
-      const cue = chunk[idx];
+    if (stubbornIdxs.length > 0 && !geminiCoachWillAudit) {
+      const batchStubborn = stubbornIdxs.slice(0, 8).map((idx) => ({
+        id: idx + 1,
+        sec: Number(Math.max(0.5, chunk[idx].endSec - chunk[idx].startSec).toFixed(1)),
+        text: chunk[idx].text.replace(/(.)\1{5,}/g, '$1$1$1'),
+      }));
       try {
-        const singlePrompt = isVi
-          ? [
-              `Bối cảnh: ${bible.contextSummary}. Xưng hô: ${bible.pronounGuide}.`,
-              `Dịch DUY NHẤT câu sau sang 100% Tiếng Việt có dấu tự nhiên, DỊCH ĐỦ MỌI VẾ KHÔNG ĐƯỢC CẮT Ý (đọc vừa trong khoảng ${Math.max(0.5, cue.endSec - cue.startSec).toFixed(1)} giây).`,
-              `Không giải thích, không chữ Hán, không tiếng Anh. Chỉ xuất duy nhất 1 câu Tiếng Việt:`,
-              cue.text.replace(/(.)\1{5,}/g, '$1$1$1'),
-            ].join('\n')
-          : `Translate ONLY this line strictly and completely into natural ${langMeta.en}. Output ONLY the translated line:\n${cue.text.replace(/(.)\1{5,}/g, '$1$1$1')}`;
-
-        const singleRes = await chatWithMuse2ApiSparkFailover(
-          [{ role: 'user', content: singlePrompt }],
-          { timeoutSec: 45, label: `rescue-line-${idx + 1}` }
+        const rescuePrompt = isVi
+          ? `Chỉ xuất 1 JSON {"items":[{"id":...,"translated":"..."}]} dịch ĐỦ TỪNG CHỮ sang 100% Tiếng Việt có dấu (${bible.pronounGuide}):\n${JSON.stringify({ items: batchStubborn })}`
+          : `Output ONLY JSON {"items":[{"id":...,"translated":"..."}]} translating ALL lines completely into ${langMeta.en}:\n${JSON.stringify({ items: batchStubborn })}`;
+        const rescueRes = await chatWithMuse2ApiSparkFailover(
+          [{ role: 'user', content: rescuePrompt }],
+          { timeoutSec: 55, label: `rescue-batch-${c + 1}` }
         );
-        const singleText = singleRes.text
-          .replace(/^["'「『]+|["'」』]+$/g, '')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (
-          singleText &&
-          !hasLeftoverForeignScript(singleText, config.targetLanguage) &&
-          !hasUnexpectedEnglishLeak(singleText, config.targetLanguage)
-        ) {
-          translatedMap.set(idx + 1, singleText);
+        const rescueMap = parseOllamaJsonItems(rescueRes.text);
+        for (const [k, v] of rescueMap.entries()) {
+          const cleanV = v.replace(/\s+/g, ' ').trim();
+          if (
+            cleanV &&
+            !hasLeftoverForeignScript(cleanV, config.targetLanguage) &&
+            !hasUnexpectedEnglishLeak(cleanV, config.targetLanguage)
+          ) {
+            translatedMap.set(k, cleanV);
+          }
         }
       } catch {
-        // ignore stubborn line failure
+        // ignore batch rescue failure
       }
     }
 
@@ -1832,13 +1836,13 @@ async function extractLocalAudioAndOcrCues(params: {
 
   let hasSilentDialogueGap = false;
   if (audioCues.length > 0) {
-    if (audioCues[0].startSec >= 2.5) hasSilentDialogueGap = true;
+    if (audioCues[0].startSec >= 5.5) hasSilentDialogueGap = true;
     for (let i = 1; i < audioCues.length && !hasSilentDialogueGap; i += 1) {
-      if (audioCues[i].startSec - audioCues[i - 1].endSec >= 2.2) {
+      if (audioCues[i].startSec - audioCues[i - 1].endSec >= 3.8) {
         hasSilentDialogueGap = true;
       }
     }
-    if (durationSec > 0 && durationSec - audioCues[audioCues.length - 1].endSec >= 2.5) {
+    if (durationSec > 0 && durationSec - audioCues[audioCues.length - 1].endSec >= 5.5) {
       hasSilentDialogueGap = true;
     }
   }
@@ -1846,8 +1850,8 @@ async function extractLocalAudioAndOcrCues(params: {
   const shouldRunOcr =
     config.localOcrMode === 'always' ||
     (config.localOcrMode === 'auto_fallback' &&
-      (totalSpeechChars < 60 ||
-        (durationSec >= 8 && speechCoverageRatio < 0.52) ||
+      (totalSpeechChars < 45 ||
+        (durationSec >= 12 && speechCoverageRatio < 0.40) ||
         hasSilentDialogueGap));
 
   let ocrCues: RawTimedCue[] = [];

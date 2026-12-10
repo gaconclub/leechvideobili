@@ -178,13 +178,13 @@ def task_asr(
     transcribe_kwargs: dict = {
         "vad_filter": True,
         "vad_parameters": {
-            "min_silence_duration_ms": 180,
-            "speech_pad_ms": 280,
+            "min_silence_duration_ms": 200,
+            "speech_pad_ms": 240,
             "threshold": 0.28,
         },
-        "beam_size": 5,
-        "best_of": 5,
-        "temperature": [0.0, 0.2],
+        "beam_size": 2,
+        "best_of": 2,
+        "temperature": 0.0,
         "condition_on_previous_text": False,
         "repetition_penalty": 1.10,
         "no_speech_threshold": 0.68,
@@ -193,20 +193,14 @@ def task_asr(
     }
 
     if hint_language == "zh":
+        # Lock Chinese directly on first pass so noisy BGM never triggers a slow 2nd full-audio pass
+        transcribe_kwargs["language"] = "zh"
         transcribe_kwargs["initial_prompt"] = "以下是普通话视频对话，请准确转录为简体中文并加上标点。"
 
     segments_gen, info = model.transcribe(audio_input, **transcribe_kwargs)
     raw_segs = list(segments_gen)
-    detected_lang = getattr(info, "language", "") or "auto"
+    detected_lang = getattr(info, "language", "") or ("zh" if hint_language == "zh" else "auto")
     lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
-
-    # If BGM/noise caused low-confidence misdetection on a Chinese-titled video, retry locked to zh
-    if hint_language == "zh" and (detected_lang != "zh" and lang_prob < 0.65):
-        transcribe_kwargs["language"] = "zh"
-        segments_gen, info = model.transcribe(audio_input, **transcribe_kwargs)
-        raw_segs = list(segments_gen)
-        detected_lang = getattr(info, "language", "") or "zh"
-        lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
 
     segments = []
     for seg in raw_segs:
@@ -270,6 +264,40 @@ def get_image_size(img_path: str) -> tuple[int, int]:
     return 0, 0
 
 
+def _load_gray_thumb(fpath: str):
+    """Load compact grayscale thumbnail of the cropped subtitle strip for ultra-fast change detection."""
+    try:
+        import cv2
+        img = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
+        if img is not None and img.size > 0:
+            return cv2.resize(img, (240, 80), interpolation=cv2.INTER_AREA)
+    except Exception:
+        pass
+    try:
+        import numpy as np
+        from PIL import Image
+        with Image.open(fpath) as im:
+            g = im.convert("L").resize((240, 80))
+            return np.asarray(g, dtype=np.uint8)
+    except Exception:
+        pass
+    return None
+
+
+def _is_frame_visually_unchanged(prev_thumb, cur_thumb) -> bool:
+    if prev_thumb is None or cur_thumb is None:
+        return False
+    try:
+        import numpy as np
+        diff = np.abs(cur_thumb.astype(np.int16) - prev_thumb.astype(np.int16))
+        # High-contrast subtitle glyph flips change >0.4% of pixels by >=24 brightness levels
+        changed_ratio = float(np.mean(diff >= 24))
+        mean_diff = float(np.mean(diff))
+        return changed_ratio < 0.0035 and mean_diff < 2.2
+    except Exception:
+        return False
+
+
 def _run_ocr_frame(engine, fpath: str) -> list[tuple]:
     raw = engine(fpath)
     items: list[tuple] = []
@@ -324,7 +352,7 @@ def task_ocr(
     if not frame_paths:
         frame_paths = sorted(glob.glob(os.path.join(frames_dir, "*.png")))
 
-    safe_fps = max(0.2, float(fps or 2.0))
+    safe_fps = max(0.2, float(fps or 1.0))
     frame_step = 1.0 / safe_fps
 
     # Collect individual OCR boxes so we can filter out corner watermarks / edge signs
@@ -333,13 +361,29 @@ def task_ocr(
 
     raw_cues: list[dict] = []
     cached_w, cached_h = 0, 0
+    prev_thumb = None
+    prev_had_text = False
+    consecutive_skips = 0
 
     for idx, fpath in enumerate(frame_paths):
         if cached_w <= 0 or cached_h <= 0:
             cached_w, cached_h = get_image_size(fpath)
 
+        ts = round(idx * frame_step, 2)
+        cur_thumb = _load_gray_thumb(fpath)
+        # Skip heavy ONNX OCR if subtitle band pixels barely changed (re-verify at least once every 4 frames)
+        if prev_thumb is not None and consecutive_skips < 4 and _is_frame_visually_unchanged(prev_thumb, cur_thumb):
+            consecutive_skips += 1
+            if prev_had_text and raw_cues:
+                raw_cues[-1]["endSec"] = round(ts + frame_step, 2)
+            continue
+
+        consecutive_skips = 0
+        prev_thumb = cur_thumb
+
         ocr_items = _run_ocr_frame(engine, fpath)
         if not ocr_items:
+            prev_had_text = False
             continue
 
         lines = []
@@ -380,12 +424,13 @@ def task_ocr(
                     pass
 
         if not lines:
+            prev_had_text = False
             continue
 
+        prev_had_text = True
         # Sort lines top-to-bottom by box Y
         lines.sort(key=lambda it: float(it[0][0][1]) if it[0] else 0.0)
         joined_text = " ".join(it[1] for it in lines).strip()
-        ts = round(idx * frame_step, 2)
 
         if raw_cues:
             prev = raw_cues[-1]

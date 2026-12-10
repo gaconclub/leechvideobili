@@ -411,6 +411,40 @@ async function probeAudioDuration(audioPath: string): Promise<number> {
   }
 }
 
+async function getWavDurationFastSec(wavPath: string): Promise<number> {
+  try {
+    const fh = await fs.promises.open(wavPath, 'r');
+    try {
+      const buf = Buffer.alloc(128);
+      const { bytesRead } = await fh.read(buf, 0, 128, 0);
+      if (bytesRead >= 44 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WAVE') {
+        let offset = 12;
+        let byteRate = 0;
+        let dataSize = 0;
+        while (offset + 8 <= bytesRead) {
+          const id = buf.toString('ascii', offset, offset + 4);
+          const size = buf.readUInt32LE(offset + 4);
+          if (id === 'fmt ' && offset + 24 <= bytesRead) {
+            byteRate = buf.readUInt32LE(offset + 16);
+          } else if (id === 'data') {
+            dataSize = size;
+            break;
+          }
+          offset += 8 + size + (size % 2);
+        }
+        if (byteRate > 0 && dataSize > 0) {
+          return dataSize / byteRate;
+        }
+      }
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    // fallback to ffprobe
+  }
+  return probeAudioDuration(wavPath);
+}
+
 async function probeAudioStreamDecodable(filePath: string): Promise<boolean> {
   return new Promise((resolve) => {
     const proc = spawn(
@@ -556,9 +590,9 @@ async function detectChineseSubtitleRegion(
     });
 
     const result = await runGeminiWithModelFallback<any>({
-      models: ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
-      rounds: 2,
-      baseBackoffMs: 1200,
+      models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+      rounds: 1,
+      baseBackoffMs: 1000,
       distributeKeys: true,
       label: 'batch-sub-detect',
       runner: async (ai, model) => {
@@ -616,6 +650,8 @@ async function detectChineseSubtitleRegion(
   }
 }
 
+const geminiModelCooldownUntil = new Map<string, number>();
+
 async function runGeminiWithModelFallback<T>(params: {
   models: string[];
   rounds?: number;
@@ -633,12 +669,16 @@ async function runGeminiWithModelFallback<T>(params: {
   let hadTransientFailure = false;
 
   for (let round = 0; round < rounds; round += 1) {
-    const activeModels = models.filter((m) => Boolean(m) && !deadModels.has(m));
+    const now = Date.now();
+    const filteredModels = models.filter((m) => Boolean(m) && !deadModels.has(m));
+    const healthyModels = filteredModels.filter((m) => (geminiModelCooldownUntil.get(m) || 0) <= now);
+    const cooledModels = filteredModels.filter((m) => (geminiModelCooldownUntil.get(m) || 0) > now);
+    const activeModels = [...healthyModels, ...cooledModels];
     if (activeModels.length === 0) break;
 
     if (round > 0) {
       if (!hadTransientFailure) break;
-      const delayMs = Math.round(baseBackoffMs * Math.pow(1.8, round - 1) + Math.random() * 600);
+      const delayMs = Math.round(baseBackoffMs * Math.pow(1.6, round - 1) + Math.random() * 400);
       const waitSec = (delayMs / 1000).toFixed(1);
       onNotice?.(`Máy chủ AI đang quá tải (503), tự thử lại lần ${round + 1}/${rounds} sau ${waitSec}s...`);
       await new Promise((r) => setTimeout(r, delayMs));
@@ -662,6 +702,7 @@ async function runGeminiWithModelFallback<T>(params: {
             distributeKeys,
           }
         );
+        geminiModelCooldownUntil.delete(model);
         return result;
       } catch (err: any) {
         lastErr = err;
@@ -689,6 +730,7 @@ async function runGeminiWithModelFallback<T>(params: {
         }
         if (isTransient) {
           hadTransientFailure = true;
+          geminiModelCooldownUntil.set(model, Date.now() + 45_000);
         }
 
         const nextModel = orderedModels[mIdx + 1];
@@ -701,7 +743,7 @@ async function runGeminiWithModelFallback<T>(params: {
               ? `Model ${model} không khả dụng, tự động chuyển sang ${nextModel}...`
               : `Model ${model} đang quá tải (503), tự động chuyển sang ${nextModel}...`
           );
-          await new Promise((r) => setTimeout(r, 450));
+          await new Promise((r) => setTimeout(r, 300));
           continue;
         }
       }
@@ -803,9 +845,9 @@ async function repairUntranslatedSegmentsWithGemini(params: {
 
     try {
       const repaired = await runGeminiWithModelFallback<any[]>({
-        models: ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
-        rounds: 3,
-        baseBackoffMs: 1800,
+        models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+        rounds: 2,
+        baseBackoffMs: 1400,
         distributeKeys: true,
         label: 'batch-repair-translate',
         onNotice,
@@ -980,7 +1022,7 @@ async function transcribeAndTranslateChunk(params: {
 
   // Single-pass unified audio ASR + contextual translation (cuts 50% requests & 50% audio tokens!)
   let segments = await runTranslatePass(
-    ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+    ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
     '',
     true
   );
@@ -1016,7 +1058,7 @@ async function transcribeAndTranslateChunk(params: {
     if (rawTranscript.length >= 6) {
       onNotice?.('Đang đối chiếu & dịch từ bản nhận dạng lời thoại chi tiết...');
       segments = await runTranslatePass(
-        ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+        ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
         rawTranscript,
         false,
         'IMPORTANT: Translate ALL lines from the provided timestamped ASR transcript accurately.'
@@ -1663,48 +1705,39 @@ export async function applyBatchLocalizationToVideo(params: {
   const safeW = Math.max(2, Math.floor(media.width / 2) * 2);
   const safeH = Math.max(2, Math.floor(media.height / 2) * 2);
 
-  // 1. Resolve Chinese subtitle removal box — always measure per-video subtitle height automatically
+  // 1. Resolve subtitle box BEFORE transcription ONLY for Gemini/Hybrid modes;
+  // for Local/Muse modes, transcription + OCR runs FIRST so any detectedBox from OCR is reused
+  // without spawning Python + RapidOCR twice!
   let removedBox: DetectedSubtitleBox | null = null;
-  if (config.removeChineseSub && config.subRemoveMode !== 'none') {
-    const compactFallbackH = 10;
-    const detected =
-      config.aiBrainMode === 'local' || config.aiBrainMode === 'muse'
-        ? await (async () => {
-            onProgress?.(84, 'RapidOCR (Offline) đang đo vị trí & chiều cao sub trên từng video...');
-            return detectSubtitleBoxOffline({
-              videoPath: inputVideoPath,
-              durationSec: media.durationSec,
-              workDir,
-              fallbackTopPercent: config.subBandTopPercent,
-              fallbackHeightPercent: compactFallbackH,
-            });
-          })()
-        : await (async () => {
-            onProgress?.(84, 'AI đang đo vị trí & chiều cao sub trên từng video...');
-            return detectChineseSubtitleRegion(
-              inputVideoPath,
-              media.durationSec,
-              workDir,
-              config.subBandTopPercent,
-              compactFallbackH
-            );
-          })();
-
-    if (config.subRemoveMode === 'auto_detect') {
-      removedBox = detected;
-    } else if (detected.hasHardsub) {
-      // Explicit removal style (blur_band / delogo_band / black_bar): keep user's chosen style,
-      // but automatically fit cover band height & position to this video's real subtitles
-      removedBox = detected;
-    } else {
-      removedBox = {
-        hasHardsub: true,
-        xPercent: 10,
-        yPercent: config.subBandTopPercent,
-        wPercent: 80,
-        hPercent: compactFallbackH,
-      };
+  const compactFallbackH = 10;
+  const resolveExplicitSubFallback = (detected: DetectedSubtitleBox): DetectedSubtitleBox => {
+    if (config.subRemoveMode === 'auto_detect' || detected.hasHardsub) {
+      return detected;
     }
+    return {
+      hasHardsub: true,
+      xPercent: 10,
+      yPercent: config.subBandTopPercent,
+      wPercent: 80,
+      hPercent: compactFallbackH,
+    };
+  };
+
+  if (
+    config.removeChineseSub &&
+    config.subRemoveMode !== 'none' &&
+    config.aiBrainMode !== 'local' &&
+    config.aiBrainMode !== 'muse'
+  ) {
+    onProgress?.(84, 'AI đang đo vị trí & chiều cao sub trên từng video...');
+    const detected = await detectChineseSubtitleRegion(
+      inputVideoPath,
+      media.durationSec,
+      workDir,
+      config.subBandTopPercent,
+      compactFallbackH
+    );
+    removedBox = resolveExplicitSubFallback(detected);
   }
 
   // 2. Extract audio (and optional hardsub OCR) + transcribe + context-translate
@@ -1857,6 +1890,20 @@ export async function applyBatchLocalizationToVideo(params: {
     allSegments.push(...geminiSegs);
   }
 
+  // If subtitle removal is enabled and local/muse pipeline didn't already capture an OCR subtitle box,
+  // run the quick 5-frame offline detector now (skips double RapidOCR startup whenever OCR already ran!).
+  if (config.removeChineseSub && config.subRemoveMode !== 'none' && !removedBox) {
+    onProgress?.(89, 'RapidOCR (Offline) đang đo vị trí & chiều cao sub trên từng video...');
+    const detected = await detectSubtitleBoxOffline({
+      videoPath: inputVideoPath,
+      durationSec: media.durationSec,
+      workDir,
+      fallbackTopPercent: config.subBandTopPercent,
+      fallbackHeightPercent: compactFallbackH,
+    });
+    removedBox = resolveExplicitSubFallback(detected);
+  }
+
   // Ensure strict monotonic order & re-index
   allSegments.sort((a, b) => a.startSec - b.startSec);
   allSegments.forEach((seg, idx) => {
@@ -1899,7 +1946,7 @@ export async function applyBatchLocalizationToVideo(params: {
         await fs.promises.copyFile(rawWav, trimmedWav);
       });
 
-      const actualDur = await probeAudioDuration(trimmedWav);
+      const actualDur = await getWavDurationFastSec(trimmedWav);
       const availableSec = Math.max(0.45, unit.slotMaxEndSec - unit.startSec);
 
       if (actualDur > 0 && actualDur > availableSec * 1.03) {
@@ -1995,8 +2042,9 @@ export async function applyBatchLocalizationToVideo(params: {
       await runVieNeuSynthesis();
     } else {
       const healthyKeyCount = Math.max(1, getHealthyGeminiAccountCount());
-      const TTS_CONCURRENCY = healthyKeyCount >= 2 ? Math.min(3, healthyKeyCount) : 1;
-      const BATCH_PACING_MS = healthyKeyCount >= 3 ? 120 : healthyKeyCount === 2 ? 260 : 420;
+      const TTS_CONCURRENCY =
+        healthyKeyCount >= 4 ? Math.min(5, healthyKeyCount) : healthyKeyCount >= 2 ? 3 : 1;
+      const BATCH_PACING_MS = healthyKeyCount >= 4 ? 60 : healthyKeyCount >= 2 ? 140 : 280;
       const ttsDedupCache = new Map<string, string>();
       let completedTts = 0;
       let lastTtsError: any = null;
@@ -2063,7 +2111,7 @@ export async function applyBatchLocalizationToVideo(params: {
       // Skip Gemini TTS recovery rounds if ALL keys already exhausted 429 quota (avoid wasting more 429 hits!)
       if (!hitHardQuota429 && failedUnits.length > 0) {
         const recoveryPasses: { delayMs: number; models: string[] }[] = [
-          { delayMs: 2200, models: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] },
+          { delayMs: 1400, models: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] },
         ];
 
         for (let pIdx = 0; pIdx < recoveryPasses.length && failedUnits.length > 0; pIdx += 1) {
@@ -2075,32 +2123,35 @@ export async function applyBatchLocalizationToVideo(params: {
           await new Promise((r) => setTimeout(r, pass.delayMs));
 
           const stillFailed: MergedTtsUnit[] = [];
-          for (const unit of failedUnits) {
-            const rawWav = path.join(workDir, `seg_raw_${unit.index}.wav`);
-            try {
-              const ok = await synthesizeSegmentWav({
-                text: unit.text,
-                emotion: unit.emotion,
-                config,
-                outPath: rawWav,
-                modelOrder: pass.models,
-                rounds: 2,
-                distributeKeys: true,
-              });
-              if (ok && fs.existsSync(rawWav)) {
-                await timeFitAndPlaceUnit(unit, rawWav);
-              } else {
-                stillFailed.push(unit);
-              }
-            } catch (err: any) {
-              lastTtsError = err;
-              if (err?.isQuota429 || err?.status === 429 || String(err?.message || '').includes('429')) {
-                hitHardQuota429 = true;
-                stillFailed.push(...failedUnits.slice(failedUnits.indexOf(unit)));
-                break;
-              }
-              stillFailed.push(unit);
-            }
+          for (let ri = 0; ri < failedUnits.length && !hitHardQuota429; ri += TTS_CONCURRENCY) {
+            const batch = failedUnits.slice(ri, ri + TTS_CONCURRENCY);
+            await Promise.all(
+              batch.map(async (unit) => {
+                const rawWav = path.join(workDir, `seg_raw_${unit.index}.wav`);
+                try {
+                  const ok = await synthesizeSegmentWav({
+                    text: unit.text,
+                    emotion: unit.emotion,
+                    config,
+                    outPath: rawWav,
+                    modelOrder: pass.models,
+                    rounds: 1,
+                    distributeKeys: true,
+                  });
+                  if (ok && fs.existsSync(rawWav)) {
+                    await timeFitAndPlaceUnit(unit, rawWav);
+                  } else {
+                    stillFailed.push(unit);
+                  }
+                } catch (err: any) {
+                  lastTtsError = err;
+                  if (err?.isQuota429 || err?.status === 429 || String(err?.message || '').includes('429')) {
+                    hitHardQuota429 = true;
+                  }
+                  stillFailed.push(unit);
+                }
+              })
+            );
           }
           failedUnits = stillFailed;
           if (hitHardQuota429) break;
