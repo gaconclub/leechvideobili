@@ -364,7 +364,7 @@ async function runGeminiTrainerCall<T>(params: {
   rounds?: number;
 }): Promise<T> {
   const baseModels = params.models || ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
-  const rounds = Math.max(1, params.rounds ?? 2);
+  const rounds = Math.max(1, params.rounds ?? 3);
   const deadModels = new Set<string>();
   let lastErr: any = null;
   let hadTransientFailure = false;
@@ -377,7 +377,7 @@ async function runGeminiTrainerCall<T>(params: {
 
     if (round > 0) {
       if (!hadTransientFailure) break;
-      const delayMs = Math.round(1200 * Math.pow(1.65, round - 1) + Math.random() * 450);
+      const delayMs = Math.round(1000 * Math.pow(1.5, round - 1) + Math.random() * 400);
       await new Promise((r) => setTimeout(r, delayMs));
     }
     hadTransientFailure = false;
@@ -432,7 +432,7 @@ async function runGeminiTrainerCall<T>(params: {
         }
         if (isTransient) {
           hadTransientFailure = true;
-          trainerModelCooldownUntil.set(model, Date.now() + 60_000);
+          trainerModelCooldownUntil.set(model, Date.now() + 10_000);
         }
       }
     }

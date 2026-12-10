@@ -593,6 +593,9 @@ export async function executeWithGeminiKeyFailover<T>(
 
   const failedAccounts: { id: string; label: string; error: string }[] = [];
   let lastQuotaOrAuthErr: any = null;
+  let lastTransientErr: any = null;
+  const max503KeyAttempts = Math.min(candidates.length, 6);
+  let transient503Count = 0;
 
   for (let i = 0; i < candidates.length; i += 1) {
     const acc = candidates[i];
@@ -644,8 +647,23 @@ export async function executeWithGeminiKeyFailover<T>(
         }
         break;
       }
+      if (isGeminiTransientOverloadError(err)) {
+        lastTransientErr = err;
+        transient503Count += 1;
+        if (i < candidates.length - 1 && transient503Count < max503KeyAttempts) {
+          console.warn(
+            `[Gemini Pool 503 Failover] Key "${acc.label}" quá tải tạm thời (503) -> Thử ngay key tiếp theo "${candidates[i + 1].label}" (${opts?.label || 'request'})...`
+          );
+          continue;
+        }
+        throw err;
+      }
       throw err;
     }
+  }
+
+  if (lastTransientErr && failedAccounts.length === 0) {
+    throw lastTransientErr;
   }
 
   if (failedAccounts.length > 1) {
@@ -658,7 +676,7 @@ export async function executeWithGeminiKeyFailover<T>(
     throw exhaustedErr;
   }
 
-  throw lastQuotaOrAuthErr;
+  throw lastQuotaOrAuthErr || lastTransientErr;
 }
 
 export function resolveChairmanGeminiAccount(overrideChairmanId?: string): {

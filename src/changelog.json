@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.57",
+    "version": "1.0.58",
     "date": "10/12/2026",
-    "title": "feat: improve stream download validation and update training job handling",
+    "title": "fix(gemini): improve failover handling for 503 transient overload errors",
     "changes": [
-      "feat: improve stream download validation and update training job handling"
+      "fix(gemini): improve failover handling for 503 transient overload errors"
     ]
   },
   {
