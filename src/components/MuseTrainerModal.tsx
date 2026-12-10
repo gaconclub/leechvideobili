@@ -83,6 +83,19 @@ export interface MuseTrainingStateView {
   geminiAvailable: boolean;
 }
 
+export interface MuseTrainingJobView {
+  jobId: string;
+  status: 'running' | 'completed' | 'error';
+  stepLabel: string;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  targetLanguage: BatchDubLanguage;
+  focusStyle: BatchTranslationStyle;
+  session?: MuseTrainingSessionView;
+  error?: string;
+}
+
 interface MuseTrainerModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -108,6 +121,8 @@ export const MuseTrainerModal: React.FC<MuseTrainerModalProps> = ({
   onStateChanged,
 }) => {
   const [state, setState] = useState<MuseTrainingStateView | null>(null);
+  const [activeJob, setActiveJob] = useState<MuseTrainingJobView | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [loading, setLoading] = useState(false);
   const [training, setTraining] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
@@ -125,6 +140,32 @@ export const MuseTrainerModal: React.FC<MuseTrainerModalProps> = ({
   const [newGlossNote, setNewGlossNote] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
 
+  const applyJobSnapshot = (job: MuseTrainingJobView | null | undefined, nextState: MuseTrainingStateView) => {
+    if (!job) {
+      setActiveJob(null);
+      setTraining(false);
+      return;
+    }
+    setActiveJob(job);
+    if (job.status === 'running') {
+      setTraining(true);
+      setErrorMsg('');
+      setNoticeMsg(job.stepLabel || 'Gemini đang đào tạo AI Muse...');
+    } else if (job.status === 'completed') {
+      setTraining(false);
+      if (job.session) {
+        setSelectedSession(job.session);
+        setNoticeMsg(
+          `Huấn luyện hoàn tất! Điểm dịch Muse tăng từ ${job.session.scoreBefore} -> ${job.session.scoreAfter}/100 (độ đủ chữ: ${job.session.completenessBefore}% -> ${job.session.completenessAfter}%). Đã cập nhật Giáo trình v${nextState.playbookVersion}.`
+        );
+      }
+    } else if (job.status === 'error') {
+      setTraining(false);
+      setNoticeMsg('');
+      setErrorMsg(job.error || 'Quá trình huấn luyện gặp lỗi.');
+    }
+  };
+
   const loadState = async () => {
     setLoading(true);
     setErrorMsg('');
@@ -138,10 +179,17 @@ export const MuseTrainerModal: React.FC<MuseTrainerModalProps> = ({
         throw new Error(data?.error || 'Không tải được trạng thái huấn luyện Muse.');
       }
       const next = data.state as MuseTrainingStateView;
+      const job = (data.activeJob || null) as MuseTrainingJobView | null;
       setState(next);
       onStateChanged?.(next);
       if (next.trainingHistory.length > 0 && !selectedSession) {
         setSelectedSession(next.trainingHistory[0]);
+      }
+      if (job && job.status === 'running') {
+        applyJobSnapshot(job, next);
+      } else {
+        setActiveJob(job);
+        setTraining(false);
       }
     } catch (err: any) {
       setErrorMsg(formatFriendlyFetchError(err, 'Không tải được giáo trình Muse Trainer.'));
@@ -159,6 +207,48 @@ export const MuseTrainerModal: React.FC<MuseTrainerModalProps> = ({
       void loadState();
     }
   }, [isOpen, defaultStyle]);
+
+  // Poll running training job status until finished or closed
+  useEffect(() => {
+    if (!isOpen || !training) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/muse-trainer/state');
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!data?.ok || cancelled) return;
+        const nextState = data.state as MuseTrainingStateView;
+        const job = (data.activeJob || null) as MuseTrainingJobView | null;
+        setState(nextState);
+        onStateChanged?.(nextState);
+        applyJobSnapshot(job, nextState);
+      } catch {
+        // Ignore transient poll network hiccup
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 1200);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isOpen, training]);
+
+  // Elapsed timer during active training
+  useEffect(() => {
+    if (!isOpen || !training || !activeJob?.startedAt) {
+      setElapsedSec(0);
+      return;
+    }
+    const updateElapsed = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - activeJob.startedAt) / 1000)));
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, training, activeJob?.startedAt]);
 
   if (!isOpen) return null;
 
@@ -186,9 +276,7 @@ export const MuseTrainerModal: React.FC<MuseTrainerModalProps> = ({
   const handleStartTraining = async () => {
     setTraining(true);
     setErrorMsg('');
-    setNoticeMsg(
-      'Gemini Teacher đang ra đề thực chiến, chấm bài lần 1 của Muse, nâng cấp giáo trình và kiểm tra lại lần 2 (khoảng 35–60 giây)...'
-    );
+    setNoticeMsg('Đang khởi động phiên huấn luyện Gemini → AI Muse...');
     try {
       const res = await fetch('/api/muse-trainer/train', {
         method: 'POST',
@@ -204,18 +292,14 @@ export const MuseTrainerModal: React.FC<MuseTrainerModalProps> = ({
         throw new Error(data?.error || 'Quá trình huấn luyện thất bại.');
       }
       const nextState = data.state as MuseTrainingStateView;
-      const sess = data.session as MuseTrainingSessionView;
+      const job = data.job as MuseTrainingJobView;
       setState(nextState);
       onStateChanged?.(nextState);
-      setSelectedSession(sess);
-      setNoticeMsg(
-        `Huấn luyện hoàn tất! Điểm dịch Muse tăng từ ${sess.scoreBefore} -> ${sess.scoreAfter}/100 (độ đủ chữ: ${sess.completenessBefore}% -> ${sess.completenessAfter}%). Đã cập nhật Giáo trình v${nextState.playbookVersion}.`
-      );
+      applyJobSnapshot(job, nextState);
     } catch (err: any) {
+      setTraining(false);
       setNoticeMsg('');
       setErrorMsg(formatFriendlyFetchError(err, 'Gemini huấn luyện Muse gặp lỗi.'));
-    } finally {
-      setTraining(false);
     }
   };
 
@@ -483,9 +567,20 @@ export const MuseTrainerModal: React.FC<MuseTrainerModalProps> = ({
             </div>
 
             {noticeMsg && (
-              <div className="rounded-xl bg-cyan-500/10 border border-cyan-500/30 px-3.5 py-2.5 text-xs text-cyan-800 dark:text-cyan-200 flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0 mt-0.5" />
-                <span>{noticeMsg}</span>
+              <div className="rounded-xl bg-cyan-500/10 border border-cyan-500/30 px-3.5 py-2.5 text-xs text-cyan-800 dark:text-cyan-200 flex items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  {training ? (
+                    <Loader2 className="w-4 h-4 text-cyan-600 dark:text-cyan-400 animate-spin shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0 mt-0.5" />
+                  )}
+                  <span>{noticeMsg}</span>
+                </div>
+                {training && (
+                  <span className="font-mono text-[11px] font-bold text-cyan-700 dark:text-cyan-300 shrink-0">
+                    {elapsedSec}s
+                  </span>
+                )}
               </div>
             )}
             {errorMsg && (

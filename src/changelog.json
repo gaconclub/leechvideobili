@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.56",
+    "version": "1.0.57",
     "date": "10/12/2026",
-    "title": "feat(server): support video transforms and watermark filters in localization",
+    "title": "feat: improve stream download validation and update training job handling",
     "changes": [
-      "feat(server): support video transforms and watermark filters in localization"
+      "feat: improve stream download validation and update training job handling"
     ]
   },
   {
