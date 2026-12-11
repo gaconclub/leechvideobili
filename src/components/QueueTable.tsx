@@ -16,10 +16,8 @@ import {
   BATCH_DUB_LANGUAGES,
   BatchLocalizationConfig,
   CustomLogoConfig,
-  OUTPUT_FORMATS,
   OutputFormat,
   QueueVideoItem,
-  RESOLUTION_PRESETS,
   TrendingVideoItem,
   VideoTransformConfig,
   WATERMARK_PRESETS,
@@ -412,8 +410,6 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                 />
               </th>
               <th className="py-2.5 px-2.5">Video</th>
-              <th className="py-2.5 px-2 w-32">Độ phân giải</th>
-              <th className="py-2.5 px-2 w-24">Định dạng</th>
               <th className="py-2.5 px-2 w-36">Xóa logo</th>
               <th className="py-2.5 px-2 w-60 min-w-[230px]">Tiến trình</th>
               <th className="py-2.5 pl-2 pr-4 w-44 text-right">Thao tác</th>
@@ -426,13 +422,6 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                 item.status === 'queued' ||
                 item.status === 'downloading' ||
                 item.status === 'processing';
-
-              const qualityOptions = [
-                RESOLUTION_PRESETS[0],
-                ...(Array.isArray(item.availableQualities) && item.availableQualities.length > 0
-                  ? item.availableQualities
-                  : RESOLUTION_PRESETS.slice(1)),
-              ];
 
               const platformName =
                 {
@@ -509,52 +498,6 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                         </div>
                       </div>
                     </div>
-                  </td>
-
-                  {/* Resolution */}
-                  <td className="py-3 px-2 align-middle">
-                    <select
-                      disabled={isBusy}
-                      value={item.selectedQn}
-                      onChange={(e) =>
-                        onUpdateItemConfig(
-                          item.id,
-                          Number(e.target.value),
-                          item.selectedFormat,
-                          item.selectedWatermark
-                        )
-                      }
-                      className="w-full h-8 px-2 text-xs font-medium bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white disabled:opacity-50 focus:outline-none cursor-pointer"
-                    >
-                      {qualityOptions.map((q) => (
-                        <option key={q.qn} value={q.qn}>
-                          {q.label}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-
-                  {/* Format */}
-                  <td className="py-3 px-2 align-middle">
-                    <select
-                      disabled={isBusy}
-                      value={item.selectedFormat}
-                      onChange={(e) =>
-                        onUpdateItemConfig(
-                          item.id,
-                          item.selectedQn,
-                          e.target.value as OutputFormat,
-                          item.selectedWatermark
-                        )
-                      }
-                      className="w-full h-8 px-2 text-xs font-mono font-medium bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white disabled:opacity-50 focus:outline-none cursor-pointer"
-                    >
-                      {OUTPUT_FORMATS.map((fmt) => (
-                        <option key={fmt.value} value={fmt.value}>
-                          {fmt.label}
-                        </option>
-                      ))}
-                    </select>
                   </td>
 
                   {/* Watermark */}

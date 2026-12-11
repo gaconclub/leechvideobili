@@ -1101,7 +1101,7 @@ async function transcribeAndTranslateChunk(params: {
         : '',
       extraStrictHint,
       `STRICT RULES:`,
-      `1. Cover the ENTIRE clip from 0.0s to ${chunkDurationSec.toFixed(1)}s without skipping ANY sentence. Group tiny breath fragments into complete, meaningful spoken-sentence cues (roughly 2.0s to 8.0s per cue where speakers stay the same) with ACCURATE monotonic non-overlapping startSec and endSec.`,
+      `1. Transcribe & translate EVERY spoken sentence accurately with TIGHT startSec and endSec matching ONLY when the voice is actually speaking. NEVER stretch endSec across silent pauses, BGM-only gaps, or up to the next line — leave non-dialogue scenes empty between cues. Group only immediately adjacent breath fragments (<0.35s pause) of the same sentence.`,
       `2. IDIOMATIC VIETNAMESE / TARGET WORD ORDER (NO WORD-BY-WORD CALQUES): Rearrange Chinese modifiers ("的", "把/被", "对...来说", "之所以...") into crisp, everyday spoken ${langMeta.nameEn} so listeners understand immediately on first hearing. Understand full context & speaker roles (lovers anh/em, family bố/mẹ-con, friends tao/mày or tớ/cậu, workplace tôi/sếp/anh/chị, period drama ta/ngươi/huynh/muội, narrator anh ấy/cô ấy) consistently — NEVER translate "我/你" stiffly as "tôi/bạn", NEVER leak English sentences when target is Vietnamese, and NEVER leave Chinese characters untranslated.`,
       `3. CRITICAL TIMING SYNC: Keep each translatedText concise enough to be spoken comfortably within (endSec - startSec) seconds in ${langMeta.nameEn}, while smoothly connecting consecutive clauses if one sentence spans multiple cues.`,
       `4. Ignore background songs/instrumental lyrics unless spoken narration/dialogue. If there is genuinely NO speech at all, return [].`,
@@ -1242,6 +1242,7 @@ interface MergedTtsUnit {
   speakerGender: 'male' | 'female' | 'neutral';
   emotion: string;
   text: string;
+  segments: LocalizedDialogueSegment[];
 }
 
 function mergeCompactDialogueSegmentsForTts(
@@ -1255,11 +1256,14 @@ function mergeCompactDialogueSegmentsForTts(
     const clean = seg.translatedText.replace(/\s+/g, ' ').trim();
     if (!clean) continue;
     const prevGroup = rawGroups[rawGroups.length - 1];
-    if (prevGroup && prevGroup.length < 4) {
+    if (prevGroup && prevGroup.length < 3) {
       const lastSeg = prevGroup[prevGroup.length - 1];
       const firstSeg = prevGroup[0];
       const gap = seg.startSec - lastSeg.endSec;
       const combinedSpan = seg.endSec - firstSeg.startSec;
+      const prevDur = lastSeg.endSec - lastSeg.startSec;
+      const lastTrimmed = lastSeg.translatedText.trim();
+      const prevEndsSentence = /[.?!…]\s*$/.test(lastTrimmed);
       const combinedChars =
         prevGroup.reduce((sum, s) => sum + s.translatedText.trim().length, 0) + clean.length + 2;
       const compatibleSpeaker =
@@ -1267,7 +1271,15 @@ function mergeCompactDialogueSegmentsForTts(
         seg.speakerGender === 'neutral' ||
         firstSeg.speakerGender === 'neutral';
 
-      if (compatibleSpeaker && gap <= 0.42 && combinedSpan <= 10.5 && combinedChars <= 210) {
+      // Keep full independent sentences anchored to their exact video timestamps;
+      // only merge rapid incomplete clauses or micro-cues (<1.5s) to preserve natural flow.
+      if (
+        compatibleSpeaker &&
+        gap <= 0.32 &&
+        (!prevEndsSentence || prevDur < 1.5) &&
+        combinedSpan <= 7.0 &&
+        combinedChars <= 145
+      ) {
         prevGroup.push(seg);
         continue;
       }
@@ -1297,6 +1309,7 @@ function mergeCompactDialogueSegmentsForTts(
       speakerGender: grp.find((s) => s.speakerGender !== 'neutral')?.speakerGender || first.speakerGender,
       emotion: first.emotion,
       text: joinedText,
+      segments: grp,
     };
   });
 }
@@ -1601,12 +1614,17 @@ function buildAssSubtitleFile(params: {
       const totalWordWeight = Math.max(1, words.reduce((s, w) => s + Math.max(2, w.length), 0));
       let cursorSec = seg.startSec;
 
-      for (const chunkWords of chunks) {
+      for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
+        const chunkWords = chunks[cIdx];
+        const isLastChunk = cIdx === chunks.length - 1;
         for (let activeIdx = 0; activeIdx < chunkWords.length; activeIdx += 1) {
+          const isLastWordOverall = isLastChunk && activeIdx === chunkWords.length - 1;
           const wWeight = Math.max(2, chunkWords[activeIdx].length);
           const stepDur = (wWeight / totalWordWeight) * segDur;
           const stepStart = cursorSec;
-          const stepEnd = Math.min(seg.endSec, cursorSec + stepDur);
+          const stepEnd = isLastWordOverall
+            ? seg.endSec
+            : Math.min(seg.endSec, cursorSec + stepDur);
           cursorSec = stepEnd;
           if (stepEnd - stepStart < 0.03) continue;
 
@@ -2093,20 +2111,33 @@ export async function applyBatchLocalizationToVideo(params: {
   onStageProgress?.('asr_ocr', 100, `Hoàn tất nhận dạng (${allSegments.length} câu)`);
   onStageProgress?.('translate', 100, `Hoàn tất dịch (${allSegments.length} câu)`);
 
-  // Ensure strict monotonic order & re-index
+  // Ensure strict monotonic non-overlapping order & re-index
   allSegments.sort((a, b) => a.startSec - b.startSec);
   allSegments.forEach((seg, idx) => {
     seg.index = idx;
+    seg.startSec = Math.max(0, Math.min(Math.max(0, media.durationSec - 0.35), seg.startSec));
+    seg.endSec = Math.max(seg.startSec + 0.3, Math.min(media.durationSec, seg.endSec));
     if (idx > 0 && seg.startSec < allSegments[idx - 1].endSec) {
-      allSegments[idx - 1].endSec = Math.max(
-        allSegments[idx - 1].startSec + 0.3,
-        Number((seg.startSec - 0.04).toFixed(2))
-      );
+      const prev = allSegments[idx - 1];
+      if (seg.startSec - prev.startSec >= 0.35) {
+        prev.endSec = Number((seg.startSec - 0.04).toFixed(2));
+      } else {
+        prev.endSec = Number(Math.min(media.durationSec, prev.startSec + 0.3).toFixed(2));
+        seg.startSec = Number(Math.min(Math.max(0, media.durationSec - 0.25), prev.endSec + 0.04).toFixed(2));
+        seg.endSec = Math.max(seg.startSec + 0.25, Math.min(media.durationSec, seg.endSec));
+      }
     }
   });
 
   // 3. Synthesize dialogue turns and time-fit cleanly to each slot
   const placedClips: Array<{ filePath: string; startMs: number }> = [];
+  const placedTimingByUnitIndex = new Map<
+    number,
+    { startSec: number; endSec: number; durationSec: number }
+  >();
+  const ttsUnits: MergedTtsUnit[] =
+    allSegments.length > 0 ? mergeCompactDialogueSegmentsForTts(allSegments, media.durationSec) : [];
+
   if (allSegments.length > 0) {
     const timeFitAndPlaceUnit = async (
       unit: { index: number; startSec: number; endSec: number; slotMaxEndSec: number },
@@ -2123,7 +2154,7 @@ export async function applyBatchLocalizationToVideo(params: {
           '-i',
           rawWav,
           '-af',
-          'silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse',
+          'silenceremove=start_periods=1:start_silence=0.04:start_threshold=-44dB,areverse,silenceremove=start_periods=1:start_silence=0.04:start_threshold=-44dB,areverse',
           '-ar',
           '44100',
           '-ac',
@@ -2159,16 +2190,28 @@ export async function applyBatchLocalizationToVideo(params: {
           ],
           20_000
         );
+        const fittedDur =
+          (await getWavDurationFastSec(fittedWav)) || Math.min(availableSec, actualDur / speedFactor);
         placedClips.push({ filePath: fittedWav, startMs: Math.round(unit.startSec * 1000) });
+        placedTimingByUnitIndex.set(unit.index, {
+          startSec: unit.startSec,
+          endSec: Number((unit.startSec + fittedDur).toFixed(2)),
+          durationSec: fittedDur,
+        });
       } else {
+        const usedDur = actualDur > 0 ? actualDur : Math.max(0.4, unit.endSec - unit.startSec);
         placedClips.push({ filePath: trimmedWav, startMs: Math.round(unit.startSec * 1000) });
+        placedTimingByUnitIndex.set(unit.index, {
+          startSec: unit.startSec,
+          endSec: Number((unit.startSec + usedDur).toFixed(2)),
+          durationSec: usedDur,
+        });
       }
     };
 
-    const ttsUnits: MergedTtsUnit[] = mergeCompactDialogueSegmentsForTts(allSegments, media.durationSec);
     if (ttsUnits.length < allSegments.length) {
       console.log(
-        `[Batch Localization] Consolidated ${allSegments.length} dialogue cues into ${ttsUnits.length} natural TTS turns (ass subs preserved at ${allSegments.length} cues).`
+        `[Batch Localization] Consolidated ${allSegments.length} dialogue cues into ${ttsUnits.length} natural TTS turns (ass subs synced to actual placed TTS durations).`
       );
     }
 
@@ -2531,16 +2574,102 @@ export async function applyBatchLocalizationToVideo(params: {
   // Resolve final output dimensions (Original / 9:16 / 16:9 / 1:1)
   const { outW, outH } = resolveOutputDimensions(safeW, safeH, config.aspectRatio);
 
-  // 5. Build optional ASS subtitle file at final output resolution (scaled to speed if speed != 1.0)
+  // 5. Build optional ASS subtitle file synchronized 1:1 with the actual placed TTS audio timings
+  //    (and scaled by speed if speed != 1.0) so subtitles never lag or linger over silent scenes.
+  const buildDubSyncedSubtitleSegments = (): LocalizedDialogueSegment[] => {
+    if (allSegments.length === 0) return [];
+    if (placedTimingByUnitIndex.size === 0 || ttsUnits.length === 0) {
+      return allSegments;
+    }
+
+    const synced: LocalizedDialogueSegment[] = [];
+
+    for (let uIdx = 0; uIdx < ttsUnits.length; uIdx += 1) {
+      const unit = ttsUnits[uIdx];
+      const nextUnit = ttsUnits[uIdx + 1];
+      const nextFloorSec = nextUnit
+        ? Math.max(unit.startSec + 0.25, nextUnit.startSec - 0.03)
+        : media.durationSec;
+
+      const dubTiming = placedTimingByUnitIndex.get(unit.index);
+      const grp = unit.segments;
+      if (!grp || grp.length === 0) continue;
+
+      if (!dubTiming) {
+        // Fallback if a single turn missed TTS: cap runaway silent tails so subtitles never linger until next cue
+        for (let j = 0; j < grp.length; j += 1) {
+          const seg = grp[j];
+          const nextSegStart = grp[j + 1] ? grp[j + 1].startSec - 0.03 : nextFloorSec;
+          const maxReadingSec = Math.max(2.2, seg.translatedText.trim().length / 10 + 1.1);
+          const cappedEnd = Math.min(seg.endSec, nextSegStart, seg.startSec + maxReadingSec);
+          synced.push({
+            ...seg,
+            index: synced.length,
+            endSec: Number(Math.max(seg.startSec + 0.3, cappedEnd).toFixed(2)),
+          });
+        }
+        continue;
+      }
+
+      const dubStart = Math.max(0, Number(dubTiming.startSec.toFixed(2)));
+      // Trim the 0.04s trailing silence pad so subtitles vanish cleanly right as the voice stops
+      const rawDubEnd = Math.max(dubStart + 0.26, dubTiming.endSec - 0.03);
+      const dubEnd = Number(Math.min(media.durationSec, nextFloorSec, rawDubEnd).toFixed(2));
+      const safeEnd = Math.max(Number((dubStart + 0.25).toFixed(2)), dubEnd);
+
+      if (grp.length === 1) {
+        synced.push({
+          ...grp[0],
+          index: synced.length,
+          startSec: dubStart,
+          endSec: safeEnd,
+        });
+        continue;
+      }
+
+      const weights = grp.map((s) => {
+        const clean = s.translatedText.replace(/\s+/g, ' ').trim();
+        const punctWeight = (clean.match(/[,.;:!?…]/g) || []).length * 2.5;
+        return Math.max(3, clean.length + punctWeight);
+      });
+      const totalWeight = Math.max(1, weights.reduce((a, b) => a + b, 0));
+      const totalSpan = Math.max(0.25 * grp.length, safeEnd - dubStart);
+
+      let cursor = dubStart;
+      for (let j = 0; j < grp.length; j += 1) {
+        const isLast = j === grp.length - 1;
+        const rawEnd = isLast
+          ? safeEnd
+          : cursor + totalSpan * (weights[j] / totalWeight);
+        const remainingMin = (grp.length - 1 - j) * 0.22;
+        const maxAllowed = Math.max(cursor + 0.22, safeEnd - remainingMin);
+        const segEnd = isLast
+          ? safeEnd
+          : Number(Math.min(maxAllowed, Math.max(cursor + 0.22, rawEnd)).toFixed(2));
+
+        synced.push({
+          ...grp[j],
+          index: synced.length,
+          startSec: Number(cursor.toFixed(2)),
+          endSec: Math.max(Number((cursor + 0.2).toFixed(2)), segEnd),
+        });
+        cursor = segEnd;
+      }
+    }
+
+    return synced;
+  };
+
   let assPath: string | null = null;
   if (config.burnNewSubtitles && allSegments.length > 0) {
+    const syncedSegments = buildDubSyncedSubtitleSegments();
     const assSegments = hasSpeed
-      ? allSegments.map((s) => ({
+      ? syncedSegments.map((s) => ({
           ...s,
           startSec: Number((s.startSec / speed).toFixed(2)),
           endSec: Number(Math.max(s.startSec / speed + 0.25, s.endSec / speed).toFixed(2)),
         }))
-      : allSegments;
+      : syncedSegments;
     assPath = path.join(workDir, 'localized_subs.ass');
     const assContent = buildAssSubtitleFile({
       segments: assSegments,

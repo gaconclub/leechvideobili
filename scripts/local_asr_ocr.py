@@ -178,10 +178,11 @@ def task_asr(
     transcribe_kwargs: dict = {
         "vad_filter": True,
         "vad_parameters": {
-            "min_silence_duration_ms": 340,
-            "speech_pad_ms": 260,
-            "threshold": 0.28,
+            "min_silence_duration_ms": 280,
+            "speech_pad_ms": 140,
+            "threshold": 0.34,
         },
+        "word_timestamps": True,
         "beam_size": 2,
         "best_of": 2,
         "temperature": 0.0,
@@ -209,8 +210,20 @@ def task_asr(
             continue
         if _WHISPER_HALLUCINATION_RE.search(text):
             continue
-        start_sec = max(0.0, round(float(seg.start), 2))
-        end_sec = max(start_sec + 0.3, round(float(seg.end), 2))
+        raw_start = float(seg.start)
+        raw_end = float(seg.end)
+        words = [
+            w for w in (getattr(seg, "words", None) or [])
+            if getattr(w, "start", None) is not None and getattr(w, "end", None) is not None
+        ]
+        if words:
+            w_start = float(words[0].start)
+            w_end = float(words[-1].end)
+            if w_end >= w_start:
+                raw_start = max(raw_start, w_start)
+                raw_end = min(raw_end, w_end + 0.08)
+        start_sec = max(0.0, round(raw_start, 2))
+        end_sec = max(start_sec + 0.3, round(raw_end, 2))
         segments.append({
             "startSec": start_sec,
             "endSec": end_sec,
@@ -365,10 +378,10 @@ def _is_frame_visually_unchanged(prev_thumb, cur_thumb) -> bool:
     try:
         import numpy as np
         diff = np.abs(cur_thumb.astype(np.int16) - prev_thumb.astype(np.int16))
-        # High-contrast subtitle glyph flips change >0.4% of pixels by >=24 brightness levels
-        changed_ratio = float(np.mean(diff >= 24))
+        # High-contrast subtitle glyph flips change >0.15% of pixels; keep strict so short subtitles vanishing aren't skipped
+        changed_ratio = float(np.mean(diff >= 20))
         mean_diff = float(np.mean(diff))
-        return changed_ratio < 0.0035 and mean_diff < 2.2
+        return changed_ratio < 0.0014 and mean_diff < 1.2
     except Exception:
         return False
 
@@ -464,19 +477,19 @@ def task_ocr(
                 cached_w, cached_h = get_image_size(fpath)
 
         ts = round(idx * frame_step, 2)
-        # Skip heavy ONNX OCR if subtitle band pixels barely changed (re-verify at least once every 4 frames)
+        # Skip heavy ONNX OCR only when consecutive frames are virtually identical (at most 2 frames)
         if (
             not probe_only
             and prev_thumb is not None
-            and consecutive_skips < 4
+            and consecutive_skips < 2
             and _is_frame_visually_unchanged(prev_thumb, cur_thumb)
         ):
             consecutive_skips += 1
             if prev_had_text:
                 if raw_cues:
-                    raw_cues[-1]["endSec"] = round(ts + frame_step, 2)
+                    raw_cues[-1]["endSec"] = round(ts + frame_step * 0.65, 2)
                 if frame_records:
-                    frame_records[-1]["endSec"] = round(ts + frame_step, 2)
+                    frame_records[-1]["endSec"] = round(ts + frame_step * 0.65, 2)
             continue
 
         consecutive_skips = 0
@@ -546,15 +559,15 @@ def task_ocr(
 
         if raw_cues:
             prev = raw_cues[-1]
-            if (ts - prev["endSec"]) <= (frame_step * 2.2) and is_similar_subtitle(prev["text"], joined_text):
-                prev["endSec"] = round(ts + frame_step, 2)
+            if (ts - prev["endSec"]) <= (frame_step * 1.35) and is_similar_subtitle(prev["text"], joined_text):
+                prev["endSec"] = round(ts + frame_step * 0.65, 2)
                 if len(joined_text) > len(prev["text"]):
                     prev["text"] = joined_text
                 continue
 
         raw_cues.append({
             "startSec": ts,
-            "endSec": round(ts + max(0.8, frame_step * 1.5), 2),
+            "endSec": round(ts + max(0.55, frame_step * 0.75), 2),
             "text": joined_text,
         })
 

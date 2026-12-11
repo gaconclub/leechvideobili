@@ -165,13 +165,54 @@ function buildOutlineShadow(color: string, thickness: number): string {
   ].join(', ');
 }
 
-export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
-  isOpen,
+export interface BatchLocalizationEditorProps {
+  config: BatchLocalizationConfig;
+  active?: boolean;
+  liveSync?: boolean;
+  onChange: (config: BatchLocalizationConfig) => void;
+  onClose?: () => void;
+}
+
+function sanitizeBatchLocalizationConfig(
+  cfg: BatchLocalizationConfig
+): BatchLocalizationConfig {
+  const clampedPct = Number(
+    Math.max(2.5, Math.min(9.0, Number(cfg.subtitleFontSizePercent) || 5.0)).toFixed(1)
+  );
+  const derivedLegacySize: 'small' | 'medium' | 'large' =
+    clampedPct < 4.3 ? 'small' : clampedPct > 5.8 ? 'large' : 'medium';
+
+  return {
+    ...cfg,
+    subBandTopPercent: Math.max(40, Math.min(92, Math.round(cfg.subBandTopPercent))),
+    subBandHeightPercent: 10,
+    originalAudioVolume: Math.max(
+      0,
+      Math.min(0.5, Number((cfg.originalAudioVolume || 0).toFixed(2)))
+    ),
+    voiceStylePrompt: (cfg.voiceStylePrompt || '').trim(),
+    subtitleFontSize: derivedLegacySize,
+    subtitleFontSizePercent: clampedPct,
+    subtitleTextColor: (cfg.subtitleTextColor || '#FFFFFF').toUpperCase(),
+    subtitleHighlightColor: (cfg.subtitleHighlightColor || '#FFE500').toUpperCase(),
+    subtitleOutlineColor: (cfg.subtitleOutlineColor || '#000000').toUpperCase(),
+  };
+}
+
+export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = ({
   config,
-  onSave,
+  active = true,
+  liveSync = false,
+  onChange,
   onClose,
 }) => {
-  const [draft, setDraft] = useState<BatchLocalizationConfig>(config);
+  const [draft, setDraft] = useState<BatchLocalizationConfig>(() => ({
+    ...DEFAULT_BATCH_LOCALIZATION,
+    ...config,
+  }));
+  const draftRef = useRef<BatchLocalizationConfig>(draft);
+  draftRef.current = draft;
+  const loadedStatusesRef = useRef(false);
   const [isPreviewingVoice, setIsPreviewingVoice] = useState(false);
   const [isPlayingVoice, setIsPlayingVoice] = useState(false);
   const [previewError, setPreviewError] = useState('');
@@ -413,22 +454,42 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
     }
   };
 
+  const updateDraft = (
+    updater:
+      | BatchLocalizationConfig
+      | ((prev: BatchLocalizationConfig) => BatchLocalizationConfig)
+  ) => {
+    const nextRaw =
+      typeof updater === 'function' ? updater(draftRef.current) : updater;
+    draftRef.current = nextRaw;
+    setDraft(nextRaw);
+    if (liveSync) {
+      onChange(sanitizeBatchLocalizationConfig(nextRaw));
+    }
+  };
+
   useEffect(() => {
-    if (isOpen) {
+    if (active) {
       const merged = { ...DEFAULT_BATCH_LOCALIZATION, ...config };
-      setDraft(merged);
-      setPreviewError('');
-      setVieneuStatusMsg('');
-      setLocalAiNotice('');
-      setLocalAiError('');
-      void fetchVieNeuVoices();
-      void fetchLocalAiStatus(merged.localOllamaUrl, false);
-      void fetchMuseStatus();
-      void fetchMuseTrainerState();
+      if (JSON.stringify(merged) !== JSON.stringify(draftRef.current)) {
+        draftRef.current = merged;
+        setDraft(merged);
+      }
+      if (!liveSync || !loadedStatusesRef.current) {
+        loadedStatusesRef.current = true;
+        setPreviewError('');
+        setVieneuStatusMsg('');
+        setLocalAiNotice('');
+        setLocalAiError('');
+        void fetchVieNeuVoices();
+        void fetchLocalAiStatus(merged.localOllamaUrl, false);
+        void fetchMuseStatus();
+        void fetchMuseTrainerState();
+      }
     } else {
       stopPreviewAudio();
     }
-  }, [isOpen, config]);
+  }, [active, config, liveSync]);
 
   useEffect(() => {
     return () => {
@@ -436,7 +497,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
     };
   }, []);
 
-  if (!isOpen) return null;
+  if (!liveSync && !active) return null;
 
   const handlePreviewVoice = async () => {
     if (isPlayingVoice) {
@@ -502,34 +563,17 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
   };
 
   const handleReset = () => {
-    setDraft({
+    updateDraft({
       ...DEFAULT_BATCH_LOCALIZATION,
-      enabled: draft.enabled,
+      enabled: draftRef.current.enabled,
     });
     setPreviewError('');
   };
 
   const handleSave = () => {
     stopPreviewAudio();
-    const clampedPct = Number(
-      Math.max(2.5, Math.min(9.0, Number(draft.subtitleFontSizePercent) || 5.0)).toFixed(1)
-    );
-    const derivedLegacySize: 'small' | 'medium' | 'large' =
-      clampedPct < 4.3 ? 'small' : clampedPct > 5.8 ? 'large' : 'medium';
-
-    onSave({
-      ...draft,
-      subBandTopPercent: Math.max(40, Math.min(92, Math.round(draft.subBandTopPercent))),
-      subBandHeightPercent: 10,
-      originalAudioVolume: Math.max(0, Math.min(0.5, Number(draft.originalAudioVolume.toFixed(2)))),
-      voiceStylePrompt: (draft.voiceStylePrompt || '').trim(),
-      subtitleFontSize: derivedLegacySize,
-      subtitleFontSizePercent: clampedPct,
-      subtitleTextColor: draft.subtitleTextColor.toUpperCase(),
-      subtitleHighlightColor: draft.subtitleHighlightColor.toUpperCase(),
-      subtitleOutlineColor: draft.subtitleOutlineColor.toUpperCase(),
-    });
-    onClose();
+    onChange(sanitizeBatchLocalizationConfig(draftRef.current));
+    onClose?.();
   };
 
   const showBandOverlay = draft.removeChineseSub && draft.subRemoveMode !== 'none';
@@ -627,39 +671,8 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
     Math.min(18, Math.round(draft.subtitleFontSizePercent * 2.15))
   );
 
-  return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
-    >
-      <div className="glass-card-accent rounded-2xl w-full max-w-2xl max-h-[92vh] overflow-y-auto shadow-2xl p-6 space-y-5">
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="p-1.5 rounded-lg bg-emerald-500/20 text-emerald-600 dark:text-emerald-300">
-                <Languages className="w-5 h-5" />
-              </span>
-              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Xóa sub Trung, Dịch ngữ cảnh &amp; Lồng tiếng AI
-              </h2>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Tự động xóa phụ đề Trung, chuyển tỷ lệ khung hình, nhận dạng &amp; dịch đúng ngữ cảnh, lồng tiếng khớp từng câu và gắn phụ đề chuẩn phong cách đăng kênh.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              stopPreviewAudio();
-              onClose();
-            }}
-            className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-lg hover:bg-slate-100 dark:hover:bg-white/10 transition cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
+  const bodyContent = (
+    <>
 
         {/* Master Enable Toggle */}
         <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 px-4 py-3">
@@ -675,7 +688,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
             <input
               type="checkbox"
               checked={draft.enabled}
-              onChange={(e) => setDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
+              onChange={(e) => updateDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
             />
             <span className="ios-slider" />
           </label>
@@ -701,7 +714,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     <button
                       key={mode.id}
                       type="button"
-                      onClick={() => setDraft((prev) => ({ ...prev, aspectFitMode: mode.id }))}
+                      onClick={() => updateDraft((prev) => ({ ...prev, aspectFitMode: mode.id }))}
                       className={`px-2.5 py-1 font-medium transition cursor-pointer ${
                         draft.aspectFitMode === mode.id
                           ? 'bg-violet-600 text-white'
@@ -722,7 +735,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   <button
                     key={opt.value}
                     type="button"
-                    onClick={() => setDraft((prev) => ({ ...prev, aspectRatio: opt.value }))}
+                    onClick={() => updateDraft((prev) => ({ ...prev, aspectRatio: opt.value }))}
                     className={`px-3 py-2 rounded-xl border text-left transition cursor-pointer ${
                       active
                         ? 'bg-amber-500/15 border-amber-400 text-amber-700 dark:text-amber-300'
@@ -748,7 +761,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   type="checkbox"
                   checked={draft.removeChineseSub}
                   onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, removeChineseSub: e.target.checked }))
+                    updateDraft((prev) => ({ ...prev, removeChineseSub: e.target.checked }))
                   }
                   className="w-4 h-4 rounded accent-emerald-500 cursor-pointer"
                 />
@@ -756,9 +769,9 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
               </label>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+            <div className={`grid grid-cols-1 ${liveSync ? 'xl:grid-cols-12' : 'md:grid-cols-12'} gap-4 items-start`}>
               {/* Controls */}
-              <div className="md:col-span-7 space-y-3">
+              <div className={`${liveSync ? 'xl:col-span-7' : 'md:col-span-7'} space-y-3`}>
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
                     Phương pháp xóa sub Trung
@@ -767,7 +780,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     disabled={!draft.removeChineseSub}
                     value={draft.subRemoveMode}
                     onChange={(e) =>
-                      setDraft((prev) => ({
+                      updateDraft((prev) => ({
                         ...prev,
                         subRemoveMode: e.target.value as BatchSubRemoveMode,
                       }))
@@ -802,7 +815,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     disabled={!showBandOverlay}
                     value={draft.subBandTopPercent}
                     onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, subBandTopPercent: Number(e.target.value) }))
+                      updateDraft((prev) => ({ ...prev, subBandTopPercent: Number(e.target.value) }))
                     }
                     className="w-full accent-violet-500 cursor-pointer disabled:opacity-40"
                   />
@@ -819,7 +832,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
               </div>
 
               {/* Live Frame + Subtitle Preview */}
-              <div className="md:col-span-5 space-y-2">
+              <div className={`${liveSync ? 'xl:col-span-5' : 'md:col-span-5'} space-y-2`}>
                 <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
                   <span>Xem trước khung hình &amp; phụ đề</span>
                   <span className="font-mono font-semibold text-amber-600 dark:text-amber-300">
@@ -941,7 +954,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   type="button"
                   onClick={() => {
                     setLocalAiError('');
-                    setDraft((prev) => ({ ...prev, aiBrainMode: opt.id }));
+                    updateDraft((prev) => ({ ...prev, aiBrainMode: opt.id }));
                     if (opt.id !== 'gemini' && !localAiStatus) {
                       void fetchLocalAiStatus(draft.localOllamaUrl, false);
                     }
@@ -1131,7 +1144,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                       <select
                         value={selectedModel}
                         onChange={(e) =>
-                          setDraft((prev) => ({ ...prev, localOllamaModel: e.target.value }))
+                          updateDraft((prev) => ({ ...prev, localOllamaModel: e.target.value }))
                         }
                         className={`${fieldClass} cursor-pointer`}
                       >
@@ -1158,7 +1171,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     <select
                       value={draft.localWhisperModel}
                       onChange={(e) =>
-                        setDraft((prev) => ({
+                        updateDraft((prev) => ({
                           ...prev,
                           localWhisperModel: e.target.value as LocalWhisperModel,
                         }))
@@ -1178,7 +1191,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     <select
                       value={draft.localOcrMode}
                       onChange={(e) =>
-                        setDraft((prev) => ({
+                        updateDraft((prev) => ({
                           ...prev,
                           localOcrMode: e.target.value as LocalOcrMode,
                         }))
@@ -1202,7 +1215,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                         type="text"
                         value={draft.localOllamaUrl}
                         onChange={(e) =>
-                          setDraft((prev) => ({ ...prev, localOllamaUrl: e.target.value }))
+                          updateDraft((prev) => ({ ...prev, localOllamaUrl: e.target.value }))
                         }
                         placeholder="http://127.0.0.1:11434"
                         className={`${fieldClass} font-mono`}
@@ -1219,7 +1232,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        setDraft((prev) => ({
+                        updateDraft((prev) => ({
                           ...prev,
                           voiceEngine: 'vieneu',
                           targetLanguage: 'vi',
@@ -1283,7 +1296,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        setDraft((prev) => ({
+                        updateDraft((prev) => ({
                           ...prev,
                           voiceEngine: 'vieneu',
                           targetLanguage: 'vi',
@@ -1307,7 +1320,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
               <select
                 value={draft.targetLanguage}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     targetLanguage: e.target.value as BatchDubLanguage,
                   }))
@@ -1329,7 +1342,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
               <select
                 value={draft.translationStyle}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     translationStyle: e.target.value as BatchTranslationStyle,
                   }))
@@ -1370,7 +1383,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   onClick={() => {
                     stopPreviewAudio();
                     setPreviewError('');
-                    setDraft((prev) => ({
+                    updateDraft((prev) => ({
                       ...prev,
                       voiceEngine: eng.id,
                       ...(eng.id === 'vieneu' ? { targetLanguage: 'vi' as BatchDubLanguage } : {}),
@@ -1395,7 +1408,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   <span>Thư viện VieNeu-TTS chuyên dụng cho Tiếng Việt.</span>
                   <button
                     type="button"
-                    onClick={() => setDraft((prev) => ({ ...prev, targetLanguage: 'vi' }))}
+                    onClick={() => updateDraft((prev) => ({ ...prev, targetLanguage: 'vi' }))}
                     className="font-bold underline cursor-pointer"
                   >
                     Chuyển ngôn ngữ sang Tiếng Việt
@@ -1430,7 +1443,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                       <select
                         value={draft.vieneuVoiceId}
                         onChange={(e) =>
-                          setDraft((prev) => ({ ...prev, vieneuVoiceId: e.target.value }))
+                          updateDraft((prev) => ({ ...prev, vieneuVoiceId: e.target.value }))
                         }
                         className={`${fieldClass} cursor-pointer`}
                       >
@@ -1514,7 +1527,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   <select
                     value={draft.voiceName}
                     onChange={(e) =>
-                      setDraft((prev) => ({
+                      updateDraft((prev) => ({
                         ...prev,
                         voiceName: e.target.value as GeminiTtsVoiceId,
                       }))
@@ -1554,7 +1567,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   type="text"
                   value={draft.voiceStylePrompt || ''}
                   onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, voiceStylePrompt: e.target.value }))
+                    updateDraft((prev) => ({ ...prev, voiceStylePrompt: e.target.value }))
                   }
                   placeholder="VD: Giọng review phim hào hứng, nhấn nhá rõ ràng, hơi nhanh..."
                   className={fieldClass}
@@ -1573,7 +1586,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                 type="checkbox"
                 checked={draft.preserveOriginalBgm}
                 onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, preserveOriginalBgm: e.target.checked }))
+                  updateDraft((prev) => ({ ...prev, preserveOriginalBgm: e.target.checked }))
                 }
                 className="w-4 h-4 rounded accent-emerald-500 cursor-pointer"
               />
@@ -1598,7 +1611,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                 disabled={!draft.preserveOriginalBgm}
                 value={Math.round(draft.originalAudioVolume * 100)}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     originalAudioVolume: Number(e.target.value) / 100,
                   }))
@@ -1626,7 +1639,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                 type="checkbox"
                 checked={draft.burnNewSubtitles}
                 onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, burnNewSubtitles: e.target.checked }))
+                  updateDraft((prev) => ({ ...prev, burnNewSubtitles: e.target.checked }))
                 }
               />
               <span className="ios-slider" />
@@ -1646,7 +1659,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                     <button
                       key={card.id}
                       type="button"
-                      onClick={() => setDraft((prev) => ({ ...prev, subtitleStyle: card.id }))}
+                      onClick={() => updateDraft((prev) => ({ ...prev, subtitleStyle: card.id }))}
                       className={`rounded-xl overflow-hidden border text-left transition cursor-pointer ${
                         selected
                           ? 'border-amber-400 ring-1 ring-amber-400/50'
@@ -1680,7 +1693,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                 <select
                   value={draft.subtitleFontFamily}
                   onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, subtitleFontFamily: e.target.value }))
+                    updateDraft((prev) => ({ ...prev, subtitleFontFamily: e.target.value }))
                   }
                   className={`${fieldClass} cursor-pointer`}
                 >
@@ -1706,7 +1719,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                   step={0.5}
                   value={draft.subtitleFontSizePercent}
                   onChange={(e) =>
-                    setDraft((prev) => ({
+                    updateDraft((prev) => ({
                       ...prev,
                       subtitleFontSizePercent: Number(e.target.value),
                     }))
@@ -1739,7 +1752,7 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
                         type="color"
                         value={val}
                         onChange={(e) =>
-                          setDraft((prev) => ({
+                          updateDraft((prev) => ({
                             ...prev,
                             [item.key]: e.target.value.toUpperCase(),
                           }))
@@ -1758,37 +1771,105 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between pt-3 border-t border-slate-200/80 dark:border-slate-400/20">
-          <button
-            type="button"
-            onClick={handleReset}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 rounded-xl transition cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Đặt lại mặc định</span>
-          </button>
-
-          <div className="flex items-center gap-2.5">
+        {liveSync ? (
+          <div className="flex items-center justify-between pt-2 border-t border-slate-200/80 dark:border-slate-400/20">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Mọi thay đổi được tự động lưu và áp dụng ngay
+            </span>
             <button
               type="button"
-              onClick={() => {
-                stopPreviewAudio();
-                onClose();
-              }}
-              className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 rounded-xl transition cursor-pointer"
+              onClick={handleReset}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 rounded-xl transition cursor-pointer"
             >
-              Đóng
-            </button>
-            <button
-              type="button"
-              onClick={handleSave}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-slate-950 bg-gradient-to-r from-emerald-500 to-cyan-500 hover:brightness-110 rounded-xl transition cursor-pointer"
-            >
-              <Check className="w-4 h-4" />
-              <span>Lưu &amp; Áp dụng</span>
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Đặt lại mặc định</span>
             </button>
           </div>
+        ) : (
+          <div className="flex items-center justify-between pt-3 border-t border-slate-200/80 dark:border-slate-400/20">
+            <button
+              type="button"
+              onClick={handleReset}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 rounded-xl transition cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Đặt lại mặc định</span>
+            </button>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  stopPreviewAudio();
+                  onClose?.();
+                }}
+                className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 rounded-xl transition cursor-pointer"
+              >
+                Đóng
+              </button>
+              <button
+                type="button"
+                onClick={handleSave}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-slate-950 bg-gradient-to-r from-emerald-500 to-cyan-500 hover:brightness-110 rounded-xl transition cursor-pointer"
+              >
+                <Check className="w-4 h-4" />
+                <span>Lưu &amp; Áp dụng</span>
+              </button>
+            </div>
+          </div>
+        )}
+    </>
+  );
+
+  if (liveSync) {
+    return (
+      <div className="space-y-4">
+        {bodyContent}
+        <MuseTrainerModal
+          isOpen={showMuseTrainerModal}
+          onClose={() => setShowMuseTrainerModal(false)}
+          defaultLanguage={draft.targetLanguage}
+          defaultStyle={draft.translationStyle}
+          onStateChanged={(next) => setMuseTrainerState(next)}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+    >
+      <div className="glass-card-accent rounded-2xl w-full max-w-2xl max-h-[92vh] overflow-y-auto shadow-2xl p-6 space-y-5">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="p-1.5 rounded-lg bg-emerald-500/20 text-emerald-600 dark:text-emerald-300">
+                <Languages className="w-5 h-5" />
+              </span>
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Xóa sub Trung, Dịch ngữ cảnh &amp; Lồng tiếng AI
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Tự động xóa phụ đề Trung, chuyển tỷ lệ khung hình, nhận dạng &amp; dịch đúng ngữ cảnh, lồng tiếng khớp từng câu và gắn phụ đề chuẩn phong cách đăng kênh.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              stopPreviewAudio();
+              onClose?.();
+            }}
+            className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-lg hover:bg-slate-100 dark:hover:bg-white/10 transition cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
+        {bodyContent}
       </div>
 
       <MuseTrainerModal
@@ -1799,5 +1880,22 @@ export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
         onStateChanged={(next) => setMuseTrainerState(next)}
       />
     </div>
+  );
+};
+
+export const BatchLocalizationModal: React.FC<BatchLocalizationModalProps> = ({
+  isOpen,
+  config,
+  onSave,
+  onClose,
+}) => {
+  return (
+    <BatchLocalizationEditor
+      config={config}
+      active={isOpen}
+      liveSync={false}
+      onChange={onSave}
+      onClose={onClose}
+    />
   );
 };
