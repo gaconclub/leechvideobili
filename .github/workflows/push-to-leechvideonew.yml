@@ -1,0 +1,55 @@
+name: Push updates to leechvideonew
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: sync-to-leechvideonew
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'gaconclub/leechvideobili'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout leechvideobili (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Smart timestamp-first sync to gaconclub/leechvideonew
+        env:
+          TARGET_TOKEN: ${{ secrets.SYNC_TO_NEW_TOKEN }}
+        run: |
+          if [ -z "${TARGET_TOKEN}" ]; then
+            echo "::error::Chua cau hinh Repository Secret 'SYNC_TO_NEW_TOKEN' trong gaconclub/leechvideobili (Settings -> Secrets and variables -> Actions -> Repository secrets)."
+            exit 1
+          fi
+
+          SOURCE_SHA=$(git rev-parse --short HEAD)
+          TARGET_DIR="${{ runner.temp }}/target_repo"
+          rm -rf "${TARGET_DIR}"
+          git clone --branch main "https://x-access-token:${TARGET_TOKEN}@github.com/gaconclub/leechvideonew.git" "${TARGET_DIR}"
+
+          git -C "${TARGET_DIR}" config user.name "github-actions[bot]"
+          git -C "${TARGET_DIR}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Dong bo theo file cap nhat gan day nhat (tranh ghi de file cu len file moi) va hop nhat version/changelog
+          node scripts/smart-sync-repos.mjs --source . --target "${TARGET_DIR}"
+
+          # Bao ve tuyet doi .github cua leechvideonew
+          git -C "${TARGET_DIR}" checkout -- .github 2>/dev/null || true
+
+          cd "${TARGET_DIR}"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: smart-sync ${SOURCE_SHA} from gaconclub/leechvideobili"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+            echo "Da dong bo thong minh commit ${SOURCE_SHA} sang gaconclub/leechvideonew!"
+          else
+            echo "gaconclub/leechvideonew da o trang thai moi nhat hoac giu cac file moi hon."
+          fi

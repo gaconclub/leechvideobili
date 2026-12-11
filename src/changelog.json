@@ -1,5 +1,15 @@
 [
   {
+    "version": "1.0.65",
+    "date": "11/12/2026",
+    "title": "Đồng bộ tức thì leechvideonew & khớp phụ đề theo giọng lồng tiếng V1.0.65",
+    "changes": [
+      "Khôi phục workflow đẩy cập nhật tức thì sang gaconclub/leechvideonew khi có commit mới",
+      "Đồng bộ mốc phụ đề ASS 1:1 theo thời lượng âm thanh lồng tiếng thực tế, hết cảnh thoại tự ẩn phụ đề ngay",
+      "Thiết kế lại bố cục 2 cột, thanh tiến trình từng giai đoạn và bỏ cột dư thừa trong hàng đợi"
+    ]
+  },
+  {
     "version": "1.0.64",
     "date": "10/12/2026",
     "title": "Update pull-from-leechvideobili.yml",

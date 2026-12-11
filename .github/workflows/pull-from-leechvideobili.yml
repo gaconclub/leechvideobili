@@ -3,7 +3,11 @@ name: Pull latest from leechvideobili
 on:
   workflow_dispatch:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '*/15 * * * *'
+
+concurrency:
+  group: pull-from-leechvideobili
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -44,6 +48,7 @@ jobs:
           if [ -n "$(git status --porcelain)" ]; then
             git add -A
             git commit -m "chore: smart-sync latest updates from gaconclub/leechvideobili"
+            git pull --rebase origin main || true
             git push origin main
           else
             echo "Already up to date (no newer files from leechvideobili)."

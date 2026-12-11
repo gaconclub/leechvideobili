@@ -65,7 +65,7 @@ function getRepoFileTimestamps(repoDir) {
   try {
     raw = runGit(repoDir, [
       'log',
-      '-m',
+      '--diff-merges=first-parent',
       '--first-parent',
       '--no-renames',
       '-z',
@@ -73,7 +73,19 @@ function getRepoFileTimestamps(repoDir) {
       '--name-only',
     ]);
   } catch {
-    return timestamps;
+    try {
+      raw = runGit(repoDir, [
+        'log',
+        '-m',
+        '--first-parent',
+        '--no-renames',
+        '-z',
+        '--format=%x1e%ct%x1f%s%x1d',
+        '--name-only',
+      ]);
+    } catch {
+      return timestamps;
+    }
   }
 
   const records = raw.split('\x1e');
