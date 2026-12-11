@@ -496,6 +496,7 @@ function isTransientGemini503Error(err: any): boolean {
     raw.includes('overloaded') ||
     raw.includes('502') ||
     raw.includes('504') ||
+    raw.includes('deadline') ||
     raw.includes('econnreset') ||
     raw.includes('etimedout') ||
     raw.includes('timeout') ||
@@ -524,45 +525,70 @@ export function shouldFallbackGeminiModel(err: any): boolean {
 
 const geminiModelCooldownUntil = new Map<string, number>();
 
-export function markGeminiModelOverloaded(model: string, err: any, cooldownMs = 75_000): void {
+export function markGeminiModelOverloaded(model: string, err: any, cooldownMs = 90_000): void {
   if (isTransientGemini503Error(err) || isGeminiRateLimit429Error(err)) {
     geminiModelCooldownUntil.set(model, Date.now() + cooldownMs);
+  } else {
+    const raw = String(err?.message || err || '').toLowerCase();
+    if (raw.includes('404') || raw.includes('not found') || raw.includes('no longer available')) {
+      geminiModelCooldownUntil.set(model, Date.now() + 10 * 60_000);
+    }
   }
 }
 
 export function prioritizeGeminiCandidateModels(baseCandidates: string[]): string[] {
   const now = Date.now();
   const healthy: string[] = [];
-  const cooled: string[] = [];
+  const cooled: { model: string; until: number }[] = [];
   for (const m of baseCandidates) {
     const until = geminiModelCooldownUntil.get(m) || 0;
-    if (until > now) cooled.push(m);
+    if (until > now) cooled.push({ model: m, until });
     else healthy.push(m);
   }
-  if (healthy.length > 0) return [...healthy, ...cooled];
-  const liteIdx = cooled.indexOf('gemini-3.1-flash-lite');
-  if (liteIdx > 0) {
-    const copy = [...cooled];
-    const [lite] = copy.splice(liteIdx, 1);
-    return [lite, ...copy];
-  }
-  return cooled;
+  cooled.sort((a, b) => a.until - b.until);
+  if (healthy.length > 0) return [...healthy, ...cooled.map((c) => c.model)];
+  return cooled.map((c) => c.model);
 }
 
-export type StudioGeminiTextModel = 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon';
+export type StudioGeminiTextModel =
+  | 'gemini-3.5-flash'
+  | 'gemini-3.5-flash-lite'
+  | 'gemini-3.1-flash-lite'
+  | 'gemini-4-hydrogen'
+  | 'gemini-4-carbon';
+
+export function normalizeStudioGeminiModel(raw: unknown): StudioGeminiTextModel | undefined {
+  const s = String(raw || '').trim();
+  if (
+    s === 'gemini-3.5-flash' ||
+    s === 'gemini-3.5-flash-lite' ||
+    s === 'gemini-3.1-flash-lite' ||
+    s === 'gemini-4-hydrogen' ||
+    s === 'gemini-4-carbon'
+  ) {
+    return s;
+  }
+  return undefined;
+}
 
 export function resolveStudioGeminiCandidates(params: {
   geminiModel?: string;
   useProModel?: boolean;
 }): string[] {
   const picked = String(params.geminiModel || '').trim();
+  let ordered: string[];
   if (picked === 'gemini-4-carbon' || picked === 'gemini-4-argon' || params.useProModel) {
-    return ['gemini-4-carbon', 'gemini-3.1-flash-lite'];
+    ordered = ['gemini-4-carbon', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+  } else if (picked === 'gemini-3.5-flash-lite') {
+    ordered = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  } else if (picked === 'gemini-4-hydrogen') {
+    ordered = ['gemini-4-hydrogen', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+  } else if (picked === 'gemini-3.1-flash-lite') {
+    ordered = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-4-hydrogen'];
+  } else {
+    ordered = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
   }
-  if (picked === 'gemini-4-hydrogen') {
-    return ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
-  }
-  return ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+  return Array.from(new Set(ordered));
 }
 
 export async function retryWithGeminiBackoff<T>(
@@ -1015,20 +1041,25 @@ async function transcribeLocalVideoAudio(asset: StudioAssetRecord): Promise<stri
   try {
     const extractRes = await spawnPromise(
       'ffmpeg',
-      ['-y', '-i', asset.filePath, '-vn', '-t', '210', '-ar', '16000', '-ac', '1', '-b:a', '24k', tmpMp3],
+      ['-y', '-i', asset.filePath, '-vn', '-t', '180', '-ar', '16000', '-ac', '1', '-b:a', '20k', tmpMp3],
       STUDIO_ASSETS_DIR,
-      30_000
+      20_000
     );
     if (extractRes.code !== 0 || !fs.existsSync(tmpMp3)) return '';
     const mp3Buf = fs.readFileSync(tmpMp3);
-    if (mp3Buf.byteLength < 1500 || mp3Buf.byteLength > 8_000_000) return '';
+    if (mp3Buf.byteLength < 1500 || mp3Buf.byteLength > 6_000_000) return '';
 
-    const { result: res } = await executeWithGeminiKeyFailover(
-      ({ ai }) =>
-        retryWithGeminiBackoff(
-          () =>
+    const audioModels = prioritizeGeminiCandidateModels([
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash',
+      'gemini-3.5-flash',
+    ]);
+    for (const audioModel of audioModels) {
+      try {
+        const { result: res } = await executeWithGeminiKeyFailover(
+          ({ ai }) =>
             ai.models.generateContent({
-              model: 'gemini-3.5-transcribe',
+              model: audioModel,
               contents: {
                 parts: [
                   {
@@ -1040,14 +1071,19 @@ async function transcribeLocalVideoAudio(asset: StudioAssetRecord): Promise<stri
                   { text: 'Transcribe all spoken dialogue clearly, keeping original language.' },
                 ],
               },
+              config: { httpOptions: { timeout: 16_000 } },
             }),
-          [1200, 2600]
-        ),
-      { label: 'Transcribe video tham chiếu', distributeKeys: true }
-    );
-    const transcript = String(res.text || '').trim().slice(0, 2200);
-    asset.cachedTranscript = transcript;
-    return transcript;
+          { label: 'Transcribe video tham chiếu', distributeKeys: true, transientRetries: 0 }
+        );
+        const transcript = String(res.text || '').trim().slice(0, 2200);
+        asset.cachedTranscript = transcript;
+        return transcript;
+      } catch (err: any) {
+        markGeminiModelOverloaded(audioModel, err);
+        if (!shouldFallbackGeminiModel(err)) break;
+      }
+    }
+    return '';
   } catch {
     return '';
   } finally {
@@ -1067,8 +1103,12 @@ function parseDataUrlToBuffer(dataUrl: string): { buffer: Buffer; mimeType: stri
   }
 }
 
-async function gatherSourceContexts(sources: DerivativeSourceInput[]): Promise<EnrichedVideoContext[]> {
+async function gatherSourceContexts(
+  sources: DerivativeSourceInput[],
+  options?: { fastAudioCapMs?: number }
+): Promise<EnrichedVideoContext[]> {
   const limited = sources.slice(0, 8);
+  const audioCapMs = Math.max(4000, options?.fastAudioCapMs ?? 18_000);
   return Promise.all(
     limited.map(async (src, idx) => {
       // Check if source is an uploaded local video asset
@@ -1076,7 +1116,12 @@ async function gatherSourceContexts(sources: DerivativeSourceInput[]): Promise<E
         const asset = getStudioAsset(src.localAssetId);
         const kfThumb =
           src.keyframes && src.keyframes.length > 0 ? parseDataUrlToBuffer(src.keyframes[0]) : null;
-        const speechTranscript = asset ? await transcribeLocalVideoAudio(asset) : '';
+        const speechTranscript = asset
+          ? await Promise.race([
+              transcribeLocalVideoAudio(asset).catch(() => ''),
+              new Promise<string>((resolve) => setTimeout(() => resolve(''), audioCapMs)),
+            ])
+          : '';
         return {
           index: idx,
           source: src,
@@ -3515,52 +3560,126 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
   };
 }
 
-async function extractDenseVideoFrames(
-  asset: StudioAssetRecord,
-  maxFrames = 8
-): Promise<{ timestampLabel: string; mimeType: string; base64: string }[]> {
-  if (!asset.filePath || !fs.existsSync(asset.filePath)) return [];
-  if (asset.cachedKeyframes && asset.cachedKeyframes.length >= Math.min(5, maxFrames)) {
-    return asset.cachedKeyframes.slice(0, maxFrames);
-  }
-  const duration = Math.max(1, Number(asset.durationSec || 0));
-  const frameCount = Math.max(3, Math.min(maxFrames, duration <= 12 ? 5 : duration <= 35 ? 7 : maxFrames));
-  const results: { timestampLabel: string; mimeType: string; base64: string }[] = [];
+async function extractSinglePassSegmentFrames(
+  filePath: string,
+  segStart: number,
+  segEnd: number,
+  targetCount: number,
+  scaleWidth = 480
+): Promise<{ sec: number; timestampLabel: string; mimeType: string; base64: string }[]> {
+  const segDur = Math.max(0.5, segEnd - segStart);
+  const count = Math.max(2, Math.min(18, Math.round(targetCount)));
+  const fpsVal = Math.max(0.05, count / segDur);
+  const frameDir = path.join(
+    STUDIO_ASSETS_DIR,
+    `ff_frames_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`
+  );
+  fs.mkdirSync(frameDir, { recursive: true });
+  const results: { sec: number; timestampLabel: string; mimeType: string; base64: string }[] = [];
 
-  for (let i = 0; i < frameCount; i += 1) {
-    const frac = frameCount === 1 ? 0.5 : 0.06 + (0.88 * i) / (frameCount - 1);
-    const seekSec = Math.max(0.1, Math.min(Math.max(0.2, duration - 0.15), duration * frac));
-    const frameOut = path.join(
-      STUDIO_ASSETS_DIR,
-      `watch_${asset.assetId}_${Date.now()}_${i}_${crypto.randomBytes(2).toString('hex')}.jpg`
-    );
-    try {
-      const frameRes = await spawnPromise(
-        'ffmpeg',
-        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=512:-2', '-q:v', '5', frameOut],
-        STUDIO_ASSETS_DIR,
-        15_000
-      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-      if (frameRes.code === 0 && fs.existsSync(frameOut)) {
-        const jpgBuf = fs.readFileSync(frameOut);
-        if (jpgBuf.byteLength > 500) {
-          const mm = String(Math.floor(seekSec / 60)).padStart(2, '0');
-          const ss = String(Math.floor(seekSec % 60)).padStart(2, '0');
+  try {
+    const outPattern = path.join(frameDir, 'f_%03d.jpg');
+    await spawnPromise(
+      'ffmpeg',
+      [
+        '-y',
+        '-ss',
+        segStart.toFixed(2),
+        '-t',
+        segDur.toFixed(2),
+        '-i',
+        filePath,
+        '-vf',
+        `fps=${fpsVal.toFixed(4)},scale=${scaleWidth}:-2`,
+        '-frames:v',
+        String(count),
+        '-q:v',
+        '6',
+        outPattern,
+      ],
+      frameDir,
+      25_000
+    ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+
+    let files = fs.existsSync(frameDir)
+      ? fs
+          .readdirSync(frameDir)
+          .filter((f) => f.endsWith('.jpg'))
+          .sort()
+      : [];
+
+    // Fallback quick 3-frame grab if fps filter returned empty on ultra-short clips
+    if (files.length === 0) {
+      for (let i = 0; i < Math.min(3, count); i += 1) {
+        const frac = i / Math.max(1, Math.min(3, count) - 1);
+        const seekSec = Math.max(segStart, Math.min(Math.max(segStart, segEnd - 0.1), segStart + segDur * frac));
+        const fallbackOut = path.join(frameDir, `fb_${String(i + 1).padStart(3, '0')}.jpg`);
+        await spawnPromise(
+          'ffmpeg',
+          ['-y', '-ss', seekSec.toFixed(2), '-i', filePath, '-vframes', '1', '-vf', `scale=${scaleWidth}:-2`, '-q:v', '6', fallbackOut],
+          frameDir,
+          10_000
+        ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+      }
+      files = fs.existsSync(frameDir)
+        ? fs
+            .readdirSync(frameDir)
+            .filter((f) => f.endsWith('.jpg'))
+            .sort()
+        : [];
+    }
+
+    for (let i = 0; i < files.length; i += 1) {
+      const fPath = path.join(frameDir, files[i]);
+      try {
+        const jpgBuf = fs.readFileSync(fPath);
+        if (jpgBuf.byteLength > 400) {
+          const frac = files.length === 1 ? 0.5 : i / (files.length - 1);
+          const sec = Number((segStart + segDur * frac).toFixed(1));
           results.push({
-            timestampLabel: `${mm}:${ss}`,
+            sec,
+            timestampLabel: formatSecToMmSs(sec),
             mimeType: 'image/jpeg',
             base64: jpgBuf.toString('base64'),
           });
         }
-      }
-    } finally {
-      try {
-        if (fs.existsSync(frameOut)) fs.unlinkSync(frameOut);
       } catch {
-        // ignore cleanup error
+        // ignore bad frame file
       }
     }
+  } finally {
+    try {
+      fs.rmSync(frameDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
   }
+
+  return results;
+}
+
+async function extractDenseVideoFrames(
+  asset: StudioAssetRecord,
+  maxFrames = 10
+): Promise<{ timestampLabel: string; mimeType: string; base64: string }[]> {
+  if (!asset.filePath || !fs.existsSync(asset.filePath)) return [];
+  if (asset.cachedKeyframes && asset.cachedKeyframes.length >= Math.min(6, maxFrames)) {
+    return asset.cachedKeyframes.slice(0, maxFrames);
+  }
+  const duration = Math.max(1, Number(asset.durationSec || 0));
+  const frameCount = Math.max(4, Math.min(maxFrames, duration <= 12 ? 6 : duration <= 35 ? 8 : maxFrames));
+  const extracted = await extractSinglePassSegmentFrames(
+    asset.filePath,
+    0.05,
+    Math.max(0.5, duration - 0.05),
+    frameCount,
+    480
+  );
+  const results = extracted.map(({ timestampLabel, mimeType, base64 }) => ({
+    timestampLabel,
+    mimeType,
+    base64,
+  }));
   if (results.length > 0) {
     asset.cachedKeyframes = results;
   }
@@ -3571,8 +3690,8 @@ async function extractVideoSegmentAndDenseFrames(
   asset: StudioAssetRecord,
   startSec: number,
   endSec: number,
-  maxFrames = 10,
-  includeCompactClip = false
+  maxFrames = 12,
+  _includeCompactClip = false
 ): Promise<{
   frames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[];
   clipBase64?: string;
@@ -3581,92 +3700,9 @@ async function extractVideoSegmentAndDenseFrames(
   const segStart = Math.max(0, Number(startSec) || 0);
   const segEnd = Math.max(segStart + 0.5, Number(endSec) || segStart + 10);
   const segDur = Math.max(0.5, segEnd - segStart);
-  const frameCount = Math.max(3, Math.min(maxFrames, Math.ceil(segDur / 2.5) + 1));
-  const frames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[] = [];
-
-  for (let i = 0; i < frameCount; i += 1) {
-    const frac = frameCount === 1 ? 0.5 : i / (frameCount - 1);
-    const seekSec = Math.max(segStart, Math.min(Math.max(segStart, segEnd - 0.12), segStart + segDur * frac));
-    const frameOut = path.join(
-      STUDIO_ASSETS_DIR,
-      `motion_f_${asset.assetId}_${Date.now()}_${i}_${crypto.randomBytes(2).toString('hex')}.jpg`
-    );
-    try {
-      const frameRes = await spawnPromise(
-        'ffmpeg',
-        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=512:-2', '-q:v', '5', frameOut],
-        STUDIO_ASSETS_DIR,
-        15_000
-      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-      if (frameRes.code === 0 && fs.existsSync(frameOut)) {
-        const jpgBuf = fs.readFileSync(frameOut);
-        if (jpgBuf.byteLength > 500) {
-          frames.push({
-            sec: Number(seekSec.toFixed(1)),
-            timestampLabel: formatSecToMmSs(seekSec),
-            mimeType: 'image/jpeg',
-            base64: jpgBuf.toString('base64'),
-          });
-        }
-      }
-    } finally {
-      try {
-        if (fs.existsSync(frameOut)) fs.unlinkSync(frameOut);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  let clipBase64: string | undefined;
-  if (includeCompactClip) {
-    const clipOut = path.join(
-      STUDIO_ASSETS_DIR,
-      `motion_seg_${asset.assetId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.mp4`
-    );
-    try {
-      const clipRes = await spawnPromise(
-        'ffmpeg',
-        [
-          '-y',
-          '-ss',
-          segStart.toFixed(2),
-          '-t',
-          segDur.toFixed(2),
-          '-i',
-          asset.filePath,
-          '-vf',
-          'scale=480:-2,fps=5',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'veryfast',
-          '-crf',
-          '32',
-          '-an',
-          '-movflags',
-          '+faststart',
-          clipOut,
-        ],
-        STUDIO_ASSETS_DIR,
-        45_000
-      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-      if (clipRes.code === 0 && fs.existsSync(clipOut)) {
-        const stat = fs.statSync(clipOut);
-        if (stat.size > 1024 && stat.size <= 3.5 * 1024 * 1024) {
-          clipBase64 = fs.readFileSync(clipOut).toString('base64');
-        }
-      }
-    } finally {
-      try {
-        if (fs.existsSync(clipOut)) fs.unlinkSync(clipOut);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  return { frames, clipBase64 };
+  const frameCount = Math.max(4, Math.min(maxFrames, Math.ceil(segDur / 2.2) + 1));
+  const frames = await extractSinglePassSegmentFrames(asset.filePath, segStart, segEnd, frameCount, 480);
+  return { frames };
 }
 
 async function extractLocalTranscriptForReferenceAsset(asset: StudioAssetRecord): Promise<string> {
@@ -3735,6 +3771,7 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
   provider: AiProviderId;
   geminiModel?: StudioGeminiTextModel;
   useProModel?: boolean;
+  onProgress?: (progress: number, stepLabel: string) => void;
 }): Promise<{
   detailedPrompt: string;
   suggestedSetting?: string;
@@ -3744,7 +3781,7 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
   usedProvider: AiProviderId;
   usedModel: string;
 }> {
-  const { contexts, outputLang, styleMeta, characterSummary, provider, geminiModel, useProModel } = params;
+  const { contexts, outputLang, styleMeta, characterSummary, provider, geminiModel, useProModel, onProgress } = params;
   const lockedCharacterRefs = Array.isArray(params.characterRefsMeta) ? params.characterRefsMeta : [];
   const allowFreeCostumeChange = params.allowFreeCostumeChange === true;
   const hasLockedLibraryChars = lockedCharacterRefs.length > 0 || Boolean(characterSummary?.trim());
@@ -3788,8 +3825,8 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
 
   const chunkPlans: MotionChunkPlan[] = [];
   let runningOffset = 0;
-  const CHUNK_LEN_SEC = 45;
-  const MAX_CHUNKS = 10; // Covers up to 7.5 full minutes with 50% fewer API calls
+  // Single pass for clips <= 65s (iCast-style instant director pass); 55s chunks for longer videos
+  const MAX_CHUNKS = 8;
 
   for (let i = 0; i < contexts.length && chunkPlans.length < MAX_CHUNKS; i += 1) {
     const ctx = contexts[i];
@@ -3797,9 +3834,10 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
     const title = src.translatedTitle || src.title;
     const asset = src.localAssetId ? getStudioAsset(src.localAssetId) : null;
     const vidDur = Math.max(4, Math.round(Number(asset?.durationSec || src.duration || 20)));
+    const chunkWindowSec = vidDur <= 65 ? 65 : 55;
 
     if (asset?.filePath && fs.existsSync(asset.filePath)) {
-      const numChunks = Math.max(1, Math.min(MAX_CHUNKS - chunkPlans.length, Math.ceil(vidDur / CHUNK_LEN_SEC)));
+      const numChunks = Math.max(1, Math.min(MAX_CHUNKS - chunkPlans.length, Math.ceil(vidDur / chunkWindowSec)));
       const exactStep = vidDur / numChunks;
       for (let c = 0; c < numChunks; c += 1) {
         const sSec = Number((c * exactStep).toFixed(1));
@@ -3876,41 +3914,59 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
   const mergedSignatures = new Set<string>();
   let overallSettingSummary = '';
   let previousEndState = 'Khởi đầu video tham chiếu';
-  let usedModel = 'gemini-3.1-flash-lite';
+  let usedModel: string = geminiModel || 'gemini-3.5-flash';
 
-  for (let chunkIdx = 0; chunkIdx < chunkPlans.length; chunkIdx += 1) {
+  onProgress?.(22, `Đang trích xuất khung hình (${chunkPlans.length} đoạn)...`);
+
+  // Pre-extract all chunk frames in single-pass FFmpeg (max concurrency 2) so AI calls never wait on FFmpeg
+  const preExtractedFrames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[][] = new Array(
+    chunkPlans.length
+  );
+  for (let i = 0; i < chunkPlans.length; i += 2) {
+    await Promise.all(
+      chunkPlans.slice(i, i + 2).map(async (plan, localOffset) => {
+        const idx = i + localOffset;
+        const absStart = Math.round(plan.globalOffsetSec + plan.startSec);
+        const absEnd = Math.max(absStart + 1, Math.round(plan.globalOffsetSec + plan.endSec));
+        if (plan.asset) {
+          const maxF = chunkPlans.length === 1 ? 14 : 11;
+          const extracted = await extractVideoSegmentAndDenseFrames(
+            plan.asset,
+            plan.startSec,
+            plan.endSec,
+            maxF,
+            false
+          );
+          preExtractedFrames[idx] = extracted.frames.map((f) => ({
+            ...f,
+            sec: Number((plan.globalOffsetSec + f.sec).toFixed(1)),
+            timestampLabel: formatSecToMmSs(plan.globalOffsetSec + f.sec),
+          }));
+        } else {
+          preExtractedFrames[idx] = plan.fallbackImages.map((img, fi) => ({
+            sec: Number(
+              (absStart + ((absEnd - absStart) * fi) / Math.max(1, plan.fallbackImages.length - 1)).toFixed(1)
+            ),
+            ...img,
+          }));
+        }
+      })
+    );
+  }
+
+  const analyzeSingleChunk = async (
+    chunkIdx: number,
+    charSnapshot: ReferenceMotionCharacter[],
+    prevStateHint: string
+  ): Promise<{ parsedChunk: any; modelLabel: string; absStart: number; absEnd: number; chunkRangeLabel: string }> => {
     const plan = chunkPlans[chunkIdx];
     const absStart = Math.round(plan.globalOffsetSec + plan.startSec);
     const absEnd = Math.max(absStart + 1, Math.round(plan.globalOffsetSec + plan.endSec));
     const chunkRangeLabel = `${formatSecToMmSs(absStart)} - ${formatSecToMmSs(absEnd)}`;
-    const expectedSubScenes = Math.max(2, Math.min(6, Math.round((absEnd - absStart) / 5)));
+    const expectedSubScenes = Math.max(2, Math.min(5, Math.round((absEnd - absStart) / 6)));
+    const chunkFrames = preExtractedFrames[chunkIdx] || [];
 
-    let chunkFrames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[] = [];
-    let chunkClipBase64: string | undefined;
-
-    if (plan.asset) {
-      const attachCompactClip = provider === 'gemini' && (plan.asset.durationSec || 0) <= 50;
-      const extracted = await extractVideoSegmentAndDenseFrames(
-        plan.asset,
-        plan.startSec,
-        plan.endSec,
-        8,
-        attachCompactClip
-      );
-      chunkFrames = extracted.frames.map((f) => ({
-        ...f,
-        sec: Number((plan.globalOffsetSec + f.sec).toFixed(1)),
-        timestampLabel: formatSecToMmSs(plan.globalOffsetSec + f.sec),
-      }));
-      chunkClipBase64 = extracted.clipBase64;
-    } else {
-      chunkFrames = plan.fallbackImages.map((img, i) => ({
-        sec: Number((absStart + ((absEnd - absStart) * i) / Math.max(1, plan.fallbackImages.length - 1)).toFixed(1)),
-        ...img,
-      }));
-    }
-
-    const existingCharRegistry = Array.from(mergedCharactersMap.values())
+    const existingCharRegistry = charSnapshot
       .map((c) =>
         enforceLibraryWardrobeLock
           ? `- ${c.charId}: ${c.name} (${c.role}) — Khóa 100% ngoại hình & trang phục gốc từ thư viện tham chiếu`
@@ -3928,77 +3984,69 @@ ${lockedLibraryRoster || `- Danh sách nhân vật tham chiếu đã khóa: ${ch
 - Trường "recreationPrompt": CHỈ mô tả chuyển động, hành động, tư thế, biểu cảm, tương tác, camera và bối cảnh — KHÔNG viết bất kỳ mô tả trang phục/quần áo nào của người trong video gốc để ưu tiên 100% trang phục gốc của nhân vật trong thư viện tham chiếu.`
       : '';
 
-    const chunkPrompt = `Bạn là Chuyên gia Phân tích Chuyển động Điện ảnh & Tái hiện Bối cảnh AI (Motion & Scene Continuity Analyst).
-CHẾ ĐỘ: PHƯƠNG THỨC 2 — XEM VÀ SAO CHÉP CHUYỂN ĐỘNG, BỐI CẢNH THEO TRÌNH TỰ THỜI GIAN.
+    const chunkPrompt = `Bạn là Đạo diễn Phân tích Chuyển động & Bối cảnh AI (AI Director — Motion & Scene Analyst).
+CHẾ ĐỘ: XEM VÀ SAO CHÉP CHUYỂN ĐỘNG, BỐI CẢNH THEO TRÌNH TỰ THỜI GIAN.
 
 ĐOẠN VIDEO ĐANG PHÂN TÍCH: Đoạn ${chunkIdx + 1}/${chunkPlans.length} — "${plan.videoTitle}"
-KHUNG THỜI GIAN TUYỆT ĐỐI CỦA ĐOẠN NÀY: ${chunkRangeLabel} (${absStart}s đến ${absEnd}s / Tổng video ${totalDurationSec}s)
+KHUNG THỜI GIAN TUYỆT ĐỐI: ${chunkRangeLabel} (${absStart}s đến ${absEnd}s / Tổng ${totalDurationSec}s)
 - Ngôn ngữ đầu ra: ${OUTPUT_LANG_LABELS[outputLang]}
 - Phong cách định hướng: ${styleMeta.labelVi} (${styleMeta.visualToneVi})
-${!enforceLibraryWardrobeLock && characterSummary?.trim() ? `- Lưu ý nhân vật tham chiếu của người dùng (dùng làm tham khảo vai trò): ${characterSummary.trim()}` : ''}${libraryWardrobeLockDirective}
+${!enforceLibraryWardrobeLock && characterSummary?.trim() ? `- Tham khảo nhân vật người dùng: ${characterSummary.trim()}` : ''}${libraryWardrobeLockDirective}
 ${
   existingCharRegistry
-    ? `\nDANH SÁCH NHÂN VẬT ĐÃ ĐỊNH DANH TỪ ĐOẠN TRƯỚC (BẮT BUỘC DÙNG LẠI ĐÚNG MÃ CHAR_x, KHÔNG ĐỔI TÊN/NHẦM LẪN NHÂN VẬT):\n${existingCharRegistry}`
-    : `\nĐỊNH DANH NHÂN VẬT: Gán mã cố định CHAR_1, CHAR_2, CHAR_3... cho từng nhân vật xuất hiện để theo dõi xuyên suốt nhiều phân cảnh mà không bị nhầm lẫn.`
+    ? `\nNHÂN VẬT ĐÃ ĐỊNH DANH (BẮT BUỘC GIỮ ĐÚNG MÃ CHAR_x):\n${existingCharRegistry}`
+    : `\nĐỊNH DANH NHÂN VẬT: Gán mã cố định CHAR_1, CHAR_2, CHAR_3... xuyên suốt toàn bộ video.`
 }
-${chunkIdx > 0 ? `- TRẠNG THÁI CUỐI ĐOẠN TRƯỚC CẦN NỐI TIẾP LIỀN MẠCH: ${previousEndState}` : ''}
+${chunkIdx > 0 && prevStateHint ? `- TRẠNG THÁI NỐI TIẾP: ${prevStateHint}` : ''}
 
 TƯ LIỆU BỔ SUNG:
 ${dossierLines.join('\n\n')}
-${localAudioOcrCues ? `\nDỮ LIỆU ÂM THANH & CHỮ CỨNG CỤC BỘ:\n${localAudioOcrCues}` : ''}
+${localAudioOcrCues ? `\nDỮ LIỆU ÂM THANH & CHỮ CỨNG:\n${localAudioOcrCues}` : ''}
 
-NHIỆM VỤ BẮT BUỘC CHO ĐOẠN [${chunkRangeLabel}]:
-Chia đoạn [${absStart}s -> ${absEnd}s] thành khoảng ${expectedSubScenes} phân cảnh nhỏ liên tiếp bao phủ 100% thời lượng từ ${absStart}s đến ${absEnd}s (KHÔNG bỏ trống giây nào).
-Với MỖI phân cảnh nhỏ, BẮT BUỘC phân tích đầy đủ 7 hạng mục:
-1. Vị trí và chuyển động của từng nhân vật (gắn đúng mã CHAR_x, vị trí trái/giữa/phải/tiền cảnh/hậu cảnh, quỹ đạo di chuyển).
-2. Hành động cụ thể, cử chỉ tay/chân/đầu, tư thế cơ thể và biểu cảm khuôn mặt của từng nhân vật${enforceLibraryWardrobeLock ? ' (KHÔNG mô tả quần áo/ngoại hình người trong video gốc)' : ''}.
-3. Hướng di chuyển, tốc độ (chậm/trung bình/nhanh/đột ngột) và mốc thời điểm bắt đầu/kết thúc hành động trong cảnh.
-4. Sự tương tác cụ thể giữa các nhân vật với nhau và giữa nhân vật với đồ vật/đạo cụ.
-5. Chuyển động camera: lia (pan), xoay (tilt/orbit), zoom (in/out), tracking, góc quay (toàn cảnh/trung cảnh/cận cảnh/góc thấp/góc cao).
-6. Bối cảnh, vị trí đồ vật/đạo cụ cố định, ánh sáng và sự thay đổi môi trường.
-7. Sự liên tục của hành động từ phân cảnh trước ("continuityFromPrev") đến trạng thái cuối ("endStateForNext"), và viết "recreationPrompt" tái hiện chính xác toàn bộ chuyển động & bối cảnh của phân cảnh này theo đúng trình tự gốc${enforceLibraryWardrobeLock ? ' (KHÔNG chèn mô tả trang phục/ngoại hình nhân vật video gốc; giữ nguyên trang phục gốc của nhân vật tham chiếu từ thư viện)' : ''}.
+NHIỆM VỤ [${chunkRangeLabel}]:
+Chia đoạn [${absStart}s -> ${absEnd}s] thành ${expectedSubScenes} phân cảnh liên tiếp bao phủ 100% thời lượng. Mỗi phân cảnh mô tả súc tích nhưng chính xác 7 yếu tố:
+1) Vị trí/quỹ đạo từng CHAR_x; 2) Hành động, cử chỉ tay/chân, tư thế, biểu cảm; 3) Hướng/tốc độ & mốc giây; 4) Tương tác giữa nhân vật & đồ vật; 5) Góc máy & chuyển động camera (pan/tilt/zoom/tracking); 6) Bối cảnh, bố cục đồ vật & ánh sáng; 7) "continuityFromPrev", "endStateForNext" và "recreationPrompt" tái hiện chuẩn chuyển động + bối cảnh${enforceLibraryWardrobeLock ? ' (KHÔNG mô tả quần áo video gốc)' : ''}.
 
-TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không giải thích thừa):
+TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (ngắn gọn, súc tích, không markdown):
 {
-  "overallSettingSummary": "Tóm tắt ngắn gọn bối cảnh & ánh sáng chủ đạo",
+  "overallSettingSummary": "Tóm tắt ngắn bối cảnh & ánh sáng chủ đạo",
   "characters": [
     {
       "charId": "CHAR_1",
-      "name": "${enforceLibraryWardrobeLock && lockedCharacterRefs[0]?.name ? lockedCharacterRefs[0].name : 'Tên/vai nhân vật ngắn gọn'}",
-      "role": "Vai trò trong video",
-      "appearanceCue": "${enforceLibraryWardrobeLock ? 'Khóa 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu từ thư viện' : 'Dấu hiệu nhận diện để phân biệt rõ với các nhân vật khác'}"
+      "name": "${enforceLibraryWardrobeLock && lockedCharacterRefs[0]?.name ? lockedCharacterRefs[0].name : 'Tên/vai nhân vật'}",
+      "role": "Vai trò",
+      "appearanceCue": "${enforceLibraryWardrobeLock ? 'Khóa 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu từ thư viện' : 'Dấu hiệu nhận diện ngắn gọn'}"
     }
   ],
-  "signatureMovements": [
-    "Mô tả ngắn 1 chuyển động đặc trưng quan trọng nhất trong đoạn này${enforceLibraryWardrobeLock ? ' (không mô tả quần áo video gốc)' : ''}"
-  ],
+  "signatureMovements": ["Chuyển động đặc trưng nổi bật${enforceLibraryWardrobeLock ? ' (không mô tả quần áo video gốc)' : ''}"],
   "scenes": [
     {
       "startSec": ${absStart},
       "endSec": ${Math.min(absEnd, absStart + Math.max(2, Math.round((absEnd - absStart) / expectedSubScenes)))},
-      "setting": "Mô tả chi tiết không gian, địa điểm",
-      "propsAndLayout": "Vị trí các đồ vật, đạo cụ chính trong khung hình",
-      "lightingAndEnvChange": "Ánh sáng, màu sắc và biến đổi môi trường",
-      "cameraMovement": "Góc quay + chuyển động camera chi tiết (lia/xoay/zoom/tracking)",
+      "setting": "Không gian & địa điểm",
+      "propsAndLayout": "Đồ vật & bố trí chính",
+      "lightingAndEnvChange": "Ánh sáng & màu sắc",
+      "cameraMovement": "Góc quay + chuyển động camera",
       "characterActions": [
         {
           "charId": "CHAR_1",
           "characterName": "${enforceLibraryWardrobeLock && lockedCharacterRefs[0]?.name ? lockedCharacterRefs[0].name : 'Tên/vai nhân vật'}",
-          "positionAndTrajectory": "Vị trí ban đầu và quỹ đạo di chuyển trong khung hình",
-          "actionGesturePosture": "Hành động cụ thể, cử chỉ tay chân, tư thế cơ thể${enforceLibraryWardrobeLock ? ' (không mô tả quần áo video gốc)' : ''}",
-          "expression": "Biểu cảm khuôn mặt và ánh mắt",
-          "directionSpeedTiming": "Hướng di chuyển, tốc độ và thời điểm bắt đầu/kết thúc",
-          "interactions": "Tương tác với nhân vật khác hoặc đồ vật"
+          "positionAndTrajectory": "Vị trí & quỹ đạo di chuyển",
+          "actionGesturePosture": "Hành động, cử chỉ, tư thế${enforceLibraryWardrobeLock ? ' (không mô tả quần áo)' : ''}",
+          "expression": "Biểu cảm",
+          "directionSpeedTiming": "Hướng, tốc độ & mốc thời gian",
+          "interactions": "Tương tác nhân vật / đạo cụ"
         }
       ],
-      "continuityFromPrev": "Nối tiếp mượt mà từ hành động/vị trí cuối phân cảnh trước",
-      "endStateForNext": "Tư thế, vị trí nhân vật & góc máy tại giây cuối phân cảnh này",
-      "recreationPrompt": "Prompt chi tiết tái hiện chuẩn xác 100% chuyển động, cử chỉ, tương tác, camera và bối cảnh của phân cảnh này${enforceLibraryWardrobeLock ? ' (chỉ gọi tên nhân vật thư viện đã khóa, TUYỆT ĐỐI KHÔNG mô tả quần áo/ngoại hình nhân vật trong video gốc)' : ''}"
+      "continuityFromPrev": "Nối tiếp từ cảnh trước",
+      "endStateForNext": "Trạng thái cuối cảnh",
+      "recreationPrompt": "Prompt tái hiện chính xác chuyển động, camera & bối cảnh${enforceLibraryWardrobeLock ? ' (không mô tả quần áo video gốc)' : ''}"
     }
   ]
 }`;
 
     let parsedChunk: any = {};
+    let modelLabel = usedModel;
     const openAiChunkUrls = chunkFrames.slice(0, 8).map((f) => `data:${f.mimeType};base64,${f.base64}`);
 
     if (provider === 'local_offline') {
@@ -4012,7 +4060,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
         imagesBase64: chunkFrames.slice(0, 6).map((f) => f.base64),
         timeoutMs: 240_000,
       });
-      usedModel = `Ollama (${localRes.model})`;
+      modelLabel = `Ollama (${localRes.model})`;
       parsedChunk = parseAiBlueprintJsonSafe(localRes.text);
     } else if (provider === 'muse2api') {
       const st = await getMuse2ApiStatus();
@@ -4021,7 +4069,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
           st.error || 'Muse2API chưa sẵn sàng hoặc chưa có tài khoản muse.ai hợp lệ.'
         );
       }
-      usedModel = 'muse-spark (Muse2API)';
+      modelLabel = 'muse-spark (Muse2API)';
       const raw = await chatWithMuse2ApiSpark([
         {
           role: 'system',
@@ -4039,14 +4087,14 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
         temperature: 0.25,
         timeoutMs: 85_000,
       });
-      usedModel = xcRes.model;
+      modelLabel = xcRes.model;
       parsedChunk = parseAiBlueprintJsonSafe(xcRes.text);
     } else if (provider === 'openai' || provider === 'meta' || provider === 'alibaba') {
       const cfg = resolveOpenAiCompatibleConfig(provider);
       if (!cfg.apiKey) {
         throw new Error(`Chưa cấu hình ${cfg.envName} trong Settings > Secrets hoặc tệp .env.`);
       }
-      usedModel = cfg.model;
+      modelLabel = cfg.model;
       const contentPayload: any =
         openAiChunkUrls.length > 0
           ? [
@@ -4087,44 +4135,34 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
         resolveStudioGeminiCandidates({ geminiModel, useProModel })
       );
 
-      const nativeChunkParts: any[] = [];
-      const frameOnlyChunkParts: any[] = [];
-      if (chunkClipBase64) {
-        nativeChunkParts.push({
-          text: `[Đoạn video đầy đủ ${chunkIdx + 1}/${chunkPlans.length}: mốc ${chunkRangeLabel}]`,
-        });
-        nativeChunkParts.push({
-          inlineData: { mimeType: 'video/mp4', data: chunkClipBase64 },
-        });
-      }
+      const frameChunkParts: any[] = [];
       for (const f of chunkFrames) {
-        const lbl = { text: `[Khung hình tại mốc ${f.timestampLabel}]` };
-        const img = { inlineData: { mimeType: f.mimeType, data: f.base64 } };
-        frameOnlyChunkParts.push(lbl, img);
-        if (!chunkClipBase64) nativeChunkParts.push(lbl, img);
+        frameChunkParts.push({ text: `[Khung hình tại mốc ${f.timestampLabel}]` });
+        frameChunkParts.push({ inlineData: { mimeType: f.mimeType, data: f.base64 } });
       }
 
       let lastErr: any;
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
         const candidateModel = candidateModels[mIdx];
         const isLastCandidate = mIdx === candidateModels.length - 1;
-        const timeoutMs = chunkClipBase64 ? 85_000 : isLastCandidate ? 55_000 : 35_000;
-        const callChunk = async (mediaParts: any[]) => {
-          const { result } = await executeWithGeminiKeyFailover(
+        const timeoutMs = isLastCandidate ? 52_000 : 38_000;
+
+        try {
+          const { result: response } = await executeWithGeminiKeyFailover(
             ({ ai }) =>
               retryWithGeminiBackoff(
                 () =>
                   ai.models.generateContent({
                     model: candidateModel,
-                    contents: { parts: [...mediaParts, { text: chunkPrompt }] },
+                    contents: { parts: [...frameChunkParts, { text: chunkPrompt }] },
                     config: {
                       httpOptions: { timeout: timeoutMs },
-                      maxOutputTokens: 8192,
+                      maxOutputTokens: 6144,
                       ...(candidateModel.startsWith('gemini-4-')
                         ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                         : {}),
                       systemInstruction:
-                        'Phân tích chính xác từng giây chuyển động nhân vật, cử chỉ, tư thế, tương tác, chuyển động camera và bối cảnh trong đoạn video; trả về JSON thuần túy đúng cấu trúc.',
+                        'Phân tích chính xác chuyển động nhân vật, cử chỉ, tư thế, tương tác, chuyển động camera và bối cảnh theo từng mốc thời gian; trả về JSON thuần túy đúng cấu trúc.',
                       responseMimeType: 'application/json',
                     },
                   }),
@@ -4133,24 +4171,11 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
             {
               label: `Phân tích chuyển động đoạn ${chunkIdx + 1}/${chunkPlans.length}`,
               distributeKeys: true,
+              transientRetries: 0,
             }
           );
-          return result;
-        };
-
-        try {
-          let response;
-          try {
-            response = await callChunk(nativeChunkParts.length > 0 ? nativeChunkParts : frameOnlyChunkParts);
-          } catch (nativeErr: any) {
-            if (chunkClipBase64 && frameOnlyChunkParts.length > 0) {
-              response = await callChunk(frameOnlyChunkParts);
-            } else {
-              throw nativeErr;
-            }
-          }
           parsedChunk = parseAiBlueprintJsonSafe(response.text || '{}');
-          usedModel = `${candidateModel} (Motion ${chunkPlans.length} đoạn)`;
+          modelLabel = `${candidateModel} (${chunkFrames.length} frames · ${chunkPlans.length} đoạn)`;
           lastErr = null;
           break;
         } catch (err: any) {
@@ -4164,6 +4189,88 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
       }
       if (lastErr) throw lastErr;
     }
+
+    return { parsedChunk, modelLabel, absStart, absEnd, chunkRangeLabel };
+  };
+
+  const chunkResults: { parsedChunk: any; modelLabel: string; absStart: number; absEnd: number; chunkRangeLabel: string }[] =
+    new Array(chunkPlans.length);
+
+  try {
+    // 1. Always analyze chunk 0 first to anchor CHAR_1/CHAR_2 identity and overall setting
+    onProgress?.(
+      36,
+      chunkPlans.length === 1
+        ? 'Đạo diễn AI đang đọc toàn bộ chuyển động & bối cảnh...'
+        : `Đang phân tích đoạn 1/${chunkPlans.length} để định danh nhân vật...`
+    );
+    chunkResults[0] = await analyzeSingleChunk(0, [], previousEndState);
+    usedModel = chunkResults[0].modelLabel;
+
+    // Harvest initial characters & setting before launching remaining chunks in parallel
+    const firstChunk = chunkResults[0].parsedChunk;
+    if (String(firstChunk?.overallSettingSummary || '').trim()) {
+      overallSettingSummary = String(firstChunk.overallSettingSummary).trim();
+    }
+    const anchorChars: ReferenceMotionCharacter[] = [];
+    const firstRawChars: any[] = Array.isArray(firstChunk?.characters) ? firstChunk.characters : [];
+    firstRawChars.forEach((ch, idx) => {
+      const charId = String(ch?.charId || `CHAR_${anchorChars.length + idx + 1}`)
+        .trim()
+        .toUpperCase()
+        .replace(/\s+/g, '_');
+      if (!anchorChars.some((c) => c.charId === charId)) {
+        const slotIdx = anchorChars.length;
+        const mappedLibRef = enforceLibraryWardrobeLock ? lockedCharacterRefs[slotIdx] : undefined;
+        anchorChars.push({
+          charId,
+          name: mappedLibRef?.name?.trim() || String(ch?.name || `Nhân vật ${slotIdx + 1}`).trim(),
+          role: String(ch?.role || 'Nhân vật trong cảnh').trim(),
+          appearanceCue: enforceLibraryWardrobeLock
+            ? 'Khóa 100% ngoại hình & trang phục gốc theo ảnh nhân vật tham chiếu từ thư viện'
+            : String(ch?.appearanceCue || '').trim(),
+        });
+      }
+    });
+    const firstScenes = Array.isArray(firstChunk?.scenes) ? firstChunk.scenes : [];
+    const firstEndState =
+      String(firstScenes[firstScenes.length - 1]?.endStateForNext || '').trim() || previousEndState;
+
+    // 2. Analyze remaining chunks concurrently (2 at a time) using locked character roster
+    if (chunkPlans.length > 1) {
+      const CONCURRENCY = 2;
+      for (let start = 1; start < chunkPlans.length; start += CONCURRENCY) {
+        const batchIndices = Array.from(
+          { length: Math.min(CONCURRENCY, chunkPlans.length - start) },
+          (_, k) => start + k
+        );
+        const pct = Math.min(88, 36 + Math.round((start / chunkPlans.length) * 52));
+        onProgress?.(
+          pct,
+          `Đang phân tích song song đoạn ${batchIndices.map((i) => i + 1).join(', ')}/${chunkPlans.length}...`
+        );
+        const batchRes = await Promise.all(
+          batchIndices.map((cIdx) => analyzeSingleChunk(cIdx, anchorChars, firstEndState))
+        );
+        batchRes.forEach((resItem, k) => {
+          const idx = batchIndices[k];
+          chunkResults[idx] = resItem;
+          usedModel = resItem.modelLabel;
+        });
+      }
+    }
+  } catch (err: any) {
+    if (provider === 'gemini') {
+      throw new Error(formatGeminiError(err));
+    }
+    throw err;
+  }
+
+  onProgress?.(92, 'Đang tổng hợp timeline chuyển động & bối cảnh...');
+
+  for (let chunkIdx = 0; chunkIdx < chunkPlans.length; chunkIdx += 1) {
+    const plan = chunkPlans[chunkIdx];
+    const { parsedChunk, absStart, absEnd, chunkRangeLabel } = chunkResults[chunkIdx];
 
     if (!overallSettingSummary && String(parsedChunk?.overallSettingSummary || '').trim()) {
       overallSettingSummary = String(parsedChunk.overallSettingSummary).trim();
@@ -4371,7 +4478,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
   };
 }
 
-export async function analyzeReferenceVideosToIdeaPrompt(params: {
+export type AnalyzeReferenceVideoIdeaParams = {
   videos: DerivativeSourceInput[];
   analysisMode?: ReferenceVideoAnalysisMode;
   outputLanguage?: DerivativeOutputLanguage;
@@ -4383,7 +4490,10 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
   aiProvider?: AiProviderId;
   geminiModel?: StudioGeminiTextModel;
   useProModel?: boolean;
-}): Promise<{
+  onProgress?: (progress: number, stepLabel: string) => void;
+};
+
+export interface AnalyzeReferenceVideoIdeaResult {
   detailedPrompt: string;
   suggestedSetting?: string;
   sceneHighlights: string[];
@@ -4392,7 +4502,11 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
   watchedVideoCount: number;
   usedProvider: AiProviderId;
   usedModel: string;
-}> {
+}
+
+export async function analyzeReferenceVideosToIdeaPrompt(
+  params: AnalyzeReferenceVideoIdeaParams
+): Promise<AnalyzeReferenceVideoIdeaResult> {
   const safeVideos = Array.isArray(params.videos) ? params.videos.slice(0, 8) : [];
   if (safeVideos.length === 0) {
     throw new Error('Vui lòng tải lên hoặc chọn ít nhất 1 video tham chiếu trước khi nhờ AI xem và phân tích.');
@@ -4404,7 +4518,10 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
 
   const outputLang: DerivativeOutputLanguage = params.outputLanguage || 'vi';
   const styleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
-  const contexts = await gatherSourceContexts(safeVideos);
+  params.onProgress?.(10, 'Đang thu thập thông tin & lời thoại video...');
+  const contexts = await gatherSourceContexts(safeVideos, {
+    fastAudioCapMs: analysisMode === 'motion_copy' ? 12_000 : 18_000,
+  });
 
   if (analysisMode === 'motion_copy') {
     const motionResult = await analyzeReferenceVideosMotionCopyTimeline({
@@ -4417,6 +4534,7 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
       provider,
       geminiModel: params.geminiModel,
       useProModel: params.useProModel,
+      onProgress: params.onProgress,
     });
     return {
       ...motionResult,
@@ -4424,7 +4542,8 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
     };
   }
 
-  // Prepare multimodal parts: native video inlineData (Gemini, <= 14MB) + dense chronological keyframes fallback
+  // Prepare multimodal parts: fast dense chronological keyframes + optional compact native clip (<= 2.5MB, <= 25s)
+  params.onProgress?.(28, 'Đang trích xuất khung hình video tham chiếu...');
   const geminiNativeParts: any[] = [];
   const keyframeParts: any[] = [];
   const openAiImageUrls: string[] = [];
@@ -4442,7 +4561,7 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
     if (src.localAssetId) {
       const asset = getStudioAsset(src.localAssetId);
       let attachedNativeForThis = false;
-      const isShortClipForNative = Boolean(asset && (asset.durationSec || src.duration || 0) <= 45);
+      const isShortClipForNative = Boolean(asset && (asset.durationSec || src.duration || 0) <= 25);
       if (
         provider === 'gemini' &&
         isShortClipForNative &&
@@ -4452,7 +4571,7 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
       ) {
         try {
           const stat = fs.statSync(asset.filePath);
-          if (stat.size > 1024 && stat.size <= 6 * 1024 * 1024) {
+          if (stat.size > 1024 && stat.size <= 2.5 * 1024 * 1024) {
             const videoBuf = fs.readFileSync(asset.filePath);
             geminiNativeParts.push({ text: `[Tệp video gốc đầy đủ — ${label}]` });
             geminiNativeParts.push({
@@ -4742,15 +4861,16 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
                 }),
               retryDelays
             ),
-          { label: 'Phân tích video tham chiếu viết kịch bản', distributeKeys: true }
+          { label: 'Phân tích video tham chiếu viết kịch bản', distributeKeys: true, transientRetries: 0 }
         );
         return result;
       };
 
+      params.onProgress?.(55, 'AI đang xem và tóm tắt video tham chiếu...');
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
         const candidateModel = candidateModels[mIdx];
         const isLastCandidate = mIdx === candidateModels.length - 1;
-        const callTimeoutMs = hasNativeVideoBytes ? 75_000 : isLastCandidate ? 50_000 : 32_000;
+        const callTimeoutMs = hasNativeVideoBytes ? 28_000 : isLastCandidate ? 48_000 : 35_000;
         const retryDelays = isLastCandidate ? [800] : [];
         try {
           let response;
@@ -4759,7 +4879,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
           } catch (nativeErr: any) {
             // If native video inline bytes rejected or timed out, retry cleanly with dense keyframes on the same model
             if (hasNativeVideoBytes && keyframeParts.length > 0) {
-              response = await runGeminiWatch(candidateModel, keyframeParts, 45_000, retryDelays);
+              response = await runGeminiWatch(candidateModel, keyframeParts, 35_000, retryDelays);
             } else {
               throw nativeErr;
             }
@@ -4795,6 +4915,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
     ? parsed.sceneHighlights.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 8)
     : [];
 
+  params.onProgress?.(100, 'Hoàn tất phân tích video tham chiếu');
   return {
     detailedPrompt,
     suggestedSetting: String(parsed?.suggestedSetting || '').trim() || undefined,
@@ -4804,6 +4925,75 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
     usedProvider: provider,
     usedModel,
   };
+}
+
+export interface ReferenceAnalysisJobRecord {
+  jobId: string;
+  status: 'running' | 'completed' | 'error';
+  progress: number;
+  stepLabel: string;
+  result?: AnalyzeReferenceVideoIdeaResult;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const referenceAnalysisJobs = new Map<string, ReferenceAnalysisJobRecord>();
+
+setInterval(() => {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [id, job] of referenceAnalysisJobs.entries()) {
+    if (job.updatedAt < cutoff && job.status !== 'running') {
+      referenceAnalysisJobs.delete(id);
+    }
+  }
+}, 15 * 60 * 1000).unref();
+
+export function startReferenceVideoAnalysisJob(
+  params: Omit<AnalyzeReferenceVideoIdeaParams, 'onProgress'>
+): ReferenceAnalysisJobRecord {
+  const jobId = `ref_ana_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const isMotion = params.analysisMode === 'motion_copy';
+  const job: ReferenceAnalysisJobRecord = {
+    jobId,
+    status: 'running',
+    progress: 5,
+    stepLabel: isMotion
+      ? 'Đang khởi tạo Đạo diễn AI quét chuyển động...'
+      : 'Đang khởi tạo AI xem video tham chiếu...',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  referenceAnalysisJobs.set(jobId, job);
+
+  void (async () => {
+    try {
+      const result = await analyzeReferenceVideosToIdeaPrompt({
+        ...params,
+        onProgress: (progress, stepLabel) => {
+          job.progress = Math.max(job.progress, Math.min(99, Math.round(progress)));
+          job.stepLabel = stepLabel;
+          job.updatedAt = Date.now();
+        },
+      });
+      job.status = 'completed';
+      job.progress = 100;
+      job.stepLabel = 'Hoàn tất phân tích video tham chiếu';
+      job.result = result;
+      job.updatedAt = Date.now();
+    } catch (err: any) {
+      job.status = 'error';
+      job.error = String(err?.message || err || 'AI không thể phân tích video tham chiếu lúc này.');
+      job.stepLabel = 'Phân tích thất bại';
+      job.updatedAt = Date.now();
+    }
+  })();
+
+  return job;
+}
+
+export function getReferenceVideoAnalysisJob(jobId: string): ReferenceAnalysisJobRecord | undefined {
+  return referenceAnalysisJobs.get(jobId);
 }
 
 export async function learnVideosAndCreateBlueprint(params: {

@@ -68,6 +68,7 @@ import {
   generateStudioMusicWithLyria,
   getDerivativeJobPublicView,
   getDerivativeJobSceneImagePath,
+  getReferenceVideoAnalysisJob,
   getStudioAsset,
   importRenderedJobAsLibraryAsset,
   initStudioChunkedUpload,
@@ -82,6 +83,7 @@ import {
   listStudioProjectProfiles,
   listVieNeuVoices,
   MotionPreservationMode,
+  normalizeStudioGeminiModel,
   ReferenceMotionTimeline,
   ReferenceVideoAnalysisMode,
   resumeDerivativeJobPipeline,
@@ -94,6 +96,7 @@ import {
   saveUploadedStudioVideoFromDisk,
   searchPublicFreeMusicFromWikimedia,
   startDerivativeVideoJob,
+  startReferenceVideoAnalysisJob,
   StudioCharacterRefMetaInput,
   StudioCreationMode,
   StudioGeminiTextModel,
@@ -6825,9 +6828,7 @@ async function startServer() {
         sessdata?: string;
       };
       const resolvedGeminiModel: StudioGeminiTextModel | undefined =
-        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
-          ? geminiModel
-          : undefined;
+        normalizeStudioGeminiModel(geminiModel);
 
       const trimmedUrl = String(sourceUrl || '').trim();
       const trimmedAssetId = String(localAssetId || '').trim();
@@ -7365,9 +7366,7 @@ async function startServer() {
         useProModel?: boolean;
       };
       const resolvedGeminiModel: StudioGeminiTextModel | undefined =
-        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
-          ? geminiModel
-          : undefined;
+        normalizeStudioGeminiModel(geminiModel);
 
       const validProvider: AiProviderId =
         aiProvider === 'local_offline' ||
@@ -7450,9 +7449,7 @@ async function startServer() {
         useProModel?: boolean;
       };
       const resolvedGeminiModel: StudioGeminiTextModel | undefined =
-        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
-          ? geminiModel
-          : undefined;
+        normalizeStudioGeminiModel(geminiModel);
 
       const safeVideos = Array.isArray(videos) ? videos.slice(0, 8) : [];
       if (safeVideos.length === 0) {
@@ -7493,6 +7490,98 @@ async function startServer() {
         .status(msg.includes('Vui lòng') ? 400 : msg.includes('503') ? 503 : msg.includes('429') ? 429 : 500)
         .json({ error: msg });
     }
+  });
+
+  app.post('/api/studio/analyze-video-idea/start', (req, res) => {
+    try {
+      const {
+        videos = [],
+        analysisMode = 'detailed_description',
+        outputLanguage = 'vi',
+        videoStyle = 'cinematic',
+        customStylePrompt = '',
+        characterSummary = '',
+        characterRefsMeta = [],
+        allowFreeCostumeChange = false,
+        aiProvider = 'gemini',
+        geminiModel,
+        useProModel = false,
+      } = (req.body || {}) as {
+        videos?: DerivativeSourceInput[];
+        analysisMode?: ReferenceVideoAnalysisMode;
+        outputLanguage?: DerivativeOutputLanguage;
+        videoStyle?: StudioVideoStyle;
+        customStylePrompt?: string;
+        characterSummary?: string;
+        characterRefsMeta?: StudioCharacterRefMetaInput[];
+        allowFreeCostumeChange?: boolean;
+        aiProvider?: AiProviderId;
+        geminiModel?: StudioGeminiTextModel;
+        useProModel?: boolean;
+      };
+      const resolvedGeminiModel: StudioGeminiTextModel | undefined =
+        normalizeStudioGeminiModel(geminiModel);
+
+      const safeVideos = Array.isArray(videos) ? videos.slice(0, 8) : [];
+      if (safeVideos.length === 0) {
+        return res.status(400).json({
+          error: 'Vui lòng tải lên hoặc chọn ít nhất 1 video tham chiếu trước khi nhờ AI xem video.',
+        });
+      }
+
+      const validProvider: AiProviderId =
+        aiProvider === 'local_offline' ||
+        aiProvider === 'openai' ||
+        aiProvider === 'meta' ||
+        aiProvider === 'muse2api' ||
+        aiProvider === 'xingchi' ||
+        aiProvider === 'alibaba' ||
+        aiProvider === 'gemini'
+          ? aiProvider
+          : 'gemini';
+
+      const job = startReferenceVideoAnalysisJob({
+        videos: safeVideos,
+        analysisMode: analysisMode === 'motion_copy' ? 'motion_copy' : 'detailed_description',
+        outputLanguage,
+        videoStyle,
+        customStylePrompt: String(customStylePrompt || ''),
+        characterSummary: String(characterSummary || ''),
+        characterRefsMeta: Array.isArray(characterRefsMeta) ? characterRefsMeta : [],
+        allowFreeCostumeChange: Boolean(allowFreeCostumeChange),
+        aiProvider: validProvider,
+        geminiModel: resolvedGeminiModel,
+        useProModel: Boolean(useProModel),
+      });
+
+      res.status(202).json({
+        jobId: job.jobId,
+        status: job.status,
+        progress: job.progress,
+        stepLabel: job.stepLabel,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        error: String(err?.message || 'Không thể khởi tạo tác vụ phân tích video tham chiếu.'),
+      });
+    }
+  });
+
+  app.get('/api/studio/analyze-video-idea/jobs/:jobId', (req, res) => {
+    const job = getReferenceVideoAnalysisJob(String(req.params.jobId || '').trim());
+    if (!job) {
+      return res.status(404).json({
+        error: 'Phiên phân tích video đã hết hạn hoặc không tồn tại. Vui lòng bấm phân tích lại.',
+      });
+    }
+    res.json({
+      jobId: job.jobId,
+      status: job.status,
+      progress: job.progress,
+      stepLabel: job.stepLabel,
+      ...(job.result ? { result: job.result } : {}),
+      ...(job.error ? { error: job.error } : {}),
+    });
   });
 
   app.post('/api/derivative/learn', async (req, res) => {
@@ -7594,9 +7683,7 @@ async function startServer() {
 
       const studioMode: StudioCreationMode = mode === 'creative' ? 'creative' : 'derivative';
       const resolvedGeminiModel: StudioGeminiTextModel | undefined =
-        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
-          ? geminiModel
-          : undefined;
+        normalizeStudioGeminiModel(geminiModel);
       const resolvedScriptMode: StudioScriptMode =
         scriptMode === 'independent_batch' ? 'independent_batch' : 'series';
       const resolvedProductionFormat: 'dialogue_film' | 'narration_story' =

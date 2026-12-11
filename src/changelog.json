@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.69",
+    "date": "11/12/2026",
+    "title": "refactor(studio): improve Gemini model handling and error management",
+    "changes": [
+      "refactor(studio): improve Gemini model handling and error management"
+    ]
+  },
+  {
     "version": "1.0.68",
     "date": "11/12/2026",
     "title": "Update pull-from-leechvideobili.yml",
