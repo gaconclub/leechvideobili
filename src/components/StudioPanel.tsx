@@ -206,6 +206,7 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
   const [uploadError, setUploadError] = useState('');
   const videoUploadInputRef = useRef<HTMLInputElement>(null);
   const [isWatchingReferenceVideo, setIsWatchingReferenceVideo] = useState(false);
+  const [watchProgressLabel, setWatchProgressLabel] = useState('');
   const [watchVideoError, setWatchVideoError] = useState('');
   const [watchVideoSuccess, setWatchVideoSuccess] = useState('');
   const [watchedSceneHighlights, setWatchedSceneHighlights] = useState<string[]>([]);
@@ -1662,6 +1663,11 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
     }
 
     setIsWatchingReferenceVideo(true);
+    setWatchProgressLabel(
+      referenceAnalysisMode === 'motion_copy'
+        ? 'Đang khởi tạo Đạo diễn AI quét chuyển động...'
+        : 'Đang khởi tạo AI xem video...'
+    );
     setWatchVideoError('');
     setWatchVideoSuccess('');
     setExpandIdeaError('');
@@ -1687,18 +1693,26 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
       .filter(Boolean)
       .join('; ');
 
+    type WatchAnalyzePayload = {
+      detailedPrompt?: string;
+      suggestedSetting?: string;
+      sceneHighlights?: string[];
+      analysisMode?: ReferenceVideoAnalysisMode;
+      motionTimeline?: ReferenceMotionTimeline;
+      watchedVideoCount?: number;
+      usedProvider?: string;
+      usedModel?: string;
+      error?: string;
+    };
+
     try {
-      const { res, data } = await fetchStudioJsonWithAutoRetry<{
-        detailedPrompt?: string;
-        suggestedSetting?: string;
-        sceneHighlights?: string[];
-        analysisMode?: ReferenceVideoAnalysisMode;
-        motionTimeline?: ReferenceMotionTimeline;
-        watchedVideoCount?: number;
-        usedProvider?: string;
-        usedModel?: string;
+      const { res: startRes, data: startData } = await fetchStudioJsonWithAutoRetry<{
+        jobId?: string;
+        status?: 'running' | 'completed' | 'error';
+        progress?: number;
+        stepLabel?: string;
         error?: string;
-      }>('/api/studio/analyze-video-idea', {
+      }>('/api/studio/analyze-video-idea/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1724,9 +1738,54 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
         }),
       });
 
+      if (!startRes.ok || !startData.jobId) {
+        throw new Error(startData.error || `HTTP ${startRes.status}`);
+      }
+
+      const jobId = startData.jobId;
+      let data: WatchAnalyzePayload | null = null;
+      const startedAt = Date.now();
+      const maxWaitMs = 5 * 60 * 1000;
+
+      while (Date.now() - startedAt < maxWaitMs) {
+        await new Promise((r) => setTimeout(r, 950));
+        const { res: pollRes, data: pollData } = await fetchStudioJsonWithAutoRetry<{
+          jobId?: string;
+          status?: 'running' | 'completed' | 'error';
+          progress?: number;
+          stepLabel?: string;
+          result?: WatchAnalyzePayload;
+          error?: string;
+        }>(`/api/studio/analyze-video-idea/jobs/${encodeURIComponent(jobId)}`, {
+          method: 'GET',
+        });
+
+        if (!pollRes.ok) {
+          throw new Error(pollData.error || `HTTP ${pollRes.status}`);
+        }
+        if (pollData.stepLabel) {
+          setWatchProgressLabel(
+            typeof pollData.progress === 'number'
+              ? `${pollData.stepLabel} (${pollData.progress}%)`
+              : pollData.stepLabel
+          );
+        }
+        if (pollData.status === 'completed' && pollData.result) {
+          data = pollData.result;
+          break;
+        }
+        if (pollData.status === 'error') {
+          throw new Error(pollData.error || 'AI chưa thể xem và phân tích video tham chiếu lúc này.');
+        }
+      }
+
+      if (!data) {
+        throw new Error('Quá thời gian chờ phân tích video tham chiếu. Vui lòng thử lại.');
+      }
+
       const promptText = String(data.detailedPrompt || '').trim();
-      if (!res.ok || !promptText) {
-        throw new Error(data.error || `HTTP ${res.status}`);
+      if (!promptText) {
+        throw new Error(data.error || 'AI chưa trích xuất được nội dung từ video tham chiếu.');
       }
 
       setIdeaPrompt(promptText);
@@ -1744,13 +1803,14 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
       setEditingIdeaId(null);
       setWatchVideoSuccess(
         referenceAnalysisMode === 'motion_copy' && data.motionTimeline?.scenes?.length
-          ? `AI đã quét toàn bộ ${Math.round(data.motionTimeline.totalDurationSec)}s video tham chiếu, trích xuất ${data.motionTimeline.scenes.length} phân cảnh chuyển động có cấu trúc (${data.motionTimeline.characters.length} nhân vật) và khóa dữ liệu chuyển động. Hãy chọn chế độ bảo toàn (100% hoặc 80/20) ở bước Dùng AI triển khai ý tưởng bên dưới.`
-          : `AI đã xem ${data.watchedVideoCount || sources.length} video tham chiếu và viết prompt mô tả chi tiết đưa vào "Tóm tắt ý tưởng ban đầu". Bạn có thể chỉnh sửa hoặc bấm "Dùng AI triển khai ý tưởng" ngay bên dưới.`
+          ? `AI đã quét toàn bộ ${Math.round(data.motionTimeline.totalDurationSec)}s video tham chiếu (${data.usedModel || 'AI'}), trích xuất ${data.motionTimeline.scenes.length} phân cảnh chuyển động (${data.motionTimeline.characters.length} nhân vật) và khóa dữ liệu chuyển động.`
+          : `AI đã xem ${data.watchedVideoCount || sources.length} video tham chiếu (${data.usedModel || 'AI'}) và điền tóm tắt vào ô ý tưởng ban đầu bên dưới.`
       );
     } catch (err: any) {
       setWatchVideoError(err?.message || 'AI chưa thể xem và phân tích video tham chiếu lúc này.');
     } finally {
       setIsWatchingReferenceVideo(false);
+      setWatchProgressLabel('');
     }
   };
 
@@ -4429,156 +4489,150 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                 )}
 
                 {/* Reference Video Analysis Method Selector (Method 1 vs Method 2) */}
-                <div className="pt-2 border-t border-slate-200/80 dark:border-slate-400/15 space-y-3">
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
-                        Chọn phương thức phân tích video tham chiếu
-                      </span>
-                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                        2 phương thức độc lập
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setReferenceAnalysisMode('detailed_description');
-                          setReferenceMotionTimeline(null);
-                          setWatchVideoError('');
-                        }}
-                        className={`text-left p-3 rounded-xl border transition cursor-pointer space-y-1 ${
-                          referenceAnalysisMode === 'detailed_description'
-                            ? 'border-violet-500 bg-violet-500/12 dark:bg-violet-500/18 shadow-xs'
-                            : 'border-slate-200 dark:border-slate-400/20 bg-slate-50/70 dark:bg-[#0c1021]/80 hover:border-violet-400/50'
-                        }`}
+                <div className="pt-3 border-t border-slate-200/80 dark:border-slate-400/15 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      Phân tích video tham chiếu
+                    </span>
+                    {aiProvider === 'gemini' && (
+                      <select
+                        value={geminiModel}
+                        onChange={(e) =>
+                          setGeminiModel(
+                            e.target.value as
+                              | 'gemini-3.5-flash'
+                              | 'gemini-3.5-flash-lite'
+                              | 'gemini-3.1-flash-lite'
+                              | 'gemini-4-hydrogen'
+                              | 'gemini-4-carbon'
+                          )
+                        }
+                        title="Chọn model Gemini đọc video"
+                        className="h-8 max-w-full sm:max-w-[230px] px-2.5 text-[11px] font-medium rounded-lg bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/25 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-500/40 truncate"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-slate-900 dark:text-white">
-                            Phương thức 1: Mô tả chi tiết
-                          </span>
-                          <span
-                            className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                              referenceAnalysisMode === 'detailed_description'
-                                ? 'border-violet-500 bg-violet-500'
-                                : 'border-slate-300 dark:border-slate-600'
-                            }`}
-                          >
-                            {referenceAnalysisMode === 'detailed_description' && (
-                              <span className="w-1.5 h-1.5 rounded-full bg-white" />
-                            )}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                          AI xem video tham chiếu, phân tích nội dung, nhân vật, bối cảnh, hành động và diễn biến rồi viết prompt mô tả chi tiết để tạo video phái sinh.
-                        </p>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setReferenceAnalysisMode('motion_copy');
-                          setWatchVideoError('');
-                        }}
-                        className={`text-left p-3 rounded-xl border transition cursor-pointer space-y-1 ${
-                          referenceAnalysisMode === 'motion_copy'
-                            ? 'border-indigo-500 bg-indigo-500/12 dark:bg-indigo-500/18 shadow-xs'
-                            : 'border-slate-200 dark:border-slate-400/20 bg-slate-50/70 dark:bg-[#0c1021]/80 hover:border-indigo-400/50'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-slate-900 dark:text-white">
-                            Phương thức 2: Sao chép chuyển động &amp; bối cảnh
-                          </span>
-                          <span
-                            className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                              referenceAnalysisMode === 'motion_copy'
-                                ? 'border-indigo-500 bg-indigo-500'
-                                : 'border-slate-300 dark:border-slate-600'
-                            }`}
-                          >
-                            {referenceAnalysisMode === 'motion_copy' && (
-                              <span className="w-1.5 h-1.5 rounded-full bg-white" />
-                            )}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                          AI quét toàn bộ thời lượng video theo từng phân cảnh (vị trí, cử chỉ, tư thế, tốc độ, tương tác, camera, bối cảnh &amp; mạch liên tục) rồi mở tùy chọn giữ hành động 100% hoặc 80/20.
-                        </p>
-                      </button>
-                    </div>
+                        <option value="gemini-3.5-flash">Gemini 3.5 Flash (Mặc định)</option>
+                        <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (Siêu tốc)</option>
+                        <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Đọc sâu)</option>
+                        <option value="gemini-3.1-flash-lite">Gemini 3.1 Lite (Dự phòng)</option>
+                        <option value="gemini-4-carbon">Gemini 4 Carbon Pro (Trả phí)</option>
+                      </select>
+                    )}
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-violet-500/10 dark:bg-violet-500/15 border border-violet-400/35">
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="text-xs font-bold text-slate-900 dark:text-white">
-                        {referenceAnalysisMode === 'motion_copy'
-                          ? 'AI xem toàn bộ video & trích xuất cấu trúc chuyển động, bối cảnh'
-                          : 'AI xem video tham chiếu & viết prompt mô tả chi tiết'}
-                      </div>
-                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                        {referenceAnalysisMode === 'motion_copy'
-                          ? 'Phân tích tuần tự toàn bộ thời lượng video thành các phân cảnh gắn mốc thời gian & mã nhân vật (CHAR_1, CHAR_2...), giữ nguyên cấu trúc chuyển động xuyên suốt đến bước xuất kịch bản.'
-                          : 'AI xem hình ảnh, bối cảnh và tình tiết xuất hiện trong video tham chiếu rồi tự động điền vào Tóm tắt ý tưởng ban đầu để triển khai ý tưởng phái sinh.'}
-                      </p>
-                      {referenceAnalysisMode === 'motion_copy' && characters.length > 0 && !allowFreeCostumeChange && (
-                        <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 leading-relaxed">
-                          Đang khóa {characters.length} nhân vật tham chiếu từ thư viện ({characters.map((c) => c.name).filter(Boolean).join(', ')}): AI chỉ sao chép hành động, tư thế, góc máy &amp; bối cảnh — KHÔNG mô tả lại quần áo video gốc, ưu tiên 100% trang phục gốc của nhân vật trong thư viện.
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
-                      {aiProvider === 'gemini' && (
-                        <select
-                          value={geminiModel}
-                          onChange={(e) =>
-                            setGeminiModel(
-                              e.target.value as
-                                | 'gemini-3.5-flash'
-                                | 'gemini-3.5-flash-lite'
-                                | 'gemini-3.1-flash-lite'
-                                | 'gemini-4-hydrogen'
-                                | 'gemini-4-carbon'
-                            )
-                          }
-                          title="Chọn model Gemini để đọc video & viết kịch bản"
-                          className="h-9 px-2.5 text-[11px] font-medium rounded-xl bg-white dark:bg-[#0d1226] border border-slate-300 dark:border-slate-500/35 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-500/40"
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 items-stretch">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReferenceAnalysisMode('detailed_description');
+                        setReferenceMotionTimeline(null);
+                        setWatchVideoError('');
+                      }}
+                      className={`min-w-0 text-left p-3 rounded-xl border transition cursor-pointer flex flex-col justify-between gap-1.5 ${
+                        referenceAnalysisMode === 'detailed_description'
+                          ? 'border-violet-500 bg-violet-500/10 dark:bg-violet-500/15'
+                          : 'border-slate-200 dark:border-slate-400/20 bg-slate-50/70 dark:bg-[#0c1021]/80 hover:border-violet-400/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          1. Mô tả chi tiết
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                            referenceAnalysisMode === 'detailed_description'
+                              ? 'border-violet-500 bg-violet-500'
+                              : 'border-slate-300 dark:border-slate-600'
+                          }`}
                         >
-                          <option value="gemini-3.5-flash">Gemini 3.5 Flash (Nhanh &amp; Đọc video · Mặc định)</option>
-                          <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (Siêu tốc · Tránh 503)</option>
-                          <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Đọc video sâu)</option>
-                          <option value="gemini-3.1-flash-lite">Gemini 3.1 Lite (Dự phòng)</option>
-                          <option value="gemini-4-carbon">Gemini 4 Carbon Pro (Trả phí)</option>
-                        </select>
-                      )}
-                      <button
-                        type="button"
-                        disabled={sources.length === 0 || isWatchingReferenceVideo || isExpandingIdea || isLearning}
-                        onClick={() => void handleWatchReferenceVideosToIdeaPrompt()}
-                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-500 hover:brightness-110 disabled:opacity-45 text-white font-bold text-xs shadow-md shadow-violet-600/20 transition cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        {isWatchingReferenceVideo ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>
-                              {referenceAnalysisMode === 'motion_copy'
-                                ? `Đang quét toàn bộ chuyển động (${sources.length} video)...`
-                                : `AI đang xem ${sources.length} video...`}
-                            </span>
-                          </>
+                          {referenceAnalysisMode === 'detailed_description' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                          )}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                        Tóm tắt nội dung, nhân vật và bối cảnh để viết kịch bản phái sinh.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReferenceAnalysisMode('motion_copy');
+                        setWatchVideoError('');
+                      }}
+                      className={`min-w-0 text-left p-3 rounded-xl border transition cursor-pointer flex flex-col justify-between gap-1.5 ${
+                        referenceAnalysisMode === 'motion_copy'
+                          ? 'border-indigo-500 bg-indigo-500/10 dark:bg-indigo-500/15'
+                          : 'border-slate-200 dark:border-slate-400/20 bg-slate-50/70 dark:bg-[#0c1021]/80 hover:border-indigo-400/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          2. Chép chuyển động &amp; bối cảnh
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                            referenceAnalysisMode === 'motion_copy'
+                              ? 'border-indigo-500 bg-indigo-500'
+                              : 'border-slate-300 dark:border-slate-600'
+                          }`}
+                        >
+                          {referenceAnalysisMode === 'motion_copy' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                          )}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                        Giữ cấu trúc hành động, góc máy và bối cảnh theo từng mốc thời gian.
+                      </p>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 pt-0.5">
+                    <p className="min-w-0 flex-1 text-[11px] leading-snug text-slate-600 dark:text-slate-300">
+                      {isWatchingReferenceVideo && watchProgressLabel ? (
+                        <span className="text-indigo-700 dark:text-indigo-300 font-medium">
+                          {watchProgressLabel}
+                        </span>
+                      ) : referenceAnalysisMode === 'motion_copy' ? (
+                        characters.length > 0 && !allowFreeCostumeChange ? (
+                          <span className="text-emerald-700 dark:text-emerald-300 font-medium">
+                            Khóa {characters.length} nhân vật thư viện: giữ trang phục gốc, chỉ sao chép hành động &amp; bối cảnh.
+                          </span>
                         ) : (
-                          <>
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>
-                              {referenceAnalysisMode === 'motion_copy'
-                                ? 'AI phân tích & sao chép chuyển động, bối cảnh'
-                                : 'AI xem video & viết prompt mô tả chi tiết'}
-                            </span>
-                          </>
-                        )}
-                      </button>
-                    </div>
+                          'Tách phân cảnh theo thời gian & mã nhân vật (CHAR_1...) giữ nguyên đến bước xuất kịch bản.'
+                        )
+                      ) : (
+                        'AI xem video và điền sẵn tóm tắt vào ô ý tưởng ban đầu bên dưới.'
+                      )}
+                    </p>
+
+                    <button
+                      type="button"
+                      disabled={sources.length === 0 || isWatchingReferenceVideo || isExpandingIdea || isLearning}
+                      onClick={() => void handleWatchReferenceVideosToIdeaPrompt()}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-500 hover:brightness-110 disabled:opacity-45 text-white font-bold text-xs shadow-sm transition cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {isWatchingReferenceVideo ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>
+                            {referenceAnalysisMode === 'motion_copy'
+                              ? `Đang quét chuyển động (${sources.length})...`
+                              : `Đang xem video (${sources.length})...`}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {referenceAnalysisMode === 'motion_copy'
+                              ? 'Phân tích chuyển động'
+                              : 'Xem & tóm tắt video'}
+                          </span>
+                        </>
+                      )}
+                    </button>
                   </div>
 
                   {watchVideoError && (
@@ -4590,9 +4644,9 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
 
                   {watchVideoSuccess && (
                     <div className="flex items-start justify-between gap-2 p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300">
-                      <div className="flex items-start gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
                         <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                        <span>{watchVideoSuccess}</span>
+                        <span className="break-words">{watchVideoSuccess}</span>
                       </div>
                       <button
                         type="button"
@@ -4607,12 +4661,12 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                   {referenceAnalysisMode === 'motion_copy' && referenceMotionTimeline && (
                     <div className="rounded-xl border border-indigo-400/35 bg-indigo-500/6 dark:bg-indigo-500/10 p-3 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1">
                           <Clapperboard className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-300 shrink-0" />
-                          <span className="text-xs font-bold text-slate-900 dark:text-white">
-                            Dữ liệu chuyển động có cấu trúc đã khóa ({referenceMotionTimeline.scenes.length} phân cảnh · {Math.round(referenceMotionTimeline.totalDurationSec)}s)
+                          <span className="text-xs font-bold text-slate-900 dark:text-white tabular-nums">
+                            Đã khóa {referenceMotionTimeline.scenes.length} phân cảnh · {Math.round(referenceMotionTimeline.totalDurationSec)}s
                           </span>
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                          <span className="text-[11px] text-indigo-700 dark:text-indigo-300 break-words">
                             {referenceMotionTimeline.characters.map((c) => `${c.charId}: ${c.name}`).join(' · ')}
                           </span>
                         </div>
