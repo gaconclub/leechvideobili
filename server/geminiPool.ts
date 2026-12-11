@@ -167,7 +167,7 @@ function loadPoolStore(): GeminiPoolStoreFile {
                 ...acc,
                 preferredModel:
                   !acc?.preferredModel || acc.preferredModel === 'gemini-4-hydrogen'
-                    ? 'gemini-3.1-flash-lite'
+                    ? 'gemini-3.5-flash'
                     : acc.preferredModel,
               }))
           : [],
@@ -192,7 +192,7 @@ function loadPoolStore(): GeminiPoolStoreFile {
         enabled: true,
         isChairman: false,
         note: 'Nạp tự động từ GEMINI_API_KEYS trên máy chủ',
-        preferredModel: 'gemini-3.1-flash-lite',
+        preferredModel: 'gemini-3.5-flash',
         status: 'untested',
         requestsCount: 0,
         successCount: 0,
@@ -261,7 +261,7 @@ export function listGeminiAccountsPublic(): GeminiAccountPublic[] {
       enabled: poolStore.envDefaultEnabled,
       isChairman: chairmanId === ENV_DEFAULT_GEMINI_ACCOUNT_ID,
       note: poolStore.envDefaultNote,
-      preferredModel: 'gemini-3.1-flash-lite',
+      preferredModel: 'gemini-3.5-flash',
       status: poolStore.envDefaultStatus || 'untested',
       lastCheckedAt: poolStore.envDefaultLastCheckedAt,
       lastLatencyMs: poolStore.envDefaultLastLatencyMs,
@@ -286,7 +286,7 @@ export function listGeminiAccountsPublic(): GeminiAccountPublic[] {
       note: acc.note,
       preferredModel:
         !acc.preferredModel || acc.preferredModel === 'gemini-4-hydrogen'
-          ? 'gemini-3.1-flash-lite'
+          ? 'gemini-3.5-flash'
           : acc.preferredModel,
       status: acc.status,
       lastCheckedAt: acc.lastCheckedAt,
@@ -942,7 +942,7 @@ export function addGeminiAccount(input: {
     note: input.note?.trim() || undefined,
     preferredModel:
       !input.preferredModel?.trim() || input.preferredModel.trim() === 'gemini-4-hydrogen'
-        ? 'gemini-3.1-flash-lite'
+        ? 'gemini-3.5-flash'
         : input.preferredModel.trim(),
     status: 'untested',
     requestsCount: 0,
@@ -1014,7 +1014,7 @@ export function updateGeminiAccount(
   }
   if (typeof patch.preferredModel === 'string' && patch.preferredModel.trim()) {
     const cleanPatchModel = patch.preferredModel.trim();
-    acc.preferredModel = cleanPatchModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : cleanPatchModel;
+    acc.preferredModel = cleanPatchModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash' : cleanPatchModel;
   }
   acc.updatedAt = Date.now();
   resolveEffectiveChairmanId();
@@ -1200,9 +1200,9 @@ export function syncGeminiAccountsFromCloud(payload: {
     const apiKey = String(item.apiKey || '').trim();
     if (!label || apiKey.length < 16 || apiKey.length > 256) continue;
 
-    const rawPreferred = String(item.preferredModel || 'gemini-3.1-flash-lite').trim().slice(0, 80);
+    const rawPreferred = String(item.preferredModel || 'gemini-3.5-flash').trim().slice(0, 80);
     const preferredModel =
-      !rawPreferred || rawPreferred === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : rawPreferred;
+      !rawPreferred || rawPreferred === 'gemini-4-hydrogen' ? 'gemini-3.5-flash' : rawPreferred;
     const note = typeof item.note === 'string' && item.note.trim() ? item.note.trim().slice(0, 300) : undefined;
     const enabled = typeof item.enabled === 'boolean' ? item.enabled : true;
     const cleanId =

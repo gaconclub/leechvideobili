@@ -294,9 +294,9 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
         : studioDefaults.aiProvider || 'gemini';
     setAiProvider(nextProvider);
   }, [studioDefaults.aiProvider]);
-  const [geminiModel, setGeminiModel] = useState<'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon'>(
-    'gemini-3.1-flash-lite'
-  );
+  const [geminiModel, setGeminiModel] = useState<
+    'gemini-3.5-flash' | 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon'
+  >('gemini-3.5-flash');
   const useProModel = geminiModel === 'gemini-4-carbon';
   const [outputLanguage, setOutputLanguage] = useState<DerivativeOutputLanguage>('vi');
   const [videoStyle, setVideoStyle] = useState<StudioVideoStyle>('cinematic');
@@ -4534,14 +4534,21 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                           value={geminiModel}
                           onChange={(e) =>
                             setGeminiModel(
-                              e.target.value as 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon'
+                              e.target.value as
+                                | 'gemini-3.5-flash'
+                                | 'gemini-3.5-flash-lite'
+                                | 'gemini-3.1-flash-lite'
+                                | 'gemini-4-hydrogen'
+                                | 'gemini-4-carbon'
                             )
                           }
                           title="Chọn model Gemini để đọc video & viết kịch bản"
                           className="h-9 px-2.5 text-[11px] font-medium rounded-xl bg-white dark:bg-[#0d1226] border border-slate-300 dark:border-slate-500/35 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-500/40"
                         >
-                          <option value="gemini-3.1-flash-lite">Gemini 3.1 Lite (Nhanh · Mặc định)</option>
+                          <option value="gemini-3.5-flash">Gemini 3.5 Flash (Nhanh &amp; Đọc video · Mặc định)</option>
+                          <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (Siêu tốc · Tránh 503)</option>
                           <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Đọc video sâu)</option>
+                          <option value="gemini-3.1-flash-lite">Gemini 3.1 Lite (Dự phòng)</option>
                           <option value="gemini-4-carbon">Gemini 4 Carbon Pro (Trả phí)</option>
                         </select>
                       )}
@@ -5730,7 +5737,7 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                     <span className="text-[11px] text-slate-500 dark:text-slate-400">Hệ thống AI viết kịch bản</span>
                     <select value={aiProvider} onChange={(e) => setAiProvider(e.target.value as AiProviderId)} className={inputCls}>
                       <option value="gemini">
-                        Google Gemini (Mặc định ·{' '}
+                        Google Gemini ({geminiModel} · Mặc định ·{' '}
                         {capabilities?.aiProviders.gemini.configured
                           ? (capabilities.aiProviders.gemini.accountsCount || 0) > 1
                             ? `Sẵn sàng · ${capabilities.aiProviders.gemini.healthyAccounts ?? capabilities.aiProviders.gemini.accountsCount}/${capabilities.aiProviders.gemini.accountsCount} key · Tự đổi key`
@@ -5775,6 +5782,44 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                       ))}
                     </select>
                   </label>
+
+                  {aiProvider === 'gemini' && (
+                    <label className="sm:col-span-2 space-y-1">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Model Gemini (Đọc video &amp; Viết kịch bản)
+                      </span>
+                      <select
+                        value={geminiModel}
+                        onChange={(e) =>
+                          setGeminiModel(
+                            e.target.value as
+                              | 'gemini-3.5-flash'
+                              | 'gemini-3.5-flash-lite'
+                              | 'gemini-3.1-flash-lite'
+                              | 'gemini-4-hydrogen'
+                              | 'gemini-4-carbon'
+                          )
+                        }
+                        className={inputCls}
+                      >
+                        <option value="gemini-3.5-flash">
+                          gemini-3.5-flash (Mặc định · Nhanh &amp; Chuẩn Đạo diễn AI xem video)
+                        </option>
+                        <option value="gemini-3.5-flash-lite">
+                          gemini-3.5-flash-lite (Siêu tốc · Tự lùi nếu quá tải)
+                        </option>
+                        <option value="gemini-4-hydrogen">
+                          gemini-4-hydrogen (Đọc video &amp; viết kịch bản chi tiết · Tự lùi về Flash nếu nghẽn)
+                        </option>
+                        <option value="gemini-3.1-flash-lite">
+                          gemini-3.1-flash-lite (Dự phòng ổn định)
+                        </option>
+                        <option value="gemini-4-carbon">
+                          gemini-4-carbon · Pro (Suy luận sâu nhất · Trả phí)
+                        </option>
+                      </select>
+                    </label>
+                  )}
 
                   <div className="space-y-1">
                     <span className="text-[11px] text-slate-500 dark:text-slate-400">Phong cách hình ảnh</span>
@@ -6051,32 +6096,6 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                     placeholder="Chỉ đạo thêm cho AI (nhịp dựng, lời thoại, tông cảm xúc)..."
                     className={inputCls}
                   />
-                  {aiProvider === 'gemini' && (
-                    <label className="block space-y-1">
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Model Gemini (Đọc video &amp; Viết kịch bản)
-                      </span>
-                      <select
-                        value={geminiModel}
-                        onChange={(e) =>
-                          setGeminiModel(
-                            e.target.value as 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon'
-                          )
-                        }
-                        className={inputCls}
-                      >
-                        <option value="gemini-3.1-flash-lite">
-                          gemini-3.1-flash-lite (Mặc định · Nhanh &amp; ổn định, tránh 503)
-                        </option>
-                        <option value="gemini-4-hydrogen">
-                          gemini-4-hydrogen (Đọc video &amp; viết kịch bản chi tiết · Tự lùi về Lite nếu nghẽn)
-                        </option>
-                        <option value="gemini-4-carbon">
-                          gemini-4-carbon · Pro (Suy luận sâu nhất · Trả phí)
-                        </option>
-                      </select>
-                    </label>
-                  )}
                 </div>
               </div>
             )}

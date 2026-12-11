@@ -260,7 +260,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       subtitle: 'Học đa phương tiện + Viết kịch bản & Lồng tiếng AI tiếng Việt',
       envVar: 'GEMINI_API_KEY',
       configured: Boolean(capabilities?.aiProviders.gemini.configured),
-      modelName: capabilities?.aiProviders.gemini.model || 'gemini-3.1-flash-lite',
+      modelName: capabilities?.aiProviders.gemini.model || 'gemini-3.5-flash',
     },
     {
       id: 'local_offline',

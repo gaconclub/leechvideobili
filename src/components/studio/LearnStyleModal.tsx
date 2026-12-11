@@ -354,7 +354,7 @@ export const LearnStyleModal: React.FC<LearnStyleModalProps> = ({
               </div>
 
               <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                AI sẽ trích 16 khung hình để phân tích màu sắc, ánh sáng, chất ảnh và góc quay. Sau khi phân tích xong, bạn có thể xem trước rồi bấm <strong>Lưu phong cách</strong> để dùng cho các phiên làm việc sau hoặc xóa bỏ.
+                AI ({aiProvider === 'gemini' ? geminiModel || 'gemini-3.5-flash' : aiProvider}) sẽ trích nhanh khung hình &amp; đoạn video mẫu để phân tích màu sắc, ánh sáng, chất ảnh và góc quay. Sau khi phân tích xong, bạn có thể xem trước rồi bấm <strong>Lưu phong cách</strong> để dùng cho các phiên làm việc sau hoặc xóa bỏ.
               </p>
 
               {statusLabel && (

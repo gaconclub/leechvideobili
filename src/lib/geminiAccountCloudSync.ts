@@ -119,8 +119,8 @@ export async function loadGeminiVaultFromCloud(user: User): Promise<{
           isChairman: d?.isChairman === true,
           note: clampString(d?.note, 300),
           preferredModel: (() => {
-            const m = clampString(d?.preferredModel, 80, 'gemini-3.1-flash-lite');
-            return !m || m === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : m;
+            const m = clampString(d?.preferredModel, 80, 'gemini-3.5-flash');
+            return !m || m === 'gemini-4-hydrogen' ? 'gemini-3.5-flash' : m;
           })(),
         });
       }
@@ -221,8 +221,8 @@ export async function saveGeminiAccountToCloud(
   const cleanLabel = clampString(input.label, 120);
   const cleanApiKey = clampString(input.apiKey, 256);
   const cleanNote = clampString(input.note || '', 300);
-  const rawCleanModel = clampString(input.preferredModel || 'gemini-3.1-flash-lite', 80, 'gemini-3.1-flash-lite');
-  const cleanModel = !rawCleanModel || rawCleanModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : rawCleanModel;
+  const rawCleanModel = clampString(input.preferredModel || 'gemini-3.5-flash', 80, 'gemini-3.5-flash');
+  const cleanModel = !rawCleanModel || rawCleanModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash' : rawCleanModel;
 
   if (!cleanLabel || cleanApiKey.length < 16) return;
 

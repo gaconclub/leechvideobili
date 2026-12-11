@@ -392,10 +392,17 @@ export const QueueTable: React.FC<QueueTableProps> = ({
 
       {/* Table */}
       <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-400/20 bg-slate-50/70 dark:bg-[#0c1021]/80">
-        <table className="w-full text-left border-collapse">
+        <table className="w-full min-w-[860px] table-fixed text-left border-collapse">
+          <colgroup>
+            <col className="w-10" />
+            <col className="w-[34%]" />
+            <col className="w-[19%]" />
+            <col className="w-[29%]" />
+            <col className="w-[18%]" />
+          </colgroup>
           <thead>
             <tr className="border-b border-slate-200 dark:border-slate-400/15 bg-slate-100/80 dark:bg-[#131a35]/80 text-[11px] font-semibold text-slate-500 dark:text-slate-300">
-              <th className="py-2.5 pl-4 pr-2 w-9">
+              <th className="py-2.5 pl-4 pr-2">
                 <input
                   type="checkbox"
                   checked={allVisibleSelected}
@@ -410,9 +417,9 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                 />
               </th>
               <th className="py-2.5 px-2.5">Video</th>
-              <th className="py-2.5 px-2 w-36">Xóa logo</th>
-              <th className="py-2.5 px-2 w-60 min-w-[230px]">Tiến trình</th>
-              <th className="py-2.5 pl-2 pr-4 w-44 text-right">Thao tác</th>
+              <th className="py-2.5 px-2.5">Xóa logo</th>
+              <th className="py-2.5 px-2.5">Tiến trình</th>
+              <th className="py-2.5 pl-2.5 pr-4 text-right">Thao tác</th>
             </tr>
           </thead>
 
@@ -455,14 +462,14 @@ export const QueueTable: React.FC<QueueTableProps> = ({
 
                   {/* Video Info */}
                   <td className="py-3 px-2.5 align-middle">
-                    <div className="flex items-center gap-3 min-w-[230px]">
+                    <div className="flex items-center gap-3 min-w-0">
                       <ThumbnailImage pic={item.pic} title={item.title} />
                       <div className="min-w-0 flex-1">
                         <a
                           href={item.sourceUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="font-semibold text-slate-900 dark:text-white hover:text-cyan-600 dark:hover:text-cyan-300 transition-colors line-clamp-1"
+                          className="font-semibold text-slate-900 dark:text-white hover:text-cyan-600 dark:hover:text-cyan-300 transition-colors line-clamp-2 leading-snug"
                           title={item.title}
                         >
                           {item.partTitle
@@ -474,7 +481,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                             {platformName}
                           </span>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono">{item.bvid}</span>
+                          <span className="font-mono truncate max-w-[110px]">{item.bvid}</span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">
                             {formatDuration(item.duration)}
@@ -501,7 +508,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                   </td>
 
                   {/* Watermark */}
-                  <td className="py-3 px-2 align-middle">
+                  <td className="py-3 px-2.5 align-middle">
                     <select
                       disabled={
                         isBusy ||
@@ -576,7 +583,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                   </td>
 
                   {/* Status & Progress */}
-                  <td className="py-3 px-2 align-middle">
+                  <td className="py-3 px-2.5 align-middle">
                     {item.status === 'idle' && (
                       <span className="px-2 py-0.5 rounded-lg bg-slate-200/70 dark:bg-white/5 text-slate-600 dark:text-slate-300 text-[11px]">
                         Sẵn sàng
@@ -592,7 +599,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                     {(item.status === 'downloading' ||
                       item.status === 'processing' ||
                       item.status === 'paused') && (
-                      <div className="space-y-1.5 min-w-[215px] w-full max-w-[250px]">
+                      <div className="space-y-1.5 w-full">
                         <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono tabular-nums">
                           <span
                             className={`font-sans font-semibold truncate ${
@@ -712,7 +719,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                         )}
                         {item.saveError && (
                           <p
-                            className="text-[10px] text-amber-600 dark:text-amber-300 truncate max-w-[140px]"
+                            className="text-[10px] text-amber-600 dark:text-amber-300 truncate max-w-full"
                             title={item.saveError}
                           >
                             {item.saveError}
@@ -723,7 +730,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
 
                     {item.status === 'error' && (
                       <div
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30 text-[11px] font-semibold max-w-[155px]"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30 text-[11px] font-semibold max-w-full"
                         title={item.error}
                       >
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -733,7 +740,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                   </td>
 
                   {/* Actions */}
-                  <td className="py-3 pl-2 pr-4 align-middle text-right">
+                  <td className="py-3 pl-2.5 pr-4 align-middle text-right">
                     <div className="inline-flex items-center justify-end gap-1">
                       {item.status === 'completed' && item.jobId ? (
                         <button

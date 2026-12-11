@@ -223,7 +223,7 @@ export const GeminiApiSettingsTab: React.FC = () => {
           note: trimmedNote,
           preferredModel:
             !createdAcc.preferredModel || createdAcc.preferredModel === 'gemini-4-hydrogen'
-              ? 'gemini-3.1-flash-lite'
+              ? 'gemini-3.5-flash'
               : createdAcc.preferredModel,
         };
         if (cloudUser?.emailVerified) {
@@ -769,6 +769,10 @@ export const GeminiApiSettingsTab: React.FC = () => {
 
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                       <span>{acc.source === 'env' ? 'Nguồn: Hệ thống (.env)' : 'Nguồn: API Key tùy chỉnh'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono text-cyan-700 dark:text-cyan-300">
+                        Model: {acc.preferredModel || 'gemini-3.5-flash'}
+                      </span>
                       {acc.quotaStatus && (
                         <>
                           <span aria-hidden="true">·</span>
