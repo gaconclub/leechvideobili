@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.69",
+    "version": "1.0.70",
     "date": "11/12/2026",
-    "title": "refactor(studio): improve Gemini model handling and error management",
+    "title": "feat(ai): upgrade Gemini models and add local motion analysis",
     "changes": [
-      "refactor(studio): improve Gemini model handling and error management"
+      "feat(ai): upgrade Gemini models and add local motion analysis"
     ]
   },
   {

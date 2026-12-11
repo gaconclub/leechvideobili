@@ -626,7 +626,7 @@ async function detectChineseSubtitleRegion(
     });
 
     const result = await runGeminiWithModelFallback<any>({
-      models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+      models: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen'],
       rounds: 1,
       baseBackoffMs: 1000,
       distributeKeys: true,
@@ -881,7 +881,7 @@ async function repairUntranslatedSegmentsWithGemini(params: {
 
     try {
       const repaired = await runGeminiWithModelFallback<any[]>({
-        models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+        models: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen'],
         rounds: 2,
         baseBackoffMs: 1400,
         distributeKeys: true,
@@ -981,7 +981,7 @@ async function polishVietnameseDialogueWithGemini(params: {
 
     try {
       const corrections = await runGeminiWithModelFallback<any[]>({
-        models: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+        models: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen'],
         rounds: 2,
         baseBackoffMs: 1200,
         distributeKeys: true,
@@ -1161,7 +1161,7 @@ async function transcribeAndTranslateChunk(params: {
 
   // Single-pass unified audio ASR + contextual translation (cuts 50% requests & 50% audio tokens!)
   let segments = await runTranslatePass(
-    ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+    ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen'],
     '',
     true
   );
@@ -1197,7 +1197,7 @@ async function transcribeAndTranslateChunk(params: {
     if (rawTranscript.length >= 6) {
       onNotice?.('Đang đối chiếu & dịch từ bản nhận dạng lời thoại chi tiết...');
       segments = await runTranslatePass(
-        ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+        ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen'],
         rawTranscript,
         false,
         'IMPORTANT: Translate ALL lines from the provided timestamped ASR transcript accurately.'

@@ -692,9 +692,130 @@ def task_ocr(
     }, out_path)
 
 
+def _load_motion_grid_frame(fpath: str):
+    """Load compact 120x120 grayscale float32 frame for fast 3x3 spatial motion & shot-cut analysis."""
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
+        if img is not None and img.size > 0:
+            small = cv2.resize(img, (120, 120), interpolation=cv2.INTER_AREA)
+            return small.astype(np.float32)
+    except Exception:
+        pass
+    try:
+        import numpy as np
+        from PIL import Image
+        with Image.open(fpath) as im:
+            small = im.convert("L").resize((120, 120))
+            return np.asarray(small, dtype=np.float32)
+    except Exception:
+        return None
+
+
+def task_motion(frames_dir: str, fps: float, out_path: str | None) -> None:
+    if not os.path.isdir(frames_dir):
+        emit_json({"ok": False, "error": f"Frames dir not found: {frames_dir}"}, out_path)
+        sys.exit(1)
+
+    frame_paths = sorted(glob.glob(os.path.join(frames_dir, "*.jpg")))
+    if not frame_paths:
+        frame_paths = sorted(glob.glob(os.path.join(frames_dir, "*.png")))
+
+    if not frame_paths:
+        emit_json({"ok": True, "framesScanned": 0, "frames": []}, out_path)
+        return
+
+    import numpy as np
+
+    safe_fps = max(0.2, float(fps or 2.0))
+    step_sec = 1.0 / safe_fps
+    prev_arr = None
+    prev_zone = ""
+    frames_out: list[dict] = []
+
+    h_labels = ["trái", "giữa", "phải"]
+    v_labels = ["trên", "giữa", "dưới"]
+
+    for idx, fpath in enumerate(frame_paths):
+        arr = _load_motion_grid_frame(fpath)
+        ts = round(idx * step_sec, 2)
+        if arr is None:
+            continue
+
+        if prev_arr is None:
+            prev_arr = arr
+            frames_out.append({
+                "sec": ts,
+                "score": 0.0,
+                "isCut": False,
+                "isCameraPan": False,
+                "activeZone": "khung hình mở đầu",
+                "trajectory": "",
+            })
+            continue
+
+        diff = np.abs(arr - prev_arr)
+        mean_diff = float(np.mean(diff))
+        active_ratio = float(np.mean(diff >= 14.0))
+
+        # 3x3 spatial zone energy (each cell 40x40 of 120x120)
+        zone_energies = np.zeros((3, 3), dtype=np.float32)
+        for r in range(3):
+            for c in range(3):
+                cell = diff[r * 40 : (r + 1) * 40, c * 40 : (c + 1) * 40]
+                zone_energies[r, c] = float(np.mean(cell))
+
+        flat = zone_energies.reshape(-1)
+        max_cell = float(np.max(flat))
+        med_cell = float(np.median(flat))
+        hot_cells = int(np.sum(flat >= max(8.0, mean_diff * 0.85)))
+
+        is_cut = bool(mean_diff >= 26.0 and active_ratio >= 0.42)
+        is_pan = bool(not is_cut and hot_cells >= 7 and mean_diff >= 6.5)
+
+        best_idx = int(np.argmax(flat))
+        br, bc = divmod(best_idx, 3)
+        zone_name = f"{v_labels[br]}-{h_labels[bc]}"
+        if is_cut:
+            active_zone = "chuyển cảnh cắt góc mới"
+            traj = ""
+        elif mean_diff < 2.2:
+            active_zone = "tĩnh / ít chuyển động"
+            traj = ""
+        elif is_pan:
+            active_zone = "toàn khung hình (lia/rung máy)"
+            traj = ""
+        else:
+            active_zone = f"vùng {zone_name}"
+            traj = f"{prev_zone} -> {zone_name}" if prev_zone and prev_zone != zone_name and not prev_zone.startswith("chuyển") else ""
+            if max_cell > med_cell * 1.45:
+                prev_zone = zone_name
+
+        if is_cut:
+            prev_zone = ""
+
+        frames_out.append({
+            "sec": ts,
+            "score": round(mean_diff, 2),
+            "activeRatio": round(active_ratio, 3),
+            "isCut": is_cut,
+            "isCameraPan": is_pan,
+            "activeZone": active_zone,
+            "trajectory": traj,
+        })
+        prev_arr = arr
+
+    emit_json({
+        "ok": True,
+        "framesScanned": len(frames_out),
+        "frames": frames_out,
+    }, out_path)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Local Offline ASR & Hardsub OCR Worker")
-    parser.add_argument("--task", required=True, choices=["check", "asr", "ocr"])
+    parser = argparse.ArgumentParser(description="Local Offline ASR, Hardsub OCR & Spatial Motion Worker")
+    parser.add_argument("--task", required=True, choices=["check", "asr", "ocr", "motion"])
     parser.add_argument("--audio", default="")
     parser.add_argument("--model", default="small")
     parser.add_argument("--cpu-threads", type=int, default=6)
@@ -722,6 +843,8 @@ def main() -> None:
                 out_path,
                 probe_only=bool(args.probe_only),
             )
+        elif args.task == "motion":
+            task_motion(args.frames_dir, args.fps, out_path)
     except Exception as exc:
         emit_json({"ok": False, "error": str(exc)}, out_path)
         sys.exit(1)

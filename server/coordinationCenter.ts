@@ -4557,7 +4557,7 @@ export async function postMeetingRoomMessage(params: {
         .filter(Boolean)
         .join('\n');
 
-      const candidateModels = ['gemini-3.1-flash-lite'];
+      const candidateModels = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite'];
 
       const { result: chatResult, account: usedAccount, switchedFromLabel } =
         await executeWithGeminiKeyFailover(

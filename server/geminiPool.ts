@@ -49,6 +49,7 @@ const STORE_FILE = path.join(DATA_DIR, 'gemini_accounts.json');
 let roundRobinCursor = 0;
 let failoverRoundRobinCursor = 0;
 const quotaCooldownUntil = new Map<string, number>();
+const transientOverloadCooldownUntil = new Map<string, number>();
 
 function resolve429CooldownMs(rawErr: string): number {
   const lower = rawErr.toLowerCase();
@@ -353,7 +354,7 @@ export function isGeminiKeyExhaustedOrAuthError(err: any): boolean {
 export function isGeminiTransientOverloadError(err: any): boolean {
   const status = Number(err?.status ?? err?.code ?? err?.error?.code ?? 0);
   const raw = String(err?.message || err || '').toLowerCase();
-  if (status === 503 || status === 500 || status === 502 || status === 504) return true;
+  if (status === 503 || status === 500 || status === 502 || status === 504 || status === 408) return true;
   return (
     raw.includes('503') ||
     raw.includes('"code":503') ||
@@ -367,8 +368,25 @@ export function isGeminiTransientOverloadError(err: any): boolean {
     raw.includes('"status":"internal"') ||
     raw.includes('econnreset') ||
     raw.includes('etimedout') ||
+    raw.includes('timeout') ||
+    raw.includes('timed out') ||
+    raw.includes('aborted') ||
     raw.includes('socket hang up') ||
     raw.includes('fetch failed')
+  );
+}
+
+export function isGeminiModelUnavailable404Error(err: any): boolean {
+  const status = Number(err?.status ?? err?.code ?? err?.error?.code ?? 0);
+  const raw = String(err?.message || err || '').toLowerCase();
+  if (status === 404) return true;
+  return (
+    raw.includes('404') ||
+    raw.includes('not_found') ||
+    raw.includes('not found') ||
+    raw.includes('no longer available') ||
+    raw.includes('new users') ||
+    raw.includes('not supported for generatecontent')
   );
 }
 
@@ -395,12 +413,22 @@ export function formatFriendlyGeminiError(err: any): string {
     }
   }
 
+  const lowerRaw = raw.toLowerCase();
+  const isExplicit503 =
+    parsedCode === 503 ||
+    parsedStatus === 'UNAVAILABLE' ||
+    lowerRaw.includes('503') ||
+    lowerRaw.includes('unavailable') ||
+    lowerRaw.includes('high demand') ||
+    lowerRaw.includes('overloaded');
+  if (!isExplicit503 && (lowerRaw.includes('aborted') || lowerRaw.includes('timeout') || lowerRaw.includes('timed out') || lowerRaw.includes('deadline'))) {
+    return 'Kết nối Gemini AI bị quá thời gian chờ phản hồi (Timeout). Hãy bấm "Thử lại" ngay.';
+  }
   if (isGeminiTransientOverloadError(err) || parsedCode === 503 || parsedStatus === 'UNAVAILABLE') {
     return 'Máy chủ Gemini AI đang quá tải tạm thời (503 UNAVAILABLE). Hệ thống đã tự thử lại & chuyển model dự phòng nhưng vẫn nghẽn — hãy đợi vài giây rồi bấm "Thử lại".';
   }
   if (isGeminiKeyExhaustedOrAuthError(err)) {
-    const lower = raw.toLowerCase();
-    if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    if (lowerRaw.includes('429') || lowerRaw.includes('resource_exhausted') || lowerRaw.includes('quota')) {
       return 'Tài khoản Gemini API đang chạm hạn mức lượt gọi (429). Hãy đợi ít phút hoặc thêm API Key dự phòng trong Cài đặt > Kết nối API Gemini.';
     }
     return 'API Key Gemini không hợp lệ hoặc không có quyền truy cập (401/403). Vui lòng kiểm tra lại trong Cài đặt > Kết nối API Gemini.';
@@ -473,15 +501,19 @@ export function listOrderedGeminiAccountsForFailover(opts?: {
   const unique = Array.from(byKey.values());
   const priorityId = opts?.preferredAccountId || chairmanId;
 
+  const now = Date.now();
+  const isTransientCooling = (id: string) => (transientOverloadCooldownUntil.get(id) || 0) > now;
+
   const rank = (c: (typeof unique)[number]): number => {
-    if (c.coolingDown) return 4;
+    if (c.coolingDown) return 5;
+    if (isTransientCooling(c.id)) return 3;
     const isHealthy = c.status === 'healthy' || c.status === 'untested';
     if (!opts?.distributeKeys && c.id === priorityId && isHealthy) return 0;
     if (c.status === 'healthy') return 1;
     if (c.status === 'untested') return 2;
-    if (c.status === 'error') return 3;
-    if (c.status === 'quota_exceeded') return 4;
-    return 5; // auth_error last
+    if (c.status === 'error') return 4;
+    if (c.status === 'quota_exceeded') return 5;
+    return 6; // auth_error last
   };
 
   unique.sort((a, b) => {
@@ -494,7 +526,7 @@ export function listOrderedGeminiAccountsForFailover(opts?: {
 
   if (opts?.distributeKeys) {
     const healthyNonCooling = unique.filter(
-      (c) => !c.coolingDown && (c.status === 'healthy' || c.status === 'untested')
+      (c) => !c.coolingDown && !isTransientCooling(c.id) && (c.status === 'healthy' || c.status === 'untested')
     );
     if (healthyNonCooling.length > 1) {
       const offset = failoverRoundRobinCursor % healthyNonCooling.length;
@@ -532,6 +564,7 @@ export async function executeWithGeminiKeyFailover<T>(
     distributeKeys?: boolean;
     label?: string;
     transientRetries?: number;
+    maxTransientKeyAttempts?: number;
   }
 ): Promise<{
   result: T;
@@ -543,18 +576,19 @@ export async function executeWithGeminiKeyFailover<T>(
 
   const runWithTransientRetry = async (
     ai: GoogleGenAI,
-    account: { id: string; label: string; apiKey: string }
+    account: { id: string; label: string; apiKey: string },
+    retriesCount: number
   ): Promise<T> => {
     let lastErr: any;
-    for (let attempt = 0; attempt <= transientRetries; attempt += 1) {
+    for (let attempt = 0; attempt <= retriesCount; attempt += 1) {
       try {
         return await runner({ ai, account });
       } catch (err: any) {
         lastErr = err;
-        if (isGeminiTransientOverloadError(err) && attempt < transientRetries) {
-          const waitMs = Math.round(1400 * Math.pow(1.8, attempt) + Math.random() * 500);
+        if (isGeminiTransientOverloadError(err) && attempt < retriesCount) {
+          const waitMs = Math.round(1100 * Math.pow(1.6, attempt) + Math.random() * 400);
           console.warn(
-            `[Gemini Transient 503] ${opts?.label || 'request'} quá tải tạm thời (lần ${attempt + 1}/${transientRetries + 1}), tự thử lại sau ${waitMs}ms...`
+            `[Gemini Transient 503] ${opts?.label || 'request'} quá tải tạm thời (lần ${attempt + 1}/${retriesCount + 1}), tự thử lại sau ${waitMs}ms...`
           );
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
@@ -573,7 +607,7 @@ export async function executeWithGeminiKeyFailover<T>(
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
     const account = { id: 'override', label: 'API Key tùy chỉnh', apiKey: overrideKey };
-    const result = await runWithTransientRetry(ai, account);
+    const result = await runWithTransientRetry(ai, account, Math.max(1, transientRetries));
     return {
       result,
       account,
@@ -590,14 +624,19 @@ export async function executeWithGeminiKeyFailover<T>(
       'Chưa phát hiện tài khoản Gemini API khả dụng trên máy chủ. Hãy thêm API Key trong Cài đặt > Kết nối API Gemini hoặc Settings > Secrets.'
     );
   }
+  const effectiveTransientRetries =
+    candidates.length <= 1 ? Math.max(1, transientRetries) : transientRetries;
 
   const failedAccounts: { id: string; label: string; error: string }[] = [];
   let lastQuotaOrAuthErr: any = null;
   let lastTransientErr: any = null;
-  // 503 overload is almost always model/region-wide rather than key-specific:
-  // probe at most 2 distinct keys before bubbling up so model fallback switches immediately.
-  const max503KeyAttempts = Math.min(candidates.length, 2);
+  let last404Err: any = null;
+  // Bursty 503 spikes often affect only 15-25% of requests/keys at a given second;
+  // rotate across up to 6 distinct healthy keys with brief jitter before giving up on the model.
+  const max503KeyAttempts = Math.min(candidates.length, Math.max(2, opts?.maxTransientKeyAttempts ?? 6));
+  const max404KeyAttempts = Math.min(candidates.length, 3);
   let transient503Count = 0;
+  let model404Count = 0;
 
   for (let i = 0; i < candidates.length; i += 1) {
     const acc = candidates[i];
@@ -609,7 +648,7 @@ export async function executeWithGeminiKeyFailover<T>(
     const startedAt = Date.now();
     try {
       const account = { id: acc.id, label: acc.label, apiKey: acc.apiKey };
-      const result = await runWithTransientRetry(ai, account);
+      const result = await runWithTransientRetry(ai, account, effectiveTransientRetries);
       const latencyMs = Date.now() - startedAt;
       recordGeminiAccountUsage(acc.id, true, { latencyMs });
 
@@ -652,9 +691,24 @@ export async function executeWithGeminiKeyFailover<T>(
       if (isGeminiTransientOverloadError(err)) {
         lastTransientErr = err;
         transient503Count += 1;
+        // Put this key on a short 22s cooldown so concurrent/next requests naturally prefer other keys
+        transientOverloadCooldownUntil.set(acc.id, Date.now() + 22_000);
         if (i < candidates.length - 1 && transient503Count < max503KeyAttempts) {
+          const hopDelayMs = transient503Count <= 1 ? 250 : Math.min(1200, 450 + transient503Count * 220);
           console.warn(
-            `[Gemini Pool 503 Failover] Key "${acc.label}" quá tải tạm thời (503) -> Thử ngay key tiếp theo "${candidates[i + 1].label}" (${opts?.label || 'request'})...`
+            `[Gemini Pool 503 Failover] Key "${acc.label}" quá tải/timeout (${transient503Count}/${max503KeyAttempts}) -> Chuyển key "${candidates[i + 1].label}" sau ${hopDelayMs}ms (${opts?.label || 'request'})...`
+          );
+          await new Promise((r) => setTimeout(r, hopDelayMs));
+          continue;
+        }
+        throw err;
+      }
+      if (isGeminiModelUnavailable404Error(err)) {
+        last404Err = err;
+        model404Count += 1;
+        if (i < candidates.length - 1 && model404Count < max404KeyAttempts) {
+          console.warn(
+            `[Gemini Pool 404 Failover] Key "${acc.label}" không khả dụng với model này (404) -> Thử key "${candidates[i + 1].label}"...`
           );
           continue;
         }
@@ -678,7 +732,7 @@ export async function executeWithGeminiKeyFailover<T>(
     throw exhaustedErr;
   }
 
-  throw lastQuotaOrAuthErr || lastTransientErr;
+  throw lastQuotaOrAuthErr || lastTransientErr || last404Err;
 }
 
 export function resolveChairmanGeminiAccount(overrideChairmanId?: string): {
@@ -855,6 +909,7 @@ export function recordGeminiAccountUsage(
 
   if (ok) {
     quotaCooldownUntil.delete(accountId);
+    transientOverloadCooldownUntil.delete(accountId);
   } else if (isQuota429) {
     quotaCooldownUntil.set(accountId, now + resolve429CooldownMs(rawErr));
   }

@@ -2698,3 +2698,572 @@ export async function callLocalOllamaChat(params: {
   });
 }
 
+export type LocalMotionIntensity = 'static' | 'low' | 'medium' | 'high' | 'rapid';
+
+export interface LocalAnalyzedShot {
+  shotIndex: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  timeRange: string;
+  avgMotionScore: number;
+  peakMotionSec: number;
+  peakMotionScore: number;
+  motionIntensity: LocalMotionIntensity;
+  cameraHint: string;
+  spatialZoneHint: string;
+  dialogueText: string;
+  onScreenSubText: string;
+  audioActivityHint: string;
+}
+
+export interface LocalVideoStructureAnalysis {
+  durationSec: number;
+  shots: LocalAnalyzedShot[];
+  cutTimestamps: number[];
+  speechSegments: { startSec: number; endSec: number; text: string }[];
+  ocrSegments: { startSec: number; endSec: number; text: string }[];
+  audioBursts: { startSec: number; endSec: number }[];
+  usedWhisper: boolean;
+  usedOcr: boolean;
+  usedSpatialMotion: boolean;
+  formattedDossier: string;
+  elapsedMs: number;
+}
+
+function fmtSecLocalMmSs(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const mm = String(Math.floor(safe / 60)).padStart(2, '0');
+  const ss = String(safe % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+function classifyMotionIntensity(avgMafd: number, peakMafd: number): LocalMotionIntensity {
+  if (avgMafd < 0.7 && peakMafd < 1.5) return 'static';
+  if (avgMafd < 2.2 && peakMafd < 4.5) return 'low';
+  if (avgMafd < 6.0 && peakMafd < 11.0) return 'medium';
+  if (avgMafd < 12.5 && peakMafd < 20.0) return 'high';
+  return 'rapid';
+}
+
+function describeMotionIntensityVi(level: LocalMotionIntensity): string {
+  switch (level) {
+    case 'static':
+      return 'Gần như tĩnh / giữ khung cố định';
+    case 'low':
+      return 'Chuyển động nhẹ (biểu cảm / cử chỉ nhỏ)';
+    case 'medium':
+      return 'Chuyển động vừa (di chuyển / thao tác rõ)';
+    case 'high':
+      return 'Chuyển động mạnh / nhanh';
+    case 'rapid':
+      return 'Chuyển động cực nhanh / dồn dập';
+  }
+}
+
+export async function analyzeVideoStructureWithLocalAi(params: {
+  videoPath: string;
+  durationSec: number;
+  hasAudio?: boolean;
+  videoTitle?: string;
+  workDir?: string;
+  enableWhisper?: boolean;
+  enableOcr?: boolean;
+  enablePythonSpatialMotion?: boolean;
+  signal?: AbortSignal;
+}): Promise<LocalVideoStructureAnalysis> {
+  const startedAt = Date.now();
+  const durationSec = Math.max(1, Number(params.durationSec || 0));
+  const hasAudio = params.hasAudio !== false;
+  const ownWorkDir = !params.workDir;
+  const workDir =
+    params.workDir ||
+    path.join(os.tmpdir(), 'bili-downloads', `local_struct_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const filteredWavPath = path.join(workDir, 'local_struct_filtered_16k.wav');
+
+  try {
+    throwIfAborted(params.signal);
+
+    // 1. Run FFmpeg shot-cut + continuous motion energy AND AI Local vocal-filtered audio + silencedetect in parallel
+    const videoScanPromise = spawnAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        params.videoPath,
+        '-vf',
+        'fps=3,scale=160:-2,scdet=t=9,metadata=mode=print:file=-',
+        '-f',
+        'null',
+        '-',
+      ],
+      {
+        hardTimeoutMs: Math.max(20_000, Math.min(120_000, Math.round(durationSec * 800) + 15_000)),
+        inactivityTimeoutMs: 25_000,
+        signal: params.signal,
+      }
+    ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+
+    const audioScanPromise = hasAudio
+      ? spawnAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            params.videoPath,
+            '-vn',
+            '-t',
+            String(Math.min(360, Math.ceil(durationSec) + 2)),
+            '-af',
+            'highpass=f=85,lowpass=f=7600,dynaudnorm=f=150:g=13,silencedetect=n=-32dB:d=0.4',
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            '-c:a',
+            'pcm_s16le',
+            filteredWavPath,
+          ],
+          {
+            hardTimeoutMs: Math.max(18_000, Math.min(90_000, Math.round(durationSec * 500) + 12_000)),
+            inactivityTimeoutMs: 25_000,
+            signal: params.signal,
+          }
+        ).catch(() => ({ code: 1, stdout: '', stderr: '' }))
+      : Promise.resolve({ code: 1, stdout: '', stderr: '' });
+
+    const [videoScanRes, audioScanRes, pyInfo] = await Promise.all([
+      videoScanPromise,
+      audioScanPromise,
+      resolveLocalAiPython(false).catch(() => ({
+        py: null,
+        fasterWhisperInstalled: false,
+        rapidOcrInstalled: false,
+      })),
+    ]);
+
+    // 2. Parse FFmpeg scdet frame metadata (pts_time, lavfi.scd.mafd, lavfi.scd.score)
+    const samplePoints: { sec: number; mafd: number; isCut: boolean }[] = [];
+    let curSec = 0;
+    let curMafd = 0;
+    let curIsCut = false;
+    const flushSample = (seenAny: boolean) => {
+      if (!seenAny) return;
+      samplePoints.push({ sec: curSec, mafd: curMafd, isCut: curIsCut });
+    };
+    let seenMetric = false;
+    for (const rawLine of String(videoScanRes.stdout || '').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const ptsM = line.match(/^frame:\d+\s+pts:\d+\s+pts_time:([0-9.]+)/);
+      if (ptsM) {
+        flushSample(seenMetric);
+        curSec = Math.max(0, Number(ptsM[1]) || 0);
+        curMafd = 0;
+        curIsCut = false;
+        seenMetric = true;
+        continue;
+      }
+      const mafdM = line.match(/^lavfi\.scd\.mafd=([0-9.]+)/);
+      if (mafdM) {
+        curMafd = Math.max(0, Number(mafdM[1]) || 0);
+        seenMetric = true;
+        continue;
+      }
+      const scdScoreM = line.match(/^lavfi\.scd\.score=([0-9.]+)/);
+      if (scdScoreM && Number(scdScoreM[1]) >= 9.0) {
+        curIsCut = true;
+        seenMetric = true;
+      }
+    }
+    flushSample(seenMetric);
+
+    // 3. Parse FFmpeg silencedetect to find active non-silent audio bursts
+    const silences: { start: number; end: number }[] = [];
+    let pendingSilenceStart: number | null = null;
+    for (const rawLine of String(audioScanRes.stderr || '').split(/\r?\n/)) {
+      const sM = rawLine.match(/silence_start:\s*([0-9.]+)/);
+      if (sM) {
+        pendingSilenceStart = Math.max(0, Number(sM[1]) || 0);
+        continue;
+      }
+      const eM = rawLine.match(/silence_end:\s*([0-9.]+)/);
+      if (eM) {
+        const end = Math.max(0, Number(eM[1]) || 0);
+        const start = pendingSilenceStart ?? Math.max(0, end - 0.5);
+        silences.push({ start, end });
+        pendingSilenceStart = null;
+      }
+    }
+    if (pendingSilenceStart !== null && pendingSilenceStart < durationSec) {
+      silences.push({ start: pendingSilenceStart, end: durationSec });
+    }
+    const audioBursts: { startSec: number; endSec: number }[] = [];
+    if (hasAudio && audioScanRes.code === 0) {
+      let cursor = 0;
+      for (const sil of silences.sort((a, b) => a.start - b.start)) {
+        if (sil.start - cursor >= 0.35) {
+          audioBursts.push({
+            startSec: Number(cursor.toFixed(2)),
+            endSec: Number(Math.min(durationSec, sil.start).toFixed(2)),
+          });
+        }
+        cursor = Math.max(cursor, sil.end);
+      }
+      if (durationSec - cursor >= 0.35) {
+        audioBursts.push({
+          startSec: Number(cursor.toFixed(2)),
+          endSec: Number(durationSec.toFixed(2)),
+        });
+      }
+    }
+
+    // 4. Build initial cut timestamps from FFmpeg visual cuts, filtering tiny flash-frames (< 1.5s)
+    const rawCuts = samplePoints
+      .filter((p) => p.isCut && p.sec >= 1.2 && p.sec <= durationSec - 1.0)
+      .map((p) => Number(p.sec.toFixed(2)));
+    const cutTimestamps: number[] = [];
+    for (const c of rawCuts) {
+      const prev = cutTimestamps.length > 0 ? cutTimestamps[cutTimestamps.length - 1] : 0;
+      if (c - prev >= 1.5) {
+        cutTimestamps.push(c);
+      }
+    }
+
+    // Gently subdivide long uninterrupted takes (> 14s) at motion-valley or midpoint so motion tracking keeps high resolution
+    const rawBoundaries = [0, ...cutTimestamps, durationSec];
+    const finalBoundaries: number[] = [0];
+    for (let i = 0; i < rawBoundaries.length - 1; i += 1) {
+      const s = rawBoundaries[i];
+      const e = rawBoundaries[i + 1];
+      const span = e - s;
+      if (span > 14) {
+        const subCount = Math.min(8, Math.ceil(span / 10));
+        const subStep = span / subCount;
+        for (let k = 1; k < subCount; k += 1) {
+          const target = s + k * subStep;
+          const nearby = samplePoints.filter((p) => Math.abs(p.sec - target) <= 1.8);
+          let bestSec = target;
+          if (nearby.length > 0) {
+            // Prefer splitting near natural motion pause (minimum mafd) or subtle audio pause
+            nearby.sort((a, b) => a.mafd - b.mafd);
+            bestSec = nearby[0].sec;
+          }
+          const prevB = finalBoundaries[finalBoundaries.length - 1];
+          if (bestSec - prevB >= 2.0 && e - bestSec >= 2.0) {
+            finalBoundaries.push(Number(bestSec.toFixed(2)));
+          }
+        }
+      }
+      if (i < rawBoundaries.length - 2) {
+        const prevB = finalBoundaries[finalBoundaries.length - 1];
+        if (e - prevB >= 1.2) {
+          finalBoundaries.push(Number(e.toFixed(2)));
+        }
+      }
+    }
+    if (durationSec - finalBoundaries[finalBoundaries.length - 1] >= 0.4) {
+      finalBoundaries.push(Number(durationSec.toFixed(2)));
+    } else if (finalBoundaries.length >= 2) {
+      finalBoundaries[finalBoundaries.length - 1] = Number(durationSec.toFixed(2));
+    } else {
+      finalBoundaries.push(Number(durationSec.toFixed(2)));
+    }
+
+    // Cap extreme montage videos to <= 36 crisp shots by merging lowest-contrast neighbors
+    while (finalBoundaries.length - 1 > 36) {
+      let shortestIdx = 1;
+      let shortestDur = Infinity;
+      for (let i = 1; i < finalBoundaries.length - 1; i += 1) {
+        const mergedDur = finalBoundaries[i + 1] - finalBoundaries[i - 1];
+        if (mergedDur < shortestDur) {
+          shortestDur = mergedDur;
+          shortestIdx = i;
+        }
+      }
+      finalBoundaries.splice(shortestIdx, 1);
+    }
+
+    // 5. Optional Faster-Whisper ASR on filtered WAV (only if installed locally & not disabled)
+    let speechSegments: { startSec: number; endSec: number; text: string }[] = [];
+    let usedWhisper = false;
+    const allowWhisper = params.enableWhisper !== false && hasAudio && pyInfo.py && pyInfo.fasterWhisperInstalled && fs.existsSync(filteredWavPath);
+    if (allowWhisper) {
+      const whisperRes = await Promise.race([
+        transcribeAudioWithLocalWhisper({
+          audioPath: filteredWavPath,
+          model: 'small',
+          workDir,
+          durationSec,
+          hintLanguage: /[\u4e00-\u9fff]/.test(params.videoTitle || '') ? 'zh' : 'auto',
+          signal: params.signal,
+        }).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), Math.min(45_000, Math.max(18_000, durationSec * 500)))),
+      ]);
+      if (whisperRes?.segments?.length) {
+        speechSegments = whisperRes.segments.map((s) => ({
+          startSec: s.startSec,
+          endSec: s.endSec,
+          text: s.text,
+        }));
+        usedWhisper = true;
+      }
+    }
+
+    // 6. Optional compact Python 3x3 spatial motion + RapidOCR (only on representative 1fps capped <= 40 frames for speed)
+    let spatialMotionFrames: {
+      sec: number;
+      score: number;
+      isCut: boolean;
+      isCameraPan: boolean;
+      activeZone: string;
+      trajectory: string;
+    }[] = [];
+    let ocrSegments: { startSec: number; endSec: number; text: string }[] = [];
+    let usedSpatialMotion = false;
+    let usedOcr = false;
+
+    const wantOcr = params.enableOcr !== false && Boolean(pyInfo.py && pyInfo.rapidOcrInstalled);
+    const wantSpatialMotion = params.enablePythonSpatialMotion !== false && Boolean(pyInfo.py);
+    if (wantSpatialMotion || wantOcr) {
+      const analysisFramesDir = path.join(workDir, 'motion_ocr_frames');
+      fs.mkdirSync(analysisFramesDir, { recursive: true });
+      try {
+        const targetAnalysisFps = Math.max(0.35, Math.min(1.5, 36 / durationSec));
+        const ffFramesRes = await spawnAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            params.videoPath,
+            '-vf',
+            `fps=${targetAnalysisFps.toFixed(3)},scale=320:-2`,
+            '-frames:v',
+            '40',
+            '-q:v',
+            '6',
+            path.join(analysisFramesDir, 'f_%04d.jpg'),
+          ],
+          { hardTimeoutMs: 25_000, inactivityTimeoutMs: 15_000, signal: params.signal }
+        ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+
+        if (ffFramesRes.code === 0 && pyInfo.py) {
+          if (wantSpatialMotion) {
+            const motionOutJson = path.join(workDir, 'local_motion_grid.json');
+            const mRes = await spawnAsync(
+              pyInfo.py.cmd,
+              [
+                ...pyInfo.py.prefixArgs,
+                getLocalAsrOcrScriptPath(),
+                '--task',
+                'motion',
+                '--frames-dir',
+                analysisFramesDir,
+                '--fps',
+                String(targetAnalysisFps),
+                '--out',
+                motionOutJson,
+              ],
+              { hardTimeoutMs: 18_000, signal: params.signal }
+            ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+            if (mRes.code === 0 && fs.existsSync(motionOutJson)) {
+              try {
+                const parsedM = JSON.parse(await fs.promises.readFile(motionOutJson, 'utf8'));
+                if (parsedM?.ok && Array.isArray(parsedM.frames)) {
+                  spatialMotionFrames = parsedM.frames;
+                  usedSpatialMotion = spatialMotionFrames.length > 0;
+                }
+              } catch {
+                // ignore malformed motion json
+              }
+            }
+          }
+
+          if (wantOcr && speechSegments.length === 0) {
+            const ocrOutJson = path.join(workDir, 'local_struct_ocr.json');
+            const oRes = await spawnAsync(
+              pyInfo.py.cmd,
+              [
+                ...pyInfo.py.prefixArgs,
+                getLocalAsrOcrScriptPath(),
+                '--task',
+                'ocr',
+                '--frames-dir',
+                analysisFramesDir,
+                '--fps',
+                String(targetAnalysisFps),
+                '--y-offset-pct',
+                '62',
+                '--h-ratio-pct',
+                '38',
+                '--out',
+                ocrOutJson,
+              ],
+              { hardTimeoutMs: 25_000, signal: params.signal }
+            ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+            if (oRes.code === 0 && fs.existsSync(ocrOutJson)) {
+              try {
+                const parsedO = JSON.parse(await fs.promises.readFile(ocrOutJson, 'utf8'));
+                if (parsedO?.ok && Array.isArray(parsedO.segments)) {
+                  ocrSegments = parsedO.segments
+                    .map((s: any) => ({
+                      startSec: Math.max(0, Number(s?.startSec) || 0),
+                      endSec: Math.max(0.3, Number(s?.endSec) || 0.8),
+                      text: String(s?.text || '').replace(/\s+/g, ' ').trim(),
+                    }))
+                    .filter((s: any) => Boolean(s.text));
+                  usedOcr = ocrSegments.length > 0;
+                }
+              } catch {
+                // ignore malformed ocr json
+              }
+            }
+          }
+        }
+      } finally {
+        try {
+          fs.rmSync(analysisFramesDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // 7. Assemble shot objects combining FFmpeg motion metrics, 3x3 spatial hints, audio bursts, Whisper, and RapidOCR
+    const shots: LocalAnalyzedShot[] = [];
+    for (let idx = 0; idx < finalBoundaries.length - 1; idx += 1) {
+      const startSec = Number(finalBoundaries[idx].toFixed(2));
+      const endSec = Number(finalBoundaries[idx + 1].toFixed(2));
+      const shotDur = Math.max(0.5, Number((endSec - startSec).toFixed(2)));
+      const midSec = Number(((startSec + endSec) / 2).toFixed(2));
+
+      const interiorPts = samplePoints.filter(
+        (p) => !p.isCut && p.sec >= startSec + 0.15 && p.sec < endSec - 0.15
+      );
+      const ptsInShot =
+        interiorPts.length > 0
+          ? interiorPts
+          : samplePoints.filter((p) => !p.isCut && p.sec >= startSec && p.sec < endSec);
+      const metricPts = ptsInShot.length > 0 ? ptsInShot : samplePoints.filter((p) => p.sec >= startSec && p.sec < endSec);
+
+      const avgMotionScore =
+        metricPts.length > 0
+          ? Number((metricPts.reduce((acc, p) => acc + p.mafd, 0) / metricPts.length).toFixed(2))
+          : 0.5;
+
+      let peakPoint = metricPts[0];
+      for (const p of metricPts) {
+        if (!peakPoint || p.mafd > peakPoint.mafd) {
+          peakPoint = p;
+        }
+      }
+      const peakMotionScore = peakPoint ? Number(peakPoint.mafd.toFixed(2)) : avgMotionScore;
+      // Avoid picking exact boundary instant so extracted frame shows full active pose inside the shot
+      const safePeakSec = peakPoint
+        ? Math.min(Math.max(startSec + Math.min(0.35, shotDur * 0.2), peakPoint.sec), Math.max(startSec + 0.1, endSec - Math.min(0.35, shotDur * 0.2)))
+        : midSec;
+
+      const motionIntensity = classifyMotionIntensity(avgMotionScore, peakMotionScore);
+
+      // Spatial zone & camera movement hint from Python 3x3 grid (if available) or FFmpeg signal
+      const pyInShot = spatialMotionFrames.filter((f) => f.sec >= startSec - 0.3 && f.sec <= endSec + 0.3 && !f.isCut);
+      const hasPan = pyInShot.some((f) => f.isCameraPan);
+      const zoneCounts = new Map<string, number>();
+      const trajectories: string[] = [];
+      for (const f of pyInShot) {
+        if (f.activeZone && !f.activeZone.startsWith('tĩnh') && !f.activeZone.startsWith('chuyển')) {
+          zoneCounts.set(f.activeZone, (zoneCounts.get(f.activeZone) || 0) + 1);
+        }
+        if (f.trajectory && !trajectories.includes(f.trajectory)) {
+          trajectories.push(f.trajectory);
+        }
+      }
+      const dominantZone = Array.from(zoneCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+      const spatialZoneHint =
+        trajectories.length > 0
+          ? `Quỹ đạo ${trajectories.slice(0, 2).join(', ')}`
+          : dominantZone || describeMotionIntensityVi(motionIntensity);
+
+      const cameraHint = hasPan
+        ? 'Camera lia / theo dõi chuyển động toàn khung'
+        : motionIntensity === 'static'
+          ? 'Máy tĩnh / góc cố định'
+          : motionIntensity === 'high' || motionIntensity === 'rapid'
+            ? 'Nhịp chuyển động mạnh / bám hành động chính'
+            : 'Khung hình ổn định, chuyển động tập trung ở chủ thể';
+
+      const overlappingSpeech = speechSegments
+        .filter((s) => s.endSec >= startSec && s.startSec <= endSec)
+        .map((s) => s.text)
+        .join(' ');
+      const overlappingOcr = ocrSegments
+        .filter((s) => s.endSec >= startSec && s.startSec <= endSec)
+        .map((s) => s.text)
+        .join(' | ');
+      const overlappingAudio = audioBursts.filter((b) => b.endSec >= startSec && b.startSec <= endSec);
+      const audioActivityHint = overlappingSpeech
+        ? 'Có lời thoại / dẫn chuyện'
+        : !hasAudio
+          ? 'Video không có rãnh âm thanh'
+          : overlappingAudio.length > 0
+            ? `Có âm thanh/SFX (${overlappingAudio.length} nhịp)`
+            : 'Khoảng lặng / âm nền nhẹ';
+
+      shots.push({
+        shotIndex: idx + 1,
+        startSec,
+        endSec,
+        durationSec: shotDur,
+        timeRange: `${fmtSecLocalMmSs(startSec)} - ${fmtSecLocalMmSs(endSec)}`,
+        avgMotionScore,
+        peakMotionSec: Number(safePeakSec.toFixed(2)),
+        peakMotionScore,
+        motionIntensity,
+        cameraHint,
+        spatialZoneHint,
+        dialogueText: overlappingSpeech.slice(0, 280),
+        onScreenSubText: overlappingOcr.slice(0, 200),
+        audioActivityHint,
+      });
+    }
+
+    const dossierLines: string[] = [
+      `[AI LOCAL ĐÃ CẮT SẴN ${shots.length} PHÂN CẢNH THỰC TẾ (${cutTimestamps.length} điểm cắt cảnh hình ảnh, tổng ${Math.round(durationSec)}s)]`,
+      ...shots.map((sh) => {
+        const parts = [
+          `- Cảnh ${String(sh.shotIndex).padStart(2, '0')} [${sh.timeRange}] (${sh.durationSec.toFixed(1)}s): cường độ=${sh.motionIntensity} (tb=${sh.avgMotionScore}, đỉnh @${sh.peakMotionSec.toFixed(1)}s=${sh.peakMotionScore})`,
+          `vùng=${sh.spatialZoneHint}`,
+          `âm thanh=${sh.audioActivityHint}`,
+        ];
+        if (sh.dialogueText) parts.push(`thoại="${sh.dialogueText}"`);
+        if (sh.onScreenSubText) parts.push(`chữ="${sh.onScreenSubText}"`);
+        return parts.join(' | ');
+      }),
+    ];
+
+    return {
+      durationSec,
+      shots,
+      cutTimestamps,
+      speechSegments,
+      ocrSegments,
+      audioBursts,
+      usedWhisper,
+      usedOcr,
+      usedSpatialMotion,
+      formattedDossier: dossierLines.join('\n'),
+      elapsedMs: Date.now() - startedAt,
+    };
+  } finally {
+    try {
+      if (fs.existsSync(filteredWavPath)) fs.unlinkSync(filteredWavPath);
+      if (ownWorkDir && fs.existsSync(workDir)) fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup
+    }
+  }
+}
+
+
