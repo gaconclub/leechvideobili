@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.68",
+    "date": "11/12/2026",
+    "title": "Update pull-from-leechvideobili.yml",
+    "changes": [
+      "Update pull-from-leechvideobili.yml"
+    ]
+  },
+  {
     "version": "1.0.67",
     "date": "11/12/2026",
     "title": "chore: smart-sync 372b71b from gaconclub/leechvideobili",
