@@ -12,7 +12,7 @@ import { formatFriendlyFetchError } from '../../utils/networkFetch';
 interface LearnStyleModalProps {
   isOpen: boolean;
   aiProvider: AiProviderId;
-  geminiModel?: 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon';
+  geminiModel?: 'gemini-3.5-flash' | 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon';
   useProModel: boolean;
   sessdata?: string;
   ytCookies?: string;
@@ -101,13 +101,13 @@ export const LearnStyleModal: React.FC<LearnStyleModalProps> = ({
             if (pct < 100) {
               setStatusLabel(`Đang tải video "${selectedFile.name}" lên máy chủ (${pct}%)...`);
             } else {
-              setStatusLabel('Đang cắt 16 khung hình rải đều & phân tích phong cách bằng AI...');
+              setStatusLabel('Đang trích xuất nhanh khung hình & phân tích phong cách bằng AI...');
             }
           }
         );
         localAssetId = asset.assetId;
       } else {
-        setStatusLabel('Đang tải video mẫu (≤ 480p), cắt 16 khung hình rải đều & phân tích bằng AI...');
+        setStatusLabel('Đang tải video mẫu (≤ 480p), trích xuất nhanh khung hình & phân tích bằng AI...');
       }
 
       const { res, data } = await fetchStudioJsonWithAutoRetry<{
