@@ -1078,7 +1078,7 @@ export async function testGeminiAccountConnection(id: string): Promise<{
   }
 
   const startedAt = Date.now();
-  const testModels = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+  const testModels = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {

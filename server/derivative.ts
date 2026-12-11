@@ -412,7 +412,6 @@ export interface StudioAssetRecord {
   resolution?: string;
   hasAudio?: boolean;
   cachedTranscript?: string;
-  cachedProxyVideoBase64?: string;
   cachedKeyframes?: { timestampLabel: string; mimeType: string; base64: string }[];
   createdAt: number;
 }
@@ -541,13 +540,7 @@ export function prioritizeGeminiCandidateModels(baseCandidates: string[]): strin
     else healthy.push(m);
   }
   if (healthy.length > 0) return [...healthy, ...cooled];
-  const flashIdx = cooled.indexOf('gemini-3.5-flash');
-  if (flashIdx > 0) {
-    const copy = [...cooled];
-    const [flash] = copy.splice(flashIdx, 1);
-    return [flash, ...copy];
-  }
-  const liteIdx = cooled.indexOf('gemini-3.5-flash-lite');
+  const liteIdx = cooled.indexOf('gemini-3.1-flash-lite');
   if (liteIdx > 0) {
     const copy = [...cooled];
     const [lite] = copy.splice(liteIdx, 1);
@@ -556,12 +549,7 @@ export function prioritizeGeminiCandidateModels(baseCandidates: string[]): strin
   return cooled;
 }
 
-export type StudioGeminiTextModel =
-  | 'gemini-3.5-flash'
-  | 'gemini-3.5-flash-lite'
-  | 'gemini-3.1-flash-lite'
-  | 'gemini-4-hydrogen'
-  | 'gemini-4-carbon';
+export type StudioGeminiTextModel = 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-carbon';
 
 export function resolveStudioGeminiCandidates(params: {
   geminiModel?: string;
@@ -569,105 +557,12 @@ export function resolveStudioGeminiCandidates(params: {
 }): string[] {
   const picked = String(params.geminiModel || '').trim();
   if (picked === 'gemini-4-carbon' || picked === 'gemini-4-argon' || params.useProModel) {
-    return ['gemini-4-carbon', 'gemini-3.5-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+    return ['gemini-4-carbon', 'gemini-3.1-flash-lite'];
   }
   if (picked === 'gemini-4-hydrogen') {
-    return ['gemini-4-hydrogen', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+    return ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
   }
-  if (picked === 'gemini-3.5-flash-lite') {
-    return ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-hydrogen'];
-  }
-  if (picked === 'gemini-3.1-flash-lite') {
-    return ['gemini-3.1-flash-lite', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
-  }
-  return ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
-}
-
-async function runWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workerCount = Math.max(1, Math.min(concurrency, items.length));
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const idx = cursor;
-        cursor += 1;
-        if (idx >= items.length) break;
-        results[idx] = await worker(items[idx], idx);
-      }
-    })
-  );
-  return results;
-}
-
-async function getOrBuildFastProxyVideoBase64(asset: StudioAssetRecord): Promise<{
-  mimeType: string;
-  data: string;
-} | null> {
-  if (!asset.filePath || !fs.existsSync(asset.filePath)) return null;
-  if (asset.cachedProxyVideoBase64) {
-    return { mimeType: 'video/mp4', data: asset.cachedProxyVideoBase64 };
-  }
-  try {
-    const stat = fs.statSync(asset.filePath);
-    if (stat.size > 1024 && stat.size <= 7 * 1024 * 1024) {
-      const b64 = fs.readFileSync(asset.filePath).toString('base64');
-      asset.cachedProxyVideoBase64 = b64;
-      return { mimeType: asset.mimeType || 'video/mp4', data: b64 };
-    }
-    const dur = Math.max(1, Number(asset.durationSec || 0));
-    if (dur > 180) return null;
-    const proxyOut = path.join(
-      STUDIO_ASSETS_DIR,
-      `fastproxy_${asset.assetId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.mp4`
-    );
-    try {
-      const ffArgs = [
-        '-y',
-        '-i',
-        asset.filePath,
-        '-vf',
-        'scale=426:-2,fps=5',
-        '-c:v',
-        'libx264',
-        '-preset',
-        'ultrafast',
-        '-crf',
-        '33',
-        ...(asset.hasAudio !== false
-          ? ['-c:a', 'aac', '-b:a', '24k', '-ac', '1']
-          : ['-an']),
-        '-movflags',
-        '+faststart',
-        proxyOut,
-      ];
-      const res = await spawnPromise('ffmpeg', ffArgs, STUDIO_ASSETS_DIR, 45_000).catch(() => ({
-        code: 1,
-      }));
-      if (res.code === 0 && fs.existsSync(proxyOut)) {
-        const pStat = fs.statSync(proxyOut);
-        if (pStat.size > 1024 && pStat.size <= 8 * 1024 * 1024) {
-          const b64 = fs.readFileSync(proxyOut).toString('base64');
-          asset.cachedProxyVideoBase64 = b64;
-          return { mimeType: 'video/mp4', data: b64 };
-        }
-      }
-    } finally {
-      try {
-        if (fs.existsSync(proxyOut)) fs.unlinkSync(proxyOut);
-      } catch {
-        // ignore
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return null;
+  return ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
 }
 
 export async function retryWithGeminiBackoff<T>(
@@ -768,55 +663,47 @@ async function finalizeUploadedStudioVideoFile(
   const ext = normalizeVideoExt(originalName);
   const actualSize = typeof fileSize === 'number' ? fileSize : fs.statSync(filePath).size;
 
-  const [rawDur, dimsRes, audioCheck] = await Promise.all([
-    probeDurationSeconds(filePath, STUDIO_ASSETS_DIR),
-    spawnPromise(
-      'ffprobe',
-      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=s=x:p=0', filePath],
-      STUDIO_ASSETS_DIR,
-      10_000
-    ).catch(() => ({ code: 1, stdout: '', stderr: '' })),
-    spawnPromise(
-      'ffprobe',
-      ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', filePath],
-      STUDIO_ASSETS_DIR,
-      10_000
-    ).catch(() => ({ code: 1, stdout: '', stderr: '' })),
-  ]);
-  const durationSec = Math.max(0, rawDur);
+  const durationSec = Math.max(0, await probeDurationSeconds(filePath, STUDIO_ASSETS_DIR));
+  const dimsRes = await spawnPromise(
+    'ffprobe',
+    ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=s=x:p=0', filePath],
+    STUDIO_ASSETS_DIR,
+    10_000
+  ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
   const resolution = dimsRes.code === 0 && dimsRes.stdout.trim() ? dimsRes.stdout.trim() : 'unknown';
+
+  const audioCheck = await spawnPromise(
+    'ffprobe',
+    ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', filePath],
+    STUDIO_ASSETS_DIR,
+    10_000
+  ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
   const hasAudio = audioCheck.code === 0 && audioCheck.stdout.trim().length > 0;
 
-  // Extract up to 3 keyframes across the uploaded video in parallel
+  // Extract up to 3 keyframes across the uploaded video
+  const keyframes: string[] = [];
   const sampleFractions = durationSec >= 6 ? [0.15, 0.5, 0.82] : [0.2, 0.65];
-  const kfResults = await Promise.all(
-    sampleFractions.map(async (frac, i) => {
-      const seekSec = Math.max(0.1, durationSec * frac);
-      const frameOut = path.join(STUDIO_ASSETS_DIR, `${assetId}_kf_${i}.jpg`);
-      try {
-        const frameRes = await spawnPromise(
-          'ffmpeg',
-          ['-y', '-ss', seekSec.toFixed(2), '-i', filePath, '-vframes', '1', '-vf', 'scale=640:-2', '-q:v', '4', frameOut],
-          STUDIO_ASSETS_DIR,
-          15_000
-        ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-        if (frameRes.code === 0 && fs.existsSync(frameOut)) {
-          const jpgBuf = fs.readFileSync(frameOut);
-          if (jpgBuf.byteLength > 500) {
-            return `data:image/jpeg;base64,${jpgBuf.toString('base64')}`;
-          }
-        }
-      } finally {
-        try {
-          if (fs.existsSync(frameOut)) fs.unlinkSync(frameOut);
-        } catch {
-          // ignore
-        }
+  for (let i = 0; i < sampleFractions.length; i += 1) {
+    const seekSec = Math.max(0.1, durationSec * sampleFractions[i]);
+    const frameOut = path.join(STUDIO_ASSETS_DIR, `${assetId}_kf_${i}.jpg`);
+    const frameRes = await spawnPromise(
+      'ffmpeg',
+      ['-y', '-ss', seekSec.toFixed(2), '-i', filePath, '-vframes', '1', '-vf', 'scale=640:-2', '-q:v', '4', frameOut],
+      STUDIO_ASSETS_DIR,
+      15_000
+    ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+    if (frameRes.code === 0 && fs.existsSync(frameOut)) {
+      const jpgBuf = fs.readFileSync(frameOut);
+      if (jpgBuf.byteLength > 500) {
+        keyframes.push(`data:image/jpeg;base64,${jpgBuf.toString('base64')}`);
       }
-      return '';
-    })
-  );
-  const keyframes = kfResults.filter(Boolean);
+      try {
+        fs.unlinkSync(frameOut);
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   const record: StudioAssetRecord = {
     assetId,
@@ -1180,12 +1067,8 @@ function parseDataUrlToBuffer(dataUrl: string): { buffer: Buffer; mimeType: stri
   }
 }
 
-async function gatherSourceContexts(
-  sources: DerivativeSourceInput[],
-  options?: { skipLocalAudioTranscribe?: boolean }
-): Promise<EnrichedVideoContext[]> {
+async function gatherSourceContexts(sources: DerivativeSourceInput[]): Promise<EnrichedVideoContext[]> {
   const limited = sources.slice(0, 8);
-  const skipTranscribe = options?.skipLocalAudioTranscribe === true;
   return Promise.all(
     limited.map(async (src, idx) => {
       // Check if source is an uploaded local video asset
@@ -1193,12 +1076,7 @@ async function gatherSourceContexts(
         const asset = getStudioAsset(src.localAssetId);
         const kfThumb =
           src.keyframes && src.keyframes.length > 0 ? parseDataUrlToBuffer(src.keyframes[0]) : null;
-        const speechTranscript =
-          asset && typeof asset.cachedTranscript === 'string'
-            ? asset.cachedTranscript
-            : asset && !skipTranscribe
-            ? await transcribeLocalVideoAudio(asset)
-            : '';
+        const speechTranscript = asset ? await transcribeLocalVideoAudio(asset) : '';
         return {
           index: idx,
           source: src,
@@ -2005,7 +1883,7 @@ export async function testAiProviderConnection(provider: AiProviderId): Promise<
   }
 
   if (provider === 'gemini') {
-    const models = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+    const models = ['gemini-3.1-flash-lite'];
     let lastErr: any;
     for (const model of models) {
       try {
@@ -2336,86 +2214,81 @@ export async function analyzeSampleVideoAndLearnStyle(params: {
   let clipBuffer: Buffer | null = null;
 
   try {
-    // 1. Extract up to 10 evenly spaced frames AND short muted motion clip concurrently in parallel
-    const frameCount = durationSec < 3 ? 6 : durationSec < 8 ? 8 : 10;
-    const frameIndices = Array.from({ length: frameCount }, (_, i) => i);
-
-    const extractFramesPromise = runWithConcurrency(frameIndices, 5, async (i) => {
+    // 1. Extract up to 16 evenly spaced frames across the video
+    const frameCount = durationSec < 3 ? 6 : durationSec < 8 ? 10 : 16;
+    for (let i = 0; i < frameCount; i += 1) {
       const fraction = 0.05 + (0.9 * i) / Math.max(1, frameCount - 1);
       const seekSec = Math.max(0.05, Math.min(Math.max(0.1, durationSec - 0.15), durationSec * fraction));
       const framePath = path.join(tmpDir, `f_${String(i).padStart(2, '0')}.jpg`);
       const res = await spawnPromise(
         'ffmpeg',
-        ['-y', '-ss', seekSec.toFixed(2), '-i', params.videoPath, '-vframes', '1', '-vf', 'scale=480:-2', '-q:v', '5', framePath],
+        ['-y', '-ss', seekSec.toFixed(2), '-i', params.videoPath, '-vframes', '1', '-vf', 'scale=512:-2', '-q:v', '4', framePath],
         tmpDir,
         15_000
       ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
       if (res.code === 0 && fs.existsSync(framePath)) {
         const buf = fs.readFileSync(framePath);
         if (buf.byteLength > 400) {
-          return buf;
-        }
-      }
-      return null;
-    });
-
-    const extractClipPromise =
-      durationSec >= 2
-        ? (async () => {
-            const clipStart = Math.max(0, Math.min(durationSec - 2, durationSec * 0.25));
-            const clipDur = Math.min(4.5, Math.max(2, durationSec - clipStart));
-            const clipPath = path.join(tmpDir, 'sample_clip.mp4');
-            const clipRes = await spawnPromise(
+          frameBuffers.push(buf);
+          if (sampleFrameThumbs.length < 4 && (i === 0 || i === Math.floor(frameCount / 3) || i === Math.floor((2 * frameCount) / 3) || i === frameCount - 1)) {
+            const thumbPath = path.join(tmpDir, `th_${i}.jpg`);
+            const thRes = await spawnPromise(
               'ffmpeg',
-              [
-                '-y',
-                '-ss',
-                clipStart.toFixed(2),
-                '-t',
-                clipDur.toFixed(2),
-                '-i',
-                params.videoPath,
-                '-an',
-                '-vf',
-                'scale=320:-2,fps=8',
-                '-c:v',
-                'libx264',
-                '-preset',
-                'ultrafast',
-                '-crf',
-                '33',
-                '-movflags',
-                '+faststart',
-                clipPath,
-              ],
+              ['-y', '-i', framePath, '-vf', 'scale=220:-2', '-q:v', '6', thumbPath],
               tmpDir,
-              25_000
+              8000
             ).catch(() => ({ code: 1 }));
-            if (clipRes.code === 0 && fs.existsSync(clipPath)) {
-              const buf = fs.readFileSync(clipPath);
-              if (buf.byteLength > 2000 && buf.byteLength <= 4_200_000) {
-                return buf;
-              }
+            if (thRes.code === 0 && fs.existsSync(thumbPath)) {
+              sampleFrameThumbs.push(`data:image/jpeg;base64,${fs.readFileSync(thumbPath).toString('base64')}`);
+            } else {
+              sampleFrameThumbs.push(`data:image/jpeg;base64,${buf.toString('base64')}`);
             }
-            return null;
-          })()
-        : Promise.resolve(null);
-
-    const [extractedFrames, extractedClip] = await Promise.all([extractFramesPromise, extractClipPromise]);
-    for (const buf of extractedFrames) {
-      if (buf) frameBuffers.push(buf);
-    }
-    clipBuffer = extractedClip;
-
-    if (frameBuffers.length > 0) {
-      const thumbStep = Math.max(1, Math.floor(frameBuffers.length / 4));
-      for (let idx = 0; idx < frameBuffers.length && sampleFrameThumbs.length < 4; idx += thumbStep) {
-        sampleFrameThumbs.push(`data:image/jpeg;base64,${frameBuffers[idx].toString('base64')}`);
+          }
+        }
       }
     }
 
     if (frameBuffers.length === 0) {
       throw new Error('Không trích xuất được khung hình từ video mẫu (tệp có thể bị lỗi hoặc thiếu FFmpeg).');
+    }
+
+    // 2. Extract 1 short low-res muted clip (up to 6s) for motion/camera pacing analysis on Gemini
+    if (durationSec >= 2) {
+      const clipStart = Math.max(0, Math.min(durationSec - 2, durationSec * 0.25));
+      const clipDur = Math.min(6, Math.max(2, durationSec - clipStart));
+      const clipPath = path.join(tmpDir, 'sample_clip.mp4');
+      const clipRes = await spawnPromise(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          clipStart.toFixed(2),
+          '-t',
+          clipDur.toFixed(2),
+          '-i',
+          params.videoPath,
+          '-an',
+          '-vf',
+          'scale=360:-2,fps=12',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '31',
+          '-movflags',
+          '+faststart',
+          clipPath,
+        ],
+        tmpDir,
+        35_000
+      ).catch(() => ({ code: 1 }));
+      if (clipRes.code === 0 && fs.existsSync(clipPath)) {
+        const buf = fs.readFileSync(clipPath);
+        if (buf.byteLength > 2000 && buf.byteLength <= 4_200_000) {
+          clipBuffer = buf;
+        }
+      }
     }
 
     const userProvidedName = String(params.styleName || '').trim();
@@ -2441,7 +2314,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
 
     let parsed: any = {};
     let usedProvider: AiProviderId = params.aiProvider || 'gemini';
-    let usedModel = 'gemini-3.5-flash';
+    let usedModel = 'gemini-3.1-flash-lite';
 
     // Prefer OpenAI Vision only if explicitly requested and OpenAI key exists; otherwise use Gemini multimodal (supports both 16 frames + short MP4 clip)
     if (usedProvider === 'openai' && process.env.OPENAI_API_KEY?.trim()) {
@@ -3415,7 +3288,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
 }`;
 
   let parsed: any = {};
-  let usedModel = 'gemini-3.5-flash';
+  let usedModel = 'gemini-3.1-flash-lite';
   const dynamicMaxTokens = Math.min(12288, Math.max(2400, 1400 + ideaCount * 650));
 
   try {
@@ -3652,9 +3525,9 @@ async function extractDenseVideoFrames(
   }
   const duration = Math.max(1, Number(asset.durationSec || 0));
   const frameCount = Math.max(3, Math.min(maxFrames, duration <= 12 ? 5 : duration <= 35 ? 7 : maxFrames));
-  const indices = Array.from({ length: frameCount }, (_, i) => i);
+  const results: { timestampLabel: string; mimeType: string; base64: string }[] = [];
 
-  const extracted = await runWithConcurrency(indices, 5, async (i) => {
+  for (let i = 0; i < frameCount; i += 1) {
     const frac = frameCount === 1 ? 0.5 : 0.06 + (0.88 * i) / (frameCount - 1);
     const seekSec = Math.max(0.1, Math.min(Math.max(0.2, duration - 0.15), duration * frac));
     const frameOut = path.join(
@@ -3664,7 +3537,7 @@ async function extractDenseVideoFrames(
     try {
       const frameRes = await spawnPromise(
         'ffmpeg',
-        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=480:-2', '-q:v', '5', frameOut],
+        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=512:-2', '-q:v', '5', frameOut],
         STUDIO_ASSETS_DIR,
         15_000
       ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
@@ -3673,11 +3546,11 @@ async function extractDenseVideoFrames(
         if (jpgBuf.byteLength > 500) {
           const mm = String(Math.floor(seekSec / 60)).padStart(2, '0');
           const ss = String(Math.floor(seekSec % 60)).padStart(2, '0');
-          return {
+          results.push({
             timestampLabel: `${mm}:${ss}`,
             mimeType: 'image/jpeg',
             base64: jpgBuf.toString('base64'),
-          };
+          });
         }
       }
     } finally {
@@ -3687,10 +3560,7 @@ async function extractDenseVideoFrames(
         // ignore cleanup error
       }
     }
-    return null;
-  });
-
-  const results = extracted.filter((r): r is { timestampLabel: string; mimeType: string; base64: string } => Boolean(r));
+  }
   if (results.length > 0) {
     asset.cachedKeyframes = results;
   }
@@ -3712,9 +3582,9 @@ async function extractVideoSegmentAndDenseFrames(
   const segEnd = Math.max(segStart + 0.5, Number(endSec) || segStart + 10);
   const segDur = Math.max(0.5, segEnd - segStart);
   const frameCount = Math.max(3, Math.min(maxFrames, Math.ceil(segDur / 2.5) + 1));
-  const indices = Array.from({ length: frameCount }, (_, i) => i);
+  const frames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[] = [];
 
-  const framesPromise = runWithConcurrency(indices, 5, async (i) => {
+  for (let i = 0; i < frameCount; i += 1) {
     const frac = frameCount === 1 ? 0.5 : i / (frameCount - 1);
     const seekSec = Math.max(segStart, Math.min(Math.max(segStart, segEnd - 0.12), segStart + segDur * frac));
     const frameOut = path.join(
@@ -3724,19 +3594,19 @@ async function extractVideoSegmentAndDenseFrames(
     try {
       const frameRes = await spawnPromise(
         'ffmpeg',
-        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=480:-2', '-q:v', '5', frameOut],
+        ['-y', '-ss', seekSec.toFixed(2), '-i', asset.filePath, '-vframes', '1', '-vf', 'scale=512:-2', '-q:v', '5', frameOut],
         STUDIO_ASSETS_DIR,
         15_000
       ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
       if (frameRes.code === 0 && fs.existsSync(frameOut)) {
         const jpgBuf = fs.readFileSync(frameOut);
         if (jpgBuf.byteLength > 500) {
-          return {
+          frames.push({
             sec: Number(seekSec.toFixed(1)),
             timestampLabel: formatSecToMmSs(seekSec),
             mimeType: 'image/jpeg',
             base64: jpgBuf.toString('base64'),
-          };
+          });
         }
       }
     } finally {
@@ -3746,63 +3616,56 @@ async function extractVideoSegmentAndDenseFrames(
         // ignore
       }
     }
-    return null;
-  });
+  }
 
-  const clipPromise = includeCompactClip
-    ? (async (): Promise<string | undefined> => {
-        const clipOut = path.join(
-          STUDIO_ASSETS_DIR,
-          `motion_seg_${asset.assetId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.mp4`
-        );
-        try {
-          const clipRes = await spawnPromise(
-            'ffmpeg',
-            [
-              '-y',
-              '-ss',
-              segStart.toFixed(2),
-              '-t',
-              segDur.toFixed(2),
-              '-i',
-              asset.filePath,
-              '-vf',
-              'scale=426:-2,fps=5',
-              '-c:v',
-              'libx264',
-              '-preset',
-              'ultrafast',
-              '-crf',
-              '33',
-              '-an',
-              '-movflags',
-              '+faststart',
-              clipOut,
-            ],
-            STUDIO_ASSETS_DIR,
-            40_000
-          ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-          if (clipRes.code === 0 && fs.existsSync(clipOut)) {
-            const stat = fs.statSync(clipOut);
-            if (stat.size > 1024 && stat.size <= 4.5 * 1024 * 1024) {
-              return fs.readFileSync(clipOut).toString('base64');
-            }
-          }
-        } finally {
-          try {
-            if (fs.existsSync(clipOut)) fs.unlinkSync(clipOut);
-          } catch {
-            // ignore
-          }
+  let clipBase64: string | undefined;
+  if (includeCompactClip) {
+    const clipOut = path.join(
+      STUDIO_ASSETS_DIR,
+      `motion_seg_${asset.assetId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.mp4`
+    );
+    try {
+      const clipRes = await spawnPromise(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          segStart.toFixed(2),
+          '-t',
+          segDur.toFixed(2),
+          '-i',
+          asset.filePath,
+          '-vf',
+          'scale=480:-2,fps=5',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '32',
+          '-an',
+          '-movflags',
+          '+faststart',
+          clipOut,
+        ],
+        STUDIO_ASSETS_DIR,
+        45_000
+      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+      if (clipRes.code === 0 && fs.existsSync(clipOut)) {
+        const stat = fs.statSync(clipOut);
+        if (stat.size > 1024 && stat.size <= 3.5 * 1024 * 1024) {
+          clipBase64 = fs.readFileSync(clipOut).toString('base64');
         }
-        return undefined;
-      })()
-    : Promise.resolve(undefined);
+      }
+    } finally {
+      try {
+        if (fs.existsSync(clipOut)) fs.unlinkSync(clipOut);
+      } catch {
+        // ignore
+      }
+    }
+  }
 
-  const [extractedFrames, clipBase64] = await Promise.all([framesPromise, clipPromise]);
-  const frames = extractedFrames.filter(
-    (f): f is { sec: number; timestampLabel: string; mimeType: string; base64: string } => Boolean(f)
-  );
   return { frames, clipBase64 };
 }
 
@@ -3925,8 +3788,8 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
 
   const chunkPlans: MotionChunkPlan[] = [];
   let runningOffset = 0;
-  const CHUNK_LEN_SEC = 75;
-  const MAX_CHUNKS = 8; // Covers up to 10 minutes with single-pass analysis for <= 75s videos
+  const CHUNK_LEN_SEC = 45;
+  const MAX_CHUNKS = 10; // Covers up to 7.5 full minutes with 50% fewer API calls
 
   for (let i = 0; i < contexts.length && chunkPlans.length < MAX_CHUNKS; i += 1) {
     const ctx = contexts[i];
@@ -4013,7 +3876,7 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
   const mergedSignatures = new Set<string>();
   let overallSettingSummary = '';
   let previousEndState = 'Khởi đầu video tham chiếu';
-  let usedModel = 'gemini-3.5-flash';
+  let usedModel = 'gemini-3.1-flash-lite';
 
   for (let chunkIdx = 0; chunkIdx < chunkPlans.length; chunkIdx += 1) {
     const plan = chunkPlans[chunkIdx];
@@ -4026,7 +3889,7 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
     let chunkClipBase64: string | undefined;
 
     if (plan.asset) {
-      const attachCompactClip = provider === 'gemini' && (plan.asset.durationSec || 0) <= 80;
+      const attachCompactClip = provider === 'gemini' && (plan.asset.durationSec || 0) <= 50;
       const extracted = await extractVideoSegmentAndDenseFrames(
         plan.asset,
         plan.startSec,
@@ -4541,13 +4404,7 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
 
   const outputLang: DerivativeOutputLanguage = params.outputLanguage || 'vi';
   const styleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
-  const canSkipUpfrontAudioTranscribe =
-    provider === 'gemini' &&
-    safeVideos.length === 1 &&
-    Boolean(safeVideos[0]?.localAssetId);
-  const contexts = await gatherSourceContexts(safeVideos, {
-    skipLocalAudioTranscribe: canSkipUpfrontAudioTranscribe,
-  });
+  const contexts = await gatherSourceContexts(safeVideos);
 
   if (analysisMode === 'motion_copy') {
     const motionResult = await analyzeReferenceVideosMotionCopyTimeline({
@@ -4567,12 +4424,11 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
     };
   }
 
-  // Prepare multimodal parts: fast native/proxy video inlineData (Gemini) + dense chronological keyframes only when needed
+  // Prepare multimodal parts: native video inlineData (Gemini, <= 14MB) + dense chronological keyframes fallback
   const geminiNativeParts: any[] = [];
   const keyframeParts: any[] = [];
   const openAiImageUrls: string[] = [];
   const rawFrameBase64List: string[] = [];
-  const localAssetsForLazyFrames: { asset: StudioAssetRecord; label: string }[] = [];
   let hasNativeVideoBytes = false;
   let totalFramesAttached = 0;
 
@@ -4586,7 +4442,7 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
     if (src.localAssetId) {
       const asset = getStudioAsset(src.localAssetId);
       let attachedNativeForThis = false;
-      const isShortClipForNative = Boolean(asset && (asset.durationSec || src.duration || 0) <= 150);
+      const isShortClipForNative = Boolean(asset && (asset.durationSec || src.duration || 0) <= 45);
       if (
         provider === 'gemini' &&
         isShortClipForNative &&
@@ -4594,56 +4450,64 @@ export async function analyzeReferenceVideosToIdeaPrompt(params: {
         fs.existsSync(asset.filePath) &&
         contexts.length === 1
       ) {
-        const proxyVid = await getOrBuildFastProxyVideoBase64(asset);
-        if (proxyVid) {
-          geminiNativeParts.push({ text: `[Tệp video gốc đầy đủ kèm âm thanh — ${label}]` });
-          geminiNativeParts.push({
-            inlineData: {
-              mimeType: proxyVid.mimeType,
-              data: proxyVid.data,
-            },
-          });
-          hasNativeVideoBytes = true;
-          attachedNativeForThis = true;
-          localAssetsForLazyFrames.push({ asset, label });
+        try {
+          const stat = fs.statSync(asset.filePath);
+          if (stat.size > 1024 && stat.size <= 6 * 1024 * 1024) {
+            const videoBuf = fs.readFileSync(asset.filePath);
+            geminiNativeParts.push({ text: `[Tệp video gốc đầy đủ — ${label}]` });
+            geminiNativeParts.push({
+              inlineData: {
+                mimeType: asset.mimeType || 'video/mp4',
+                data: videoBuf.toString('base64'),
+              },
+            });
+            hasNativeVideoBytes = true;
+            attachedNativeForThis = true;
+          }
+        } catch {
+          // fall back to dense keyframes below
         }
       }
 
-      if (!attachedNativeForThis) {
-        const denseFrames = asset
-          ? await extractDenseVideoFrames(asset, contexts.length === 1 ? 8 : 5)
-          : [];
+      const denseFrames = asset
+        ? await extractDenseVideoFrames(asset, contexts.length === 1 ? 8 : 5)
+        : [];
 
-        if (denseFrames.length > 0) {
-          keyframeParts.push({ text: `[Chuỗi ${denseFrames.length} khung hình theo trình tự thời gian của ${label}]` });
+      if (denseFrames.length > 0) {
+        keyframeParts.push({ text: `[Chuỗi ${denseFrames.length} khung hình theo trình tự thời gian của ${label}]` });
+        if (!attachedNativeForThis) {
           geminiNativeParts.push({ text: `[Chuỗi ${denseFrames.length} khung hình theo trình tự thời gian của ${label}]` });
-          for (const f of denseFrames) {
-            const labelPart = { text: `[Mốc ${f.timestampLabel}]` };
-            const imgPart = { inlineData: { mimeType: f.mimeType, data: f.base64 } };
-            keyframeParts.push(labelPart, imgPart);
+        }
+        for (const f of denseFrames) {
+          const labelPart = { text: `[Mốc ${f.timestampLabel}]` };
+          const imgPart = { inlineData: { mimeType: f.mimeType, data: f.base64 } };
+          keyframeParts.push(labelPart, imgPart);
+          if (!attachedNativeForThis) {
             geminiNativeParts.push(labelPart, imgPart);
-            if (openAiImageUrls.length < 8) {
-              openAiImageUrls.push(`data:${f.mimeType};base64,${f.base64}`);
-            }
-            if (rawFrameBase64List.length < 6) {
-              rawFrameBase64List.push(f.base64);
-            }
-            totalFramesAttached += 1;
           }
-        } else if (src.keyframes && src.keyframes.length > 0) {
-          keyframeParts.push({ text: `[Khung hình đại diện của ${label}]` });
+          if (openAiImageUrls.length < 8) {
+            openAiImageUrls.push(`data:${f.mimeType};base64,${f.base64}`);
+          }
+          if (rawFrameBase64List.length < 6) {
+            rawFrameBase64List.push(f.base64);
+          }
+          totalFramesAttached += 1;
+        }
+      } else if (src.keyframes && src.keyframes.length > 0) {
+        keyframeParts.push({ text: `[Khung hình đại diện của ${label}]` });
+        if (!attachedNativeForThis) {
           geminiNativeParts.push({ text: `[Khung hình đại diện của ${label}]` });
-          for (const kf of src.keyframes.slice(0, 4)) {
-            const parsedKf = parseDataUrlToBuffer(kf);
-            if (parsedKf) {
-              const imgPart = {
-                inlineData: { mimeType: parsedKf.mimeType, data: parsedKf.buffer.toString('base64') },
-              };
-              keyframeParts.push(imgPart);
-              geminiNativeParts.push(imgPart);
-              if (openAiImageUrls.length < 8) openAiImageUrls.push(kf);
-              totalFramesAttached += 1;
-            }
+        }
+        for (const kf of src.keyframes.slice(0, 4)) {
+          const parsedKf = parseDataUrlToBuffer(kf);
+          if (parsedKf) {
+            const imgPart = {
+              inlineData: { mimeType: parsedKf.mimeType, data: parsedKf.buffer.toString('base64') },
+            };
+            keyframeParts.push(imgPart);
+            if (!attachedNativeForThis) geminiNativeParts.push(imgPart);
+            if (openAiImageUrls.length < 8) openAiImageUrls.push(kf);
+            totalFramesAttached += 1;
           }
         }
       }
@@ -4723,7 +4587,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
 }`;
 
   let parsed: any = {};
-  let usedModel = 'gemini-3.5-flash';
+  let usedModel = 'gemini-3.1-flash-lite';
 
   try {
     if (provider === 'local_offline') {
@@ -4886,40 +4750,22 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
         const candidateModel = candidateModels[mIdx];
         const isLastCandidate = mIdx === candidateModels.length - 1;
-        const callTimeoutMs = hasNativeVideoBytes ? 60_000 : isLastCandidate ? 45_000 : 30_000;
+        const callTimeoutMs = hasNativeVideoBytes ? 75_000 : isLastCandidate ? 50_000 : 32_000;
         const retryDelays = isLastCandidate ? [800] : [];
         try {
           let response;
           try {
             response = await runGeminiWatch(candidateModel, geminiNativeParts, callTimeoutMs, retryDelays);
           } catch (nativeErr: any) {
-            // If native video inline bytes rejected or timed out, lazily extract keyframes once and retry cleanly
-            if (hasNativeVideoBytes) {
-              if (keyframeParts.length === 0 && localAssetsForLazyFrames.length > 0) {
-                for (const item of localAssetsForLazyFrames) {
-                  const denseFrames = await extractDenseVideoFrames(item.asset, 8);
-                  if (denseFrames.length > 0) {
-                    keyframeParts.push({ text: `[Chuỗi ${denseFrames.length} khung hình của ${item.label}]` });
-                    for (const f of denseFrames) {
-                      keyframeParts.push(
-                        { text: `[Mốc ${f.timestampLabel}]` },
-                        { inlineData: { mimeType: f.mimeType, data: f.base64 } }
-                      );
-                    }
-                  }
-                }
-              }
-              if (keyframeParts.length > 0) {
-                response = await runGeminiWatch(candidateModel, keyframeParts, 45_000, retryDelays);
-              } else {
-                throw nativeErr;
-              }
+            // If native video inline bytes rejected or timed out, retry cleanly with dense keyframes on the same model
+            if (hasNativeVideoBytes && keyframeParts.length > 0) {
+              response = await runGeminiWatch(candidateModel, keyframeParts, 45_000, retryDelays);
             } else {
               throw nativeErr;
             }
           }
           parsed = parseAiBlueprintJsonSafe(response.text || '{}');
-          usedModel = `${candidateModel}${hasNativeVideoBytes ? ' (Video+Audio)' : totalFramesAttached > 0 ? ` (${totalFramesAttached} frames)` : ''}`;
+          usedModel = `${candidateModel}${hasNativeVideoBytes ? ' (Video+Vision)' : totalFramesAttached > 0 ? ` (${totalFramesAttached} frames)` : ''}`;
           lastErr = null;
           break;
         } catch (err: any) {
@@ -5039,12 +4885,10 @@ export async function learnVideosAndCreateBlueprint(params: {
   const videoStyleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
   const videoStyle = videoStyleMeta.styleKey;
 
-  const shouldSkipTranscribeInBlueprint =
-    isMotionCopyActive || (params.preserveExactIdea === true && Boolean(ideaText));
   const contexts = params.preGatheredContexts
     ? params.preGatheredContexts
     : videosList.length > 0
-    ? await gatherSourceContexts(videosList, { skipLocalAudioTranscribe: shouldSkipTranscribeInBlueprint })
+    ? await gatherSourceContexts(videosList)
     : [];
 
   const rawSec =
@@ -5712,10 +5556,7 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
           ? Math.min(55_000, Math.max(38_000, 26_000 + desiredScenes * 1400))
           : Math.min(34_000, Math.max(22_000, 16_000 + desiredScenes * 1200));
         const backoffDelays = isLastCandidate ? [900, 1800] : [];
-        const activeParts =
-          candidateModel === 'gemini-3.1-flash-lite' || candidateModel === 'gemini-3.5-flash-lite'
-            ? compactParts
-            : parts;
+        const activeParts = candidateModel === 'gemini-3.1-flash-lite' ? compactParts : parts;
         const mStart = Date.now();
         console.log(`[Studio AI] Calling ${candidateModel} (scenes=${desiredScenes}, mode=${studioMode}, timeout=${callTimeoutMs}ms)...`);
         try {
@@ -7130,7 +6971,7 @@ YÊU CẦU: Trả về JSON dạng {"matchedIndices": [0, ...]} liệt kê CHỈ
           retryWithGeminiBackoff(
             () =>
               ai.models.generateContent({
-                model: 'gemini-3.5-flash-lite',
+                model: 'gemini-3.1-flash-lite',
                 contents: analyzePrompt,
                 config: {
                   httpOptions: { timeout: 12_000 },
@@ -7717,7 +7558,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO MẪU:
     });
     parts.push({ text: analysisInstruction });
 
-    const candidateModels = prioritizeGeminiCandidateModels(['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+    const candidateModels = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
     for (const model of candidateModels) {
       try {
         const { result: resp } = await executeWithGeminiKeyFailover(
@@ -7784,7 +7625,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO MẪU:
         const { result: singleResp } = await executeWithGeminiKeyFailover(
           ({ ai }) =>
             ai.models.generateContent({
-              model: 'gemini-3.5-flash-lite',
+              model: 'gemini-3.1-flash-lite',
               contents: { parts: singleParts },
               config: {
                 httpOptions: { timeout: 18_000 },

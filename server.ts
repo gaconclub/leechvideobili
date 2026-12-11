@@ -6446,7 +6446,7 @@ async function startServer() {
         },
         gemini: {
           configured: geminiConfigured,
-          model: 'gemini-3.5-flash',
+          model: 'gemini-3.1-flash-lite',
           ttsModel: 'gemini-3.8-flash-lite-tts',
           accountsCount: geminiPool.enabled,
           healthyAccounts: geminiPool.healthy,
@@ -6825,11 +6825,7 @@ async function startServer() {
         sessdata?: string;
       };
       const resolvedGeminiModel: StudioGeminiTextModel | undefined =
-        geminiModel === 'gemini-3.5-flash' ||
-        geminiModel === 'gemini-3.5-flash-lite' ||
-        geminiModel === 'gemini-4-hydrogen' ||
-        geminiModel === 'gemini-4-carbon' ||
-        geminiModel === 'gemini-3.1-flash-lite'
+        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
           ? geminiModel
           : undefined;
 
@@ -7369,11 +7365,7 @@ async function startServer() {
         useProModel?: boolean;
       };
       const resolvedGeminiModel: StudioGeminiTextModel | undefined =
-        geminiModel === 'gemini-3.5-flash' ||
-        geminiModel === 'gemini-3.5-flash-lite' ||
-        geminiModel === 'gemini-4-hydrogen' ||
-        geminiModel === 'gemini-4-carbon' ||
-        geminiModel === 'gemini-3.1-flash-lite'
+        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
           ? geminiModel
           : undefined;
 
@@ -7458,11 +7450,7 @@ async function startServer() {
         useProModel?: boolean;
       };
       const resolvedGeminiModel: StudioGeminiTextModel | undefined =
-        geminiModel === 'gemini-3.5-flash' ||
-        geminiModel === 'gemini-3.5-flash-lite' ||
-        geminiModel === 'gemini-4-hydrogen' ||
-        geminiModel === 'gemini-4-carbon' ||
-        geminiModel === 'gemini-3.1-flash-lite'
+        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
           ? geminiModel
           : undefined;
 
@@ -7606,11 +7594,7 @@ async function startServer() {
 
       const studioMode: StudioCreationMode = mode === 'creative' ? 'creative' : 'derivative';
       const resolvedGeminiModel: StudioGeminiTextModel | undefined =
-        geminiModel === 'gemini-3.5-flash' ||
-        geminiModel === 'gemini-3.5-flash-lite' ||
-        geminiModel === 'gemini-4-hydrogen' ||
-        geminiModel === 'gemini-4-carbon' ||
-        geminiModel === 'gemini-3.1-flash-lite'
+        geminiModel === 'gemini-4-hydrogen' || geminiModel === 'gemini-4-carbon' || geminiModel === 'gemini-3.1-flash-lite'
           ? geminiModel
           : undefined;
       const resolvedScriptMode: StudioScriptMode =
