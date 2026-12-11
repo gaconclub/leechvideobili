@@ -694,14 +694,39 @@ export default function App() {
     }
   };
 
-  // Track active downloads to enforce concurrency limit
-  const activeCountRef = useRef(0);
+  // Track active downloads via idempotent Set + per-item AbortControllers for instant pause/cancel
+  const activeJobSlotsRef = useRef<Set<string>>(new Set());
+  const itemAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const activeJobIdsRef = useRef<Map<string, string>>(new Map());
+  const [schedulerTick, setSchedulerTick] = useState(0);
   const itemsRef = useRef<QueueVideoItem[]>(items);
   itemsRef.current = items;
 
   const runJobForItem = useCallback(
     async (item: QueueVideoItem) => {
-      activeCountRef.current += 1;
+      if (activeJobSlotsRef.current.has(item.id)) return;
+      activeJobSlotsRef.current.add(item.id);
+
+      const controller = new AbortController();
+      itemAbortControllersRef.current.set(item.id, controller);
+
+      const sleepWithAbort = (ms: number) =>
+        new Promise<void>((resolve, reject) => {
+          if (controller.signal.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          const timer = setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, ms);
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+        });
+
       try {
         setItems((prev) =>
           prev.map((it) =>
@@ -716,10 +741,12 @@ export default function App() {
         const activeTransform = videoTransformRef.current;
         const activeLocalization = batchLocalizationRef.current;
         for (let attempt = 1; attempt <= 3; attempt += 1) {
+          if (controller.signal.aborted) return;
           try {
             res = await fetch('/api/bilibili/download', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
               body: JSON.stringify({
                 platform: item.platform || 'bilibili',
                 sourceUrl: item.sourceUrl,
@@ -740,13 +767,16 @@ export default function App() {
             if ((res.status !== 429 && res.status !== 502 && res.status !== 503 && res.status !== 504) || attempt === 3) {
               break;
             }
-          } catch (fetchErr) {
+          } catch (fetchErr: any) {
+            if (controller.signal.aborted || fetchErr?.name === 'AbortError') return;
             if (!isTransientNetworkError(fetchErr) || attempt === 3) {
               throw fetchErr;
             }
           }
-          await new Promise((r) => setTimeout(r, 2000 * attempt));
+          await sleepWithAbort(2000 * attempt);
         }
+
+        if (controller.signal.aborted) return;
 
         const data = await parseJsonSafe(res!);
         if (!res!.ok || !data.jobId) {
@@ -754,20 +784,37 @@ export default function App() {
         }
 
         const jobId = data.jobId as string;
+        activeJobIdsRef.current.set(item.id, jobId);
+
+        if (controller.signal.aborted) {
+          fetch(`/api/bilibili/jobs/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
+          return;
+        }
 
         setItems((prev) =>
           prev.map((it) =>
-            it.id === item.id ? { ...it, jobId, fileName: data.fileName } : it
+            it.id === item.id
+              ? {
+                  ...it,
+                  jobId,
+                  fileName: data.fileName,
+                  stages: Array.isArray(data.stages) ? data.stages : it.stages,
+                }
+              : it
           )
         );
 
-        // Poll until completed or error (with retry tolerance for transient network/429 hiccups)
+        // Poll until completed, paused, or error (with retry tolerance for transient network/429 hiccups)
         let consecutiveFailures = 0;
-        while (true) {
-          await new Promise((r) => setTimeout(r, 1200));
+        while (!controller.signal.aborted) {
+          await sleepWithAbort(1200);
+          if (controller.signal.aborted) return;
+
           let jobData: any;
           try {
-            const jobRes = await fetch(`/api/bilibili/jobs/${jobId}`);
+            const jobRes = await fetch(`/api/bilibili/jobs/${jobId}`, {
+              signal: controller.signal,
+            });
             if (!jobRes.ok) {
               if (jobRes.status === 404) {
                 throw new Error(
@@ -779,6 +826,9 @@ export default function App() {
             jobData = await parseJsonSafe(jobRes);
             consecutiveFailures = 0;
           } catch (pollErr: any) {
+            if (controller.signal.aborted || pollErr?.name === 'AbortError') {
+              return;
+            }
             if (pollErr?.message?.includes('không còn tồn tại')) {
               throw pollErr;
             }
@@ -789,9 +839,11 @@ export default function App() {
                 `Mất kết nối với tác vụ tải (${pollErr?.message || 'lỗi mạng'})`
               );
             }
-            await new Promise((r) => setTimeout(r, isRateLimit ? 3000 : 1200));
+            await sleepWithAbort(isRateLimit ? 3000 : 1200);
             continue;
           }
+
+          if (controller.signal.aborted) return;
 
           setItems((prev) =>
             prev.map((it) =>
@@ -806,11 +858,16 @@ export default function App() {
                     fileSize: jobData.fileSize,
                     fileName: jobData.fileName || it.fileName,
                     stepLabel: jobData.stepLabel,
+                    stages: Array.isArray(jobData.stages) ? jobData.stages : it.stages,
                     error: jobData.error,
                   }
                 : it
             )
           );
+
+          if (jobData.status === 'paused' || jobData.status === 'error') {
+            break;
+          }
 
           if (jobData.status === 'completed') {
             if (autoSaveRef.current) {
@@ -878,12 +935,11 @@ export default function App() {
             }
             break;
           }
-
-          if (jobData.status === 'error') {
-            break;
-          }
         }
       } catch (err: any) {
+        if (controller.signal.aborted || err?.name === 'AbortError') {
+          return;
+        }
         setItems((prev) =>
           prev.map((it) =>
             it.id === item.id
@@ -896,7 +952,11 @@ export default function App() {
           )
         );
       } finally {
-        activeCountRef.current = Math.max(0, activeCountRef.current - 1);
+        if (itemAbortControllersRef.current.get(item.id) === controller) {
+          itemAbortControllersRef.current.delete(item.id);
+        }
+        activeJobSlotsRef.current.delete(item.id);
+        setSchedulerTick((t) => t + 1);
       }
     },
     [sessdata, ytCookies, customLogo]
@@ -904,17 +964,19 @@ export default function App() {
 
   // Queue scheduler effect: dispatches queued items up to concurrency limit
   useEffect(() => {
-    const queuedItems = items.filter((it) => it.status === 'queued');
+    const queuedItems = items.filter(
+      (it) => it.status === 'queued' && !activeJobSlotsRef.current.has(it.id)
+    );
     if (queuedItems.length === 0) return;
 
-    const availableSlots = concurrency - activeCountRef.current;
+    const availableSlots = concurrency - activeJobSlotsRef.current.size;
     if (availableSlots <= 0) return;
 
     const toStart = queuedItems.slice(0, availableSlots);
     for (const item of toStart) {
       runJobForItem(item);
     }
-  }, [items, concurrency, runJobForItem]);
+  }, [items, concurrency, schedulerTick, runJobForItem]);
 
   const handleInspect = async (urls: string[]): Promise<boolean> => {
     setIsInspecting(true);
@@ -1056,10 +1118,130 @@ export default function App() {
     setItems((prev) =>
       prev.map((it) =>
         it.id === id
-          ? { ...it, status: 'queued', progress: 0, error: undefined }
+          ? {
+              ...it,
+              status: 'queued',
+              progress: it.status === 'paused' ? it.progress : 0,
+              error: undefined,
+            }
           : it
       )
     );
+    setSchedulerTick((t) => t + 1);
+  };
+
+  const handlePauseItem = (id: string) => {
+    const target = itemsRef.current.find((it) => it.id === id);
+    const jobId = target?.jobId || activeJobIdsRef.current.get(id);
+
+    const controller = itemAbortControllersRef.current.get(id);
+    if (controller) {
+      controller.abort();
+      itemAbortControllersRef.current.delete(id);
+    }
+    activeJobSlotsRef.current.delete(id);
+
+    if (jobId) {
+      fetch(`/api/bilibili/jobs/${jobId}/pause`, { method: 'POST' }).catch(() => {});
+    }
+
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== id) return it;
+        const pausedStages = Array.isArray(it.stages)
+          ? it.stages.map((st) =>
+              st.status === 'active'
+                ? { ...st, status: 'paused' as const, detail: st.detail || 'Đã tạm dừng' }
+                : st
+            )
+          : it.stages;
+        return {
+          ...it,
+          status: 'paused',
+          speedBytesPerSec: 0,
+          stepLabel: 'Đã tạm dừng',
+          stages: pausedStages,
+        };
+      })
+    );
+    setSchedulerTick((t) => t + 1);
+  };
+
+  const handleResumeItem = (id: string) => {
+    setItems((prev) =>
+      prev.map((it) =>
+        it.id === id
+          ? {
+              ...it,
+              status: 'queued',
+              error: undefined,
+              stepLabel: 'Đang chờ tiếp tục...',
+            }
+          : it
+      )
+    );
+    setSchedulerTick((t) => t + 1);
+  };
+
+  const handlePauseAllActive = () => {
+    const toPause = itemsRef.current.filter(
+      (it) =>
+        it.status === 'downloading' ||
+        it.status === 'processing' ||
+        it.status === 'queued'
+    );
+    if (toPause.length === 0) return;
+
+    const pauseIds = new Set(toPause.map((it) => it.id));
+    for (const it of toPause) {
+      const controller = itemAbortControllersRef.current.get(it.id);
+      if (controller) {
+        controller.abort();
+        itemAbortControllersRef.current.delete(it.id);
+      }
+      activeJobSlotsRef.current.delete(it.id);
+      const jobId = it.jobId || activeJobIdsRef.current.get(it.id);
+      if (jobId) {
+        fetch(`/api/bilibili/jobs/${jobId}/pause`, { method: 'POST' }).catch(() => {});
+      }
+    }
+
+    setItems((prev) =>
+      prev.map((it) => {
+        if (!pauseIds.has(it.id)) return it;
+        const pausedStages = Array.isArray(it.stages)
+          ? it.stages.map((st) =>
+              st.status === 'active'
+                ? { ...st, status: 'paused' as const, detail: st.detail || 'Đã tạm dừng' }
+                : st
+            )
+          : it.stages;
+        return {
+          ...it,
+          status: 'paused',
+          speedBytesPerSec: 0,
+          stepLabel: 'Đã tạm dừng',
+          stages: pausedStages,
+        };
+      })
+    );
+    setSchedulerTick((t) => t + 1);
+  };
+
+  const handleResumeAllPaused = () => {
+    setItems((prev) =>
+      prev.map((it) =>
+        it.status === 'paused'
+          ? {
+              ...it,
+              status: 'queued',
+              error: undefined,
+              stepLabel: 'Đang chờ tiếp tục...',
+            }
+          : it
+      )
+    );
+    setSchedulerTick((t) => t + 1);
   };
 
   const handleRetryErrors = () => {
@@ -1109,31 +1291,40 @@ export default function App() {
 
   const handleRemoveItem = (id: string) => {
     const target = itemsRef.current.find((it) => it.id === id);
-    if (target?.jobId && target.status !== 'downloading' && target.status !== 'processing') {
-      cleanupServerJobs([target.jobId]);
+    const jobId = target?.jobId || activeJobIdsRef.current.get(id);
+
+    const controller = itemAbortControllersRef.current.get(id);
+    if (controller) {
+      controller.abort();
+      itemAbortControllersRef.current.delete(id);
+    }
+    activeJobSlotsRef.current.delete(id);
+    activeJobIdsRef.current.delete(id);
+
+    if (jobId) {
+      fetch(`/api/bilibili/jobs/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
     }
     setItems((prev) => prev.filter((it) => it.id !== id));
+    setSchedulerTick((t) => t + 1);
   };
 
   const handleRemoveSelected = () => {
-    const removedJobIds = itemsRef.current
-      .filter(
-        (it) =>
-          it.selected &&
-          it.status !== 'downloading' &&
-          it.status !== 'processing' &&
-          Boolean(it.jobId)
-      )
-      .map((it) => it.jobId!);
+    const selectedTargets = itemsRef.current.filter((it) => it.selected);
+    const removedJobIds: string[] = [];
+    for (const it of selectedTargets) {
+      const controller = itemAbortControllersRef.current.get(it.id);
+      if (controller) {
+        controller.abort();
+        itemAbortControllersRef.current.delete(it.id);
+      }
+      activeJobSlotsRef.current.delete(it.id);
+      const jobId = it.jobId || activeJobIdsRef.current.get(it.id);
+      activeJobIdsRef.current.delete(it.id);
+      if (jobId) removedJobIds.push(jobId);
+    }
     cleanupServerJobs(removedJobIds);
-    setItems((prev) =>
-      prev.filter(
-        (it) =>
-          !it.selected ||
-          it.status === 'downloading' ||
-          it.status === 'processing'
-      )
-    );
+    setItems((prev) => prev.filter((it) => !it.selected));
+    setSchedulerTick((t) => t + 1);
   };
 
   const handleClearAll = () => {
@@ -1142,13 +1333,17 @@ export default function App() {
         (it) =>
           it.status !== 'downloading' &&
           it.status !== 'processing' &&
+          it.status !== 'paused' &&
           Boolean(it.jobId)
       )
       .map((it) => it.jobId!);
     cleanupServerJobs(removedJobIds);
     setItems((prev) =>
       prev.filter(
-        (it) => it.status === 'downloading' || it.status === 'processing'
+        (it) =>
+          it.status === 'downloading' ||
+          it.status === 'processing' ||
+          it.status === 'paused'
       )
     );
   };
@@ -1582,37 +1777,18 @@ export default function App() {
               </div>
             </div>
 
-            {/* 2-Column Main Grid: Left 7 (Input + Queue) | Right 5 Sticky (GlobalConfigBar) */}
-            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-              <div className="xl:col-span-7 space-y-4">
+            {/* Row 1: Side-by-Side Equal-Height Panels (BatchInputPanel + GlobalConfigBar) */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+              <div className="lg:col-span-6 flex">
                 <BatchInputPanel
                   isInspecting={isInspecting}
                   inspectErrors={inspectErrors}
                   onInspect={handleInspect}
                   onClearErrors={() => setInspectErrors([])}
                 />
-
-                <QueueTable
-                  items={items}
-                  onToggleSelectVisible={handleToggleSelectVisible}
-                  onToggleSelect={handleToggleSelect}
-                  onUpdateItemConfig={handleUpdateItemConfig}
-                  onStartSingle={handleStartSingle}
-                  onRemoveItem={handleRemoveItem}
-                  onRemoveSelected={handleRemoveSelected}
-                  onStartSelected={handleStartSelected}
-                  onRetryErrors={handleRetryErrors}
-                  onClearAll={handleClearAll}
-                  onSaveSingle={handleSaveSingle}
-                  onDownloadZip={handleDownloadZip}
-                  onPushToStudio={handleOpenDerivativeStudio}
-                  customLogo={customLogo}
-                  videoTransform={videoTransform}
-                  batchLocalization={batchLocalization}
-                />
               </div>
 
-              <div className="xl:col-span-5 xl:sticky xl:top-20">
+              <div className="lg:col-span-6 flex">
                 <GlobalConfigBar
                   globalQn={globalQn}
                   globalFormat={globalFormat}
@@ -1629,8 +1805,10 @@ export default function App() {
                   onOpenLogoModal={() => setIsLogoModalOpen(true)}
                   onToggleCustomLogo={handleToggleCustomLogo}
                   onOpenTransformModal={() => setIsTransformModalOpen(true)}
+                  onChangeVideoTransform={handleSaveVideoTransform}
                   onResetTransform={handleResetTransform}
                   onOpenLocalizationModal={() => setIsLocalizationModalOpen(true)}
+                  onChangeBatchLocalization={handleSaveBatchLocalization}
                   onToggleLocalization={handleToggleBatchLocalization}
                   onApplyPreset={handleApplyPreset}
                   onChangeGlobalQn={setGlobalQn}
@@ -1644,6 +1822,32 @@ export default function App() {
                   onApplyToAll={handleApplyToAll}
                 />
               </div>
+            </div>
+
+            {/* Row 2: Full-Width Queue Table with Inline Per-Stage Progress */}
+            <div className="w-full">
+              <QueueTable
+                items={items}
+                onToggleSelectVisible={handleToggleSelectVisible}
+                onToggleSelect={handleToggleSelect}
+                onUpdateItemConfig={handleUpdateItemConfig}
+                onStartSingle={handleStartSingle}
+                onPauseItem={handlePauseItem}
+                onResumeItem={handleResumeItem}
+                onPauseAllActive={handlePauseAllActive}
+                onResumeAllPaused={handleResumeAllPaused}
+                onRemoveItem={handleRemoveItem}
+                onRemoveSelected={handleRemoveSelected}
+                onStartSelected={handleStartSelected}
+                onRetryErrors={handleRetryErrors}
+                onClearAll={handleClearAll}
+                onSaveSingle={handleSaveSingle}
+                onDownloadZip={handleDownloadZip}
+                onPushToStudio={handleOpenDerivativeStudio}
+                customLogo={customLogo}
+                videoTransform={videoTransform}
+                batchLocalization={batchLocalization}
+              />
             </div>
           </div>
 

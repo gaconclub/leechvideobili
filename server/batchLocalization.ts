@@ -287,6 +287,13 @@ interface RunProcessOptions {
   hardTimeoutMs?: number;
   inactivityTimeoutMs?: number;
   onStderr?: (chunk: string) => void;
+  signal?: AbortSignal;
+}
+
+function throwIfJobAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error('JOB_ABORTED');
+  }
 }
 
 function runProcess(
@@ -300,6 +307,11 @@ function runProcess(
   const inactivityTimeoutMs = opts.inactivityTimeoutMs ?? 0;
 
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new Error('JOB_ABORTED'));
+      return;
+    }
+
     const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
@@ -316,6 +328,9 @@ function runProcess(
         clearTimeout(inactivityTimer);
         inactivityTimer = null;
       }
+      if (opts.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
     };
 
     const failTimeout = (msg: string) => {
@@ -329,6 +344,11 @@ function runProcess(
       }
       reject(new Error(msg));
     };
+
+    const onAbort = () => failTimeout('JOB_ABORTED');
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const resetInactivityTimer = () => {
       if (inactivityTimeoutMs <= 0) return;
@@ -1777,6 +1797,12 @@ export async function applyBatchLocalizationToVideo(params: {
   videoTransform?: BatchVideoTransformInput;
   watermarkDelogoFilter?: string | null;
   onProgress?: (progressPercent: number, stepLabel: string) => void;
+  onStageProgress?: (
+    stage: 'asr_ocr' | 'translate' | 'tts' | 'render',
+    progress: number,
+    detail?: string
+  ) => void;
+  signal?: AbortSignal;
 }): Promise<{
   segmentsCount: number;
   dubbedCount: number;
@@ -1793,7 +1819,10 @@ export async function applyBatchLocalizationToVideo(params: {
     videoTransform,
     watermarkDelogoFilter,
     onProgress,
+    onStageProgress,
+    signal,
   } = params;
+  throwIfJobAborted(signal);
   const config = normalizeBatchLocalizationConfig(params.config);
   const langMeta = LANGUAGE_META[config.targetLanguage];
 
@@ -1820,6 +1849,7 @@ export async function applyBatchLocalizationToVideo(params: {
   }
 
   onProgress?.(82, 'Phân tích khung hình & âm thanh gốc...');
+  onStageProgress?.('asr_ocr', 5, 'Phân tích khung hình & âm thanh gốc');
   const media = await probeMediaInfo(inputVideoPath);
   const safeW = Math.max(2, Math.floor(media.width / 2) * 2);
   const safeH = Math.max(2, Math.floor(media.height / 2) * 2);
@@ -1847,13 +1877,19 @@ export async function applyBatchLocalizationToVideo(params: {
 
   const runGeminiTranscribeAndTranslate = async (): Promise<LocalizedDialogueSegment[]> => {
     const out: LocalizedDialogueSegment[] = [];
-    if (!media.hasAudio) return out;
+    if (!media.hasAudio) {
+      onStageProgress?.('asr_ocr', 100, 'Video không có âm thanh');
+      onStageProgress?.('translate', 100, 'Không có thoại để dịch');
+      return out;
+    }
     onProgress?.(86, `Gemini AI đang nhận dạng lời thoại & dịch ngữ cảnh (${langMeta.nameVi})...`);
+    onStageProgress?.('asr_ocr', 15, 'Tách âm thanh cho Gemini AI');
     // Compact 210s (3.5 min) 16kHz mono 24k MP3 chunks: cuts 3-min videos down to 1 single request!
     const CHUNK_SEC = 210;
     const totalChunks = Math.max(1, Math.ceil(media.durationSec / CHUNK_SEC));
 
     for (let c = 0; c < totalChunks; c += 1) {
+      throwIfJobAborted(signal);
       const startSec = c * CHUNK_SEC;
       const chunkDur = Math.min(CHUNK_SEC, Math.max(1, media.durationSec - startSec));
       const chunkMp3 = path.join(workDir, `src_audio_chunk_${c}.mp3`);
@@ -1877,10 +1913,15 @@ export async function applyBatchLocalizationToVideo(params: {
           '24k',
           chunkMp3,
         ],
-        { hardTimeoutMs: 120_000, inactivityTimeoutMs: 60_000 }
+        { hardTimeoutMs: 120_000, inactivityTimeoutMs: 60_000, signal }
       );
 
       const chunkProgressPct = 86 + Math.round((c / totalChunks) * 4);
+      onStageProgress?.(
+        'asr_ocr',
+        Math.min(85, 20 + Math.round(((c + 0.5) / totalChunks) * 65)),
+        totalChunks > 1 ? `Đoạn ${c + 1}/${totalChunks}` : 'Gemini đang nghe & dịch thoại'
+      );
       if (totalChunks > 1) {
         onProgress?.(
           chunkProgressPct,
@@ -1901,16 +1942,27 @@ export async function applyBatchLocalizationToVideo(params: {
         onNotice: (msg) => onProgress?.(chunkProgressPct, msg),
       });
       out.push(...chunkSegs);
+      onStageProgress?.(
+        'translate',
+        Math.min(72, Math.round(((c + 1) / totalChunks) * 72)),
+        `Xong đoạn ${c + 1}/${totalChunks} (${out.length} câu)`
+      );
     }
+
+    onStageProgress?.('asr_ocr', 95, `Nhận dạng ${out.length} câu thoại`);
 
     // Repair pass: ensure zero segments were left untranslated in Chinese/source after model fallback
     if (out.length > 0) {
+      throwIfJobAborted(signal);
+      onStageProgress?.('translate', 82, 'Kiểm tra câu sót chữ gốc');
       await repairUntranslatedSegmentsWithGemini({
         segments: out,
         videoTitle,
         config,
         onNotice: (msg) => onProgress?.(89, msg),
       });
+      throwIfJobAborted(signal);
+      onStageProgress?.('translate', 92, 'Chuốt mạch thoại tự nhiên');
       await polishVietnameseDialogueWithGemini({
         segments: out,
         videoTitle,
@@ -1918,6 +1970,7 @@ export async function applyBatchLocalizationToVideo(params: {
         onNotice: (msg) => onProgress?.(89, msg),
       });
     }
+    onStageProgress?.('translate', 100, `Hoàn tất dịch ${out.length} câu`);
 
     return out;
   };
@@ -1931,6 +1984,8 @@ export async function applyBatchLocalizationToVideo(params: {
       config,
       workDir,
       onProgress,
+      onStageProgress,
+      signal,
     });
     allSegments.push(...localResult.segments);
     if (config.removeChineseSub && config.subRemoveMode !== 'none') {
@@ -1949,6 +2004,8 @@ export async function applyBatchLocalizationToVideo(params: {
       config,
       workDir,
       onProgress,
+      onStageProgress,
+      signal,
     });
     allSegments.push(...museResult.segments);
     if (config.removeChineseSub && config.subRemoveMode !== 'none') {
@@ -1963,6 +2020,7 @@ export async function applyBatchLocalizationToVideo(params: {
       const geminiSegs = await runGeminiTranscribeAndTranslate();
       allSegments.push(...geminiSegs);
     } catch (geminiErr: any) {
+      if (String(geminiErr?.message || '').includes('JOB_ABORTED')) throw geminiErr;
       const localStatus = await detectLocalAiStatus(config.localOllamaUrl, false);
       if (localStatus.readyForOffline) {
         console.warn(
@@ -1980,6 +2038,8 @@ export async function applyBatchLocalizationToVideo(params: {
           config,
           workDir,
           onProgress,
+          onStageProgress,
+          signal,
         });
         allSegments.push(...localResult.segments);
         if (config.removeChineseSub && config.subRemoveMode !== 'none') {
@@ -1998,6 +2058,8 @@ export async function applyBatchLocalizationToVideo(params: {
     allSegments.push(...geminiSegs);
   }
 
+  throwIfJobAborted(signal);
+
   // If subtitle removal is enabled and OCR didn't already capture timed subtitle boxes,
   // prefer RapidOCR pixel-tight timed scanning whenever available (even in Gemini/Hybrid modes),
   // falling back to 4-frame Gemini Vision only if RapidOCR is not installed.
@@ -2007,6 +2069,7 @@ export async function applyBatchLocalizationToVideo(params: {
       detected = { hasHardsub: false, xPercent: 0, yPercent: 0, wPercent: 0, hPercent: 0 };
     } else if (await hasRapidOcrAvailable()) {
       onProgress?.(89, 'RapidOCR đang quét từng khung hình để đo khít chữ sub Trung...');
+      onStageProgress?.('asr_ocr', 92, 'RapidOCR đo vùng chữ sub gốc');
       detected = await detectSubtitleBoxOffline({
         videoPath: inputVideoPath,
         durationSec: media.durationSec,
@@ -2016,6 +2079,7 @@ export async function applyBatchLocalizationToVideo(params: {
       });
     } else {
       onProgress?.(89, 'AI đang đo vùng chữ sub trên từng video...');
+      onStageProgress?.('asr_ocr', 92, 'AI Vision đo vùng chữ sub');
       detected = await detectChineseSubtitleRegion(
         inputVideoPath,
         media.durationSec,
@@ -2026,6 +2090,8 @@ export async function applyBatchLocalizationToVideo(params: {
     }
     removedBox = resolveExplicitSubFallback(detected);
   }
+  onStageProgress?.('asr_ocr', 100, `Hoàn tất nhận dạng (${allSegments.length} câu)`);
+  onStageProgress?.('translate', 100, `Hoàn tất dịch (${allSegments.length} câu)`);
 
   // Ensure strict monotonic order & re-index
   allSegments.sort((a, b) => a.startSec - b.startSec);
@@ -2107,6 +2173,7 @@ export async function applyBatchLocalizationToVideo(params: {
     }
 
     const runVieNeuSynthesis = async () => {
+      throwIfJobAborted(signal);
       const detected = await detectOfflineTtsEngine();
       if (!detected.available) {
         throw new Error(
@@ -2118,6 +2185,7 @@ export async function applyBatchLocalizationToVideo(params: {
         90,
         `Đang tổng hợp giọng VieNeu-TTS tiếng Việt (${ttsUnits.length} lượt thoại)...`
       );
+      onStageProgress?.('tts', 5, `VieNeu-TTS (${ttsUnits.length} lượt)`);
 
       // Pipeline FFmpeg time-fitting (4 concurrent workers) right alongside VieNeu synthesis
       const FIT_CONCURRENCY = 4;
@@ -2128,12 +2196,13 @@ export async function applyBatchLocalizationToVideo(params: {
       const fittedSet = new Set<number>();
 
       const enqueueTimeFit = (unit: MergedTtsUnit, rawWav: string) => {
-        if (fittedSet.has(unit.index)) return;
+        if (fittedSet.has(unit.index) || signal?.aborted) return;
         fittedSet.add(unit.index);
         const task = (async () => {
           while (activeFits >= FIT_CONCURRENCY) {
             await new Promise<void>((res) => fitWaiters.push(res));
           }
+          if (signal?.aborted) return;
           activeFits += 1;
           try {
             if (fs.existsSync(rawWav)) {
@@ -2170,11 +2239,14 @@ export async function applyBatchLocalizationToVideo(params: {
               pct,
               `VieNeu-TTS: đang đọc & khớp nhịp (${doneCount}/${totalCount} lượt)...`
             );
+            const ttsPct = Math.min(94, 5 + Math.round((doneCount / Math.max(1, totalCount)) * 89));
+            onStageProgress?.('tts', ttsPct, `${doneCount}/${totalCount} lượt thoại`);
           }
         );
       }
 
       for (const unit of ttsUnits) {
+        throwIfJobAborted(signal);
         const rawWav = path.join(workDir, `seg_raw_${unit.index}.wav`);
         const ok = Boolean(batchStatus.get(unit.index) && fs.existsSync(rawWav));
         if (ok) {
@@ -2197,6 +2269,7 @@ export async function applyBatchLocalizationToVideo(params: {
 
       await Promise.all(fitPromises);
       onProgress?.(95, `Hoàn tất ghép ${placedClips.length}/${ttsUnits.length} lượt thoại VieNeu-TTS...`);
+      onStageProgress?.('tts', 96, `Khớp nhịp ${placedClips.length}/${ttsUnits.length} lượt`);
     };
 
     if (config.voiceEngine === 'vieneu') {
@@ -2211,6 +2284,7 @@ export async function applyBatchLocalizationToVideo(params: {
       let lastTtsError: any = null;
       let hitHardQuota429 = false;
       let failedUnits: MergedTtsUnit[] = [];
+      onStageProgress?.('tts', 5, `Gemini TTS (${ttsUnits.length} lượt)`);
 
       const makeTtsCacheKey = (unit: MergedTtsUnit) =>
         crypto
@@ -2219,6 +2293,7 @@ export async function applyBatchLocalizationToVideo(params: {
           .digest('hex');
 
       for (let i = 0; i < ttsUnits.length; i += TTS_CONCURRENCY) {
+        throwIfJobAborted(signal);
         if (hitHardQuota429) {
           failedUnits.push(...ttsUnits.slice(i));
           break;
@@ -2226,6 +2301,7 @@ export async function applyBatchLocalizationToVideo(params: {
         const batch = ttsUnits.slice(i, i + TTS_CONCURRENCY);
         await Promise.all(
           batch.map(async (unit) => {
+            if (signal?.aborted) return;
             const rawWav = path.join(workDir, `seg_raw_${unit.index}.wav`);
             const cacheKey = makeTtsCacheKey(unit);
             const cachedPath = ttsDedupCache.get(cacheKey);
@@ -2261,6 +2337,8 @@ export async function applyBatchLocalizationToVideo(params: {
                 pct,
                 `Đang lồng tiếng ${langMeta.nameVi} (${completedTts}/${ttsUnits.length} lượt)...`
               );
+              const ttsPct = Math.min(92, 5 + Math.round((completedTts / Math.max(1, ttsUnits.length)) * 87));
+              onStageProgress?.('tts', ttsPct, `${completedTts}/${ttsUnits.length} lượt thoại`);
             }
           })
         );
@@ -2422,11 +2500,13 @@ export async function applyBatchLocalizationToVideo(params: {
   }
 
   placedClips.sort((a, b) => a.startMs - b.startMs);
+  throwIfJobAborted(signal);
 
   // 4. Build combined dubbed master WAV if we have any dubbed lines
   let masterDubPath: string | null = null;
   if (placedClips.length > 0) {
     onProgress?.(96, 'Đang trộn giọng lồng tiếng khớp từng câu...');
+    onStageProgress?.('tts', 98, `Trộn ${placedClips.length} lượt thoại`);
     const candidateDubPath = path.join(workDir, 'master_dub.wav');
     await mixDubbedTrack({
       placedClips,
@@ -2443,6 +2523,9 @@ export async function applyBatchLocalizationToVideo(params: {
     } else {
       console.warn('[Batch Localization] master_dub.wav is empty/invalid; exporting without dubbed track.');
     }
+    onStageProgress?.('tts', 100, `Hoàn tất ${placedClips.length} lượt thoại`);
+  } else {
+    onStageProgress?.('tts', 100, allSegments.length === 0 ? 'Không có lời thoại' : 'Hoàn tất');
   }
 
   // Resolve final output dimensions (Original / 9:16 / 16:9 / 1:1)
@@ -2469,6 +2552,8 @@ export async function applyBatchLocalizationToVideo(params: {
     await fs.promises.writeFile(assPath, assContent, 'utf8');
   }
 
+  throwIfJobAborted(signal);
+
   // 6. Final single-pass FFmpeg render:
   //    delogo watermark -> remove Chinese sub (measured on original frame) -> mirror/zoom/aspect -> speed -> burn ASS + logo -> mix & speed-sync dubbed audio
   const hasFinalTransforms = Boolean(watermarkDelogoFilter) || hasMirror || hasZoom || hasSpeed;
@@ -2478,6 +2563,7 @@ export async function applyBatchLocalizationToVideo(params: {
       ? 'Đang chỉnh sửa khung hình/tốc độ, xóa sub gốc & ghép hoàn chỉnh (1 lần mã hóa)...'
       : 'Đang xóa sub Trung & dựng video sẵn sàng đăng...'
   );
+  onStageProgress?.('render', 2, 'Chuẩn bị ghép hoàn chỉnh (FFmpeg)');
 
   const hasUsableOriginalAudio = media.hasAudio
     ? await probeAudioStreamDecodable(inputVideoPath)
@@ -2940,15 +3026,18 @@ export async function applyBatchLocalizationToVideo(params: {
   const renderTimeoutOpts: RunProcessOptions = {
     hardTimeoutMs: Math.max(1_800_000, Math.min(7_200_000, Math.round(expectedOutSec * 12_000) + 300_000)),
     inactivityTimeoutMs: 240_000,
+    signal,
     onStderr: (chunk) => {
       const encodedSec = parseFfmpegTimeSec(chunk);
       if (encodedSec !== null && expectedOutSec > 0) {
         const ratio = Math.max(0, Math.min(1, encodedSec / expectedOutSec));
         const pct = Math.min(99, 97 + Math.round(ratio * 2));
+        const renderPct = Math.max(4, Math.min(99, Math.round(ratio * 100)));
         onProgress?.(
           pct,
-          `Đang dựng video hoàn chỉnh (${Math.round(ratio * 100)}%)...`
+          `Đang dựng video hoàn chỉnh (${renderPct}%)...`
         );
+        onStageProgress?.('render', renderPct, `Mã hóa hoàn chỉnh (${renderPct}%)`);
       }
     },
   };
@@ -3001,6 +3090,9 @@ export async function applyBatchLocalizationToVideo(params: {
         );
         return;
       } catch (hwErr: any) {
+        if (String(hwErr?.message || '').includes('JOB_ABORTED') || signal?.aborted) {
+          throw hwErr;
+        }
         console.warn(
           `[Batch Localization FFmpeg] ${hwEncoder} failed (${hwErr?.message || 'unknown'}), falling back to libx264 CPU`
         );
@@ -3046,9 +3138,13 @@ export async function applyBatchLocalizationToVideo(params: {
   };
 
   await withFfmpegEncodeLock(async () => {
+    throwIfJobAborted(signal);
     try {
       await executeFinalRender('default');
     } catch (renderErr: any) {
+      if (String(renderErr?.message || '').includes('JOB_ABORTED') || signal?.aborted) {
+        throw renderErr;
+      }
       if (!isAudioEncoderFailure(renderErr)) {
         throw renderErr;
       }
@@ -3067,6 +3163,8 @@ export async function applyBatchLocalizationToVideo(params: {
       await executeFinalRender(fallbackMode);
     }
   });
+
+  onStageProgress?.('render', 100, 'Hoàn tất xuất video');
 
   return {
     segmentsCount: allSegments.length,

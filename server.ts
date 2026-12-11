@@ -7,7 +7,7 @@ import fs from 'fs';
 import os from 'os';
 import { pipeline } from 'stream/promises';
 import { Readable } from 'stream';
-import { spawn } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
 import crypto from 'crypto';
 import { createRequire } from 'module';
 import {
@@ -27,6 +27,7 @@ import {
   CPU_ENCODE_THREADS,
   detectAvailableHwH264Encoder,
   getHwH264CodecArgs,
+  parseFfmpegTimeSec,
   withFfmpegEncodeLock,
 } from './server/ffmpegUtils';
 import {
@@ -35,7 +36,11 @@ import {
   pullOllamaModel,
   resolveBestLocalOllamaModel,
 } from './server/localAi';
-import type { BatchLocalizationConfig } from './src/types/bilibili';
+import type {
+  BatchLocalizationConfig,
+  JobStageKey,
+  JobStageProgress,
+} from './src/types/bilibili';
 import {
   AiProviderId,
   analyzeCharactersFivePartProfiles,
@@ -694,7 +699,7 @@ const QN_LABELS: Record<number, string> = {
 
 interface JobState {
   jobId: string;
-  status: 'queued' | 'downloading' | 'processing' | 'completed' | 'error';
+  status: 'queued' | 'downloading' | 'processing' | 'paused' | 'completed' | 'error';
   progress: number;
   speedBytesPerSec: number;
   downloadedBytes: number;
@@ -704,11 +709,132 @@ interface JobState {
   filePath?: string;
   rawCacheKey?: string;
   stepLabel?: string;
+  stages?: JobStageProgress[];
+  paused?: boolean;
+  cancelled?: boolean;
+  abortController?: AbortController;
+  activeProcs?: Set<ChildProcess>;
   error?: string;
   createdAt: number;
 }
 
 const jobs = new Map<string, JobState>();
+
+function createInitialJobStages(
+  localizationActive: boolean,
+  isAudioOnly: boolean
+): JobStageProgress[] {
+  if (localizationActive) {
+    return [
+      { key: 'download', label: 'Tải video gốc', status: 'pending', progress: 0 },
+      { key: 'asr_ocr', label: 'Nhận dạng lời & OCR', status: 'pending', progress: 0 },
+      { key: 'translate', label: 'Dịch & biên tập AI', status: 'pending', progress: 0 },
+      { key: 'tts', label: 'Lồng tiếng TTS', status: 'pending', progress: 0 },
+      { key: 'render', label: 'Xuất video FFmpeg', status: 'pending', progress: 0 },
+    ];
+  }
+  return [
+    {
+      key: 'download',
+      label: isAudioOnly ? 'Tải âm thanh gốc' : 'Tải video gốc',
+      status: 'pending',
+      progress: 0,
+    },
+    {
+      key: 'render',
+      label: isAudioOnly ? 'Xuất âm thanh FFmpeg' : 'Ghép & xuất FFmpeg',
+      status: 'pending',
+      progress: 0,
+    },
+  ];
+}
+
+function updateJobStage(
+  job: JobState | undefined,
+  key: JobStageKey,
+  patch: Partial<JobStageProgress>
+): void {
+  if (!job || !job.stages || job.paused || job.cancelled) return;
+  const idx = job.stages.findIndex((s) => s.key === key);
+  if (idx < 0) return;
+
+  // Automatically finalize earlier stages when a downstream stage starts or completes
+  for (let i = 0; i < idx; i += 1) {
+    if (job.stages[i].status !== 'done') {
+      job.stages[i].status = 'done';
+      job.stages[i].progress = 100;
+    }
+  }
+
+  const target = job.stages[idx];
+  if (patch.label !== undefined) target.label = patch.label;
+  if (patch.detail !== undefined) target.detail = patch.detail;
+  if (typeof patch.progress === 'number') {
+    const clamped = Math.max(0, Math.min(100, Math.round(patch.progress)));
+    target.progress = patch.status === 'active' ? Math.max(target.progress, clamped) : clamped;
+  }
+  if (patch.status !== undefined) {
+    target.status = patch.status;
+    if (patch.status === 'done') {
+      target.progress = 100;
+    }
+  }
+}
+
+function pauseJobStages(job: JobState | undefined): void {
+  if (!job?.stages) return;
+  for (const s of job.stages) {
+    if (s.status === 'active') {
+      s.status = 'paused';
+    }
+  }
+}
+
+function completeJobStages(job: JobState | undefined): void {
+  if (!job?.stages) return;
+  for (const s of job.stages) {
+    s.status = 'done';
+    s.progress = 100;
+  }
+}
+
+function failJobActiveStage(job: JobState | undefined, detail?: string): void {
+  if (!job?.stages) return;
+  const target =
+    job.stages.find((s) => s.status === 'active') ||
+    job.stages.find((s) => s.status !== 'done');
+  if (target) {
+    target.status = 'error';
+    if (detail) {
+      target.detail = detail.slice(0, 120);
+    }
+  }
+}
+
+function abortJobExecution(job: JobState | undefined): void {
+  if (!job) return;
+  try {
+    job.abortController?.abort(new Error('JOB_ABORTED'));
+  } catch {
+    // ignore
+  }
+  if (job.activeProcs) {
+    for (const proc of job.activeProcs) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    job.activeProcs.clear();
+  }
+}
+
+function throwIfJobHalted(job: JobState | undefined): void {
+  if (!job || job.cancelled || job.paused || job.abortController?.signal.aborted) {
+    throw new Error('JOB_ABORTED');
+  }
+}
 
 interface PreparedZipState {
   zipId: string;
@@ -733,8 +859,12 @@ function cleanupRawCacheIfUnused(cacheKey: string | undefined, finishedJobId: st
   const stillInUse = Array.from(jobs.values()).some(
     (j) =>
       j.jobId !== finishedJobId &&
+      !j.cancelled &&
       j.rawCacheKey === cacheKey &&
-      (j.status === 'queued' || j.status === 'downloading' || j.status === 'processing')
+      (j.status === 'queued' ||
+        j.status === 'downloading' ||
+        j.status === 'processing' ||
+        j.status === 'paused')
   );
   if (stillInUse) return;
   const dirPath = getRawCacheDir(cacheKey);
@@ -1035,19 +1165,23 @@ async function downloadSingleStreamWithRetry(
   destPath: string,
   headers: Record<string, string>,
   onProgress: (downloaded: number, total: number, speed: number) => void,
-  expectedMinTotalSize = 0
+  expectedMinTotalSize = 0,
+  signal?: AbortSignal
 ): Promise<void> {
   let lastError: Error | null = null;
   const deadMirrors = new Set<string>();
   const streamHeaders = buildBinaryStreamHeaders(headers);
 
   for (let round = 0; round < Math.max(2, candidates.length * 2); round++) {
+    if (signal?.aborted) throw new Error('JOB_ABORTED');
     const activeUrls = candidates.filter((u) => !deadMirrors.has(u));
     if (activeUrls.length === 0) break;
 
     const url = activeUrls[round % activeUrls.length];
     const controller = new AbortController();
     let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const onExternalAbort = () => controller.abort(new Error('JOB_ABORTED'));
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
     const resetStallTimer = () => {
       if (stallTimer) clearTimeout(stallTimer);
       stallTimer = setTimeout(() => controller.abort(new Error('Mất phản hồi từ máy chủ tải video')), 30_000);
@@ -1077,6 +1211,7 @@ async function downloadSingleStreamWithRetry(
 
       try {
         while (true) {
+          if (signal?.aborted) throw new Error('JOB_ABORTED');
           resetStallTimer();
           const { done, value } = await reader.read();
           if (done) break;
@@ -1107,8 +1242,11 @@ async function downloadSingleStreamWithRetry(
       }
     } catch (err: any) {
       if (stallTimer) clearTimeout(stallTimer);
+      if (signal?.aborted) throw new Error('JOB_ABORTED');
       lastError = err instanceof Error ? err : new Error(String(err));
       await new Promise((r) => setTimeout(r, Math.min(2500, 500 * (round + 1))));
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
@@ -1119,8 +1257,10 @@ async function downloadFileWithProgress(
   urls: string | string[],
   destPath: string,
   headers: Record<string, string>,
-  onProgress: (downloaded: number, total: number, speed: number) => void
+  onProgress: (downloaded: number, total: number, speed: number) => void,
+  signal?: AbortSignal
 ): Promise<void> {
+  if (signal?.aborted) throw new Error('JOB_ABORTED');
   const candidates = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);
   if (candidates.length === 0) {
     throw new Error('Không có đường dẫn tải dữ liệu hợp lệ');
@@ -1137,10 +1277,11 @@ async function downloadFileWithProgress(
   let lastProbeError: Error | null = null;
 
   for (const url of candidates) {
+    if (signal?.aborted) throw new Error('JOB_ABORTED');
     try {
       const probe = await fetch(url, {
         headers: { ...streamHeaders, Range: 'bytes=0-0' },
-        signal: AbortSignal.timeout(12_000),
+        signal: signal ? AbortSignal.any([AbortSignal.timeout(12_000), signal]) : AbortSignal.timeout(12_000),
       });
       if (probe.body) {
         await probe.body.cancel().catch(() => {});
@@ -1170,6 +1311,7 @@ async function downloadFileWithProgress(
         lastProbeError = new Error(`HTTP ${probe.status} khi tải luồng dữ liệu`);
       }
     } catch (err: any) {
+      if (signal?.aborted) throw new Error('JOB_ABORTED');
       lastProbeError = err instanceof Error ? err : new Error(String(err));
     }
   }
@@ -1191,7 +1333,7 @@ async function downloadFileWithProgress(
 
   const MIN_PARALLEL_SIZE = 4 * 1024 * 1024; // 4 MiB
   if (!supportsRange || totalSize < MIN_PARALLEL_SIZE) {
-    return downloadSingleStreamWithRetry(workingCandidates, destPath, streamHeaders, onProgress, totalSize);
+    return downloadSingleStreamWithRetry(workingCandidates, destPath, streamHeaders, onProgress, totalSize, signal);
   }
 
   const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks
@@ -1230,6 +1372,7 @@ async function downloadFileWithProgress(
       let lastErr: Error | null = null;
 
       for (let attempt = 0; attempt < 6; attempt++) {
+        if (signal?.aborted) throw new Error('JOB_ABORTED');
         if (chunkReceived[chunk.index] >= expectedTotal) return;
         const activeMirrors = workingCandidates.filter((u) => !deadMirrors.has(u));
         if (activeMirrors.length === 0) {
@@ -1239,6 +1382,8 @@ async function downloadFileWithProgress(
         const resumeStart = chunk.start + chunkReceived[chunk.index];
         const mirrorUrl = activeMirrors[(chunk.index + attempt) % activeMirrors.length];
         const controller = new AbortController();
+        const onExternalAbort = () => controller.abort(new Error('JOB_ABORTED'));
+        signal?.addEventListener('abort', onExternalAbort, { once: true });
         let stallTimer: ReturnType<typeof setTimeout> | null = null;
         const resetStall = () => {
           if (stallTimer) clearTimeout(stallTimer);
@@ -1325,8 +1470,11 @@ async function downloadFileWithProgress(
           lastErr = new Error(`Đoạn #${chunk.index + 1} chưa đủ dữ liệu`);
         } catch (err: any) {
           if (stallTimer) clearTimeout(stallTimer);
+          if (signal?.aborted) throw new Error('JOB_ABORTED');
           lastErr = err instanceof Error ? err : new Error(String(err));
           await new Promise((r) => setTimeout(r, Math.min(2500, 450 * (attempt + 1))));
+        } finally {
+          signal?.removeEventListener('abort', onExternalAbort);
         }
       }
 
@@ -1337,6 +1485,7 @@ async function downloadFileWithProgress(
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         while (nextChunkCursor < chunks.length) {
+          if (signal?.aborted) throw new Error('JOB_ABORTED');
           const idx = nextChunkCursor++;
           await downloadOneChunk(chunks[idx]);
         }
@@ -1364,6 +1513,9 @@ async function downloadFileWithProgress(
   }
 
   if (chunkPipelineFailed) {
+    if (signal?.aborted) {
+      throw new Error('JOB_ABORTED');
+    }
     const remainingHealthy = workingCandidates.filter((u) => !deadMirrors.has(u));
     if (remainingHealthy.length > 0) {
       return downloadSingleStreamWithRetry(
@@ -1371,7 +1523,8 @@ async function downloadFileWithProgress(
         destPath,
         streamHeaders,
         onProgress,
-        totalSize
+        totalSize,
+        signal
       );
     }
     throw chunkFailureError || new Error('HTTP 567 khi tải luồng dữ liệu');
@@ -1383,8 +1536,10 @@ async function downloadBiliDurlSegments(
   destPath: string,
   headers: Record<string, string>,
   onProgress: (downloaded: number, total: number, speed: number) => void,
-  tempFiles: string[]
+  tempFiles: string[],
+  signal?: AbortSignal
 ): Promise<void> {
+  if (signal?.aborted) throw new Error('JOB_ABORTED');
   const validSegments = (Array.isArray(durlList) ? durlList : [])
     .filter((seg) => getCandidateUrls(seg).length > 0)
     .sort((a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0));
@@ -1392,7 +1547,7 @@ async function downloadBiliDurlSegments(
     throw new Error('Không tìm thấy đường dẫn luồng durl hợp lệ');
   }
   if (validSegments.length === 1) {
-    await downloadFileWithProgress(getCandidateUrls(validSegments[0]), destPath, headers, onProgress);
+    await downloadFileWithProgress(getCandidateUrls(validSegments[0]), destPath, headers, onProgress, signal);
     return;
   }
 
@@ -1403,13 +1558,14 @@ async function downloadBiliDurlSegments(
   let completedBytes = 0;
 
   for (let i = 0; i < validSegments.length; i += 1) {
+    if (signal?.aborted) throw new Error('JOB_ABORTED');
     const segUrls = getCandidateUrls(validSegments[i]);
     const segPath = path.join(segDir, `durl_seg_${segTag}_${i}.flv`);
     tempFiles.push(segPath);
     await downloadFileWithProgress(segUrls, segPath, headers, (dl, segTotal, speed) => {
       const denom = totalKnownBytes > 0 ? totalKnownBytes : Math.max(1, segTotal * validSegments.length);
       onProgress(completedBytes + dl, denom, speed);
-    });
+    }, signal);
     completedBytes += fs.existsSync(segPath) ? fs.statSync(segPath).size : 0;
     segmentPaths.push(segPath);
   }
@@ -1420,6 +1576,7 @@ async function downloadBiliDurlSegments(
     (p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`
   );
   fs.writeFileSync(concatTxtPath, concatLines.join('\n'), 'utf8');
+
   await runFfmpeg([
     '-f',
     'concat',
@@ -1430,20 +1587,61 @@ async function downloadBiliDurlSegments(
     '-c',
     'copy',
     destPath,
-  ]);
+  ], { signal });
 }
 
-function runFfmpeg(args: string[]): Promise<void> {
+interface RunFfmpegOptions {
+  signal?: AbortSignal;
+  activeProcs?: Set<ChildProcess>;
+  onProgressSec?: (sec: number) => void;
+}
+
+function runFfmpeg(args: string[], opts?: RunFfmpegOptions): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (opts?.signal?.aborted) {
+      reject(new Error('JOB_ABORTED'));
+      return;
+    }
+
     const proc = spawn('ffmpeg', ['-y', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    opts?.activeProcs?.add(proc);
     let stderr = '';
     const importantLines: string[] = [];
     let lineBuf = '';
+    let settled = false;
+
+    const cleanupAbort = () => {
+      if (opts?.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
+      opts?.activeProcs?.delete(proc);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(new Error('JOB_ABORTED'));
+    };
+
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
 
     proc.stderr.on('data', (chunk) => {
       const text = chunk.toString();
       stderr += text;
       if (stderr.length > 8000) stderr = stderr.slice(-8000);
+
+      if (opts?.onProgressSec) {
+        const sec = parseFfmpegTimeSec(text);
+        if (sec !== null) {
+          opts.onProgressSec(sec);
+        }
+      }
 
       lineBuf += text;
       const lines = lineBuf.split(/\r?\n|\r/);
@@ -1459,6 +1657,9 @@ function runFfmpeg(args: string[]): Promise<void> {
     });
 
     proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
       if (code === 0) resolve();
       else {
         const detail =
@@ -1466,7 +1667,12 @@ function runFfmpeg(args: string[]): Promise<void> {
         reject(new Error(`FFmpeg lỗi (code ${code}): ${detail.slice(-700)}`));
       }
     });
-    proc.on('error', (err) => reject(err));
+    proc.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      reject(err);
+    });
   });
 }
 
@@ -1475,15 +1681,25 @@ function runFfmpeg(args: string[]): Promise<void> {
 async function runH264EncodeWithFallback(
   prefixArgs: string[],
   suffixArgs: string[],
-  finalPath: string
+  finalPath: string,
+  ffmpegOpts?: RunFfmpegOptions
 ): Promise<void> {
   return withFfmpegEncodeLock(async () => {
+    if (ffmpegOpts?.signal?.aborted) {
+      throw new Error('JOB_ABORTED');
+    }
     const hwEncoder = await detectAvailableHwH264Encoder();
     if (hwEncoder) {
       try {
-        await runFfmpeg([...prefixArgs, ...getHwH264CodecArgs(hwEncoder), ...suffixArgs, finalPath]);
+        await runFfmpeg(
+          [...prefixArgs, ...getHwH264CodecArgs(hwEncoder), ...suffixArgs, finalPath],
+          ffmpegOpts
+        );
         return;
       } catch (hwErr: any) {
+        if (String(hwErr?.message || '').includes('JOB_ABORTED') || ffmpegOpts?.signal?.aborted) {
+          throw hwErr;
+        }
         console.warn(
           `[FFmpeg] ${hwEncoder} failed (${hwErr?.message || 'unknown'}), falling back to libx264 CPU`
         );
@@ -1511,7 +1727,28 @@ async function runH264EncodeWithFallback(
       'yuv420p',
       ...suffixArgs,
       finalPath,
+    ], ffmpegOpts);
+  });
+}
+
+function probeMediaDurationSec(filePath: string): Promise<number> {
+  return new Promise((resolve) => {
+    const proc = spawn('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'default=noprint_wrappers=1:nokey=1',
+      filePath,
     ]);
+    let out = '';
+    proc.stdout.on('data', (d) => (out += d.toString()));
+    proc.on('close', () => {
+      const val = Number(out.trim());
+      resolve(Number.isFinite(val) && val > 0 ? val : 0);
+    });
+    proc.on('error', () => resolve(0));
   });
 }
 
@@ -4075,6 +4312,8 @@ async function renderVideoWithFfmpeg(opts: {
   customLogo?: CustomLogoParam;
   transform: ReturnType<typeof normalizeVideoTransform>;
   forceMp4Transcode?: boolean;
+  ffmpegOpts?: RunFfmpegOptions;
+  onRenderProgress?: (pct: number, detail: string) => void;
 }) {
   const {
     videoPath,
@@ -4088,7 +4327,27 @@ async function renderVideoWithFfmpeg(opts: {
     customLogo,
     transform,
     forceMp4Transcode,
+    ffmpegOpts,
+    onRenderProgress,
   } = opts;
+
+  let resolvedFfmpegOpts: RunFfmpegOptions | undefined = ffmpegOpts;
+  if (onRenderProgress) {
+    const rawDur = await probeMediaDurationSec(videoPath);
+    const expectedOutSec =
+      rawDur > 0 ? Math.max(0.5, transform.hasSpeed ? rawDur / transform.speed : rawDur) : 0;
+    onRenderProgress(5, 'Đang dựng & đóng gói FFmpeg...');
+    resolvedFfmpegOpts = {
+      ...ffmpegOpts,
+      onProgressSec: (sec) => {
+        ffmpegOpts?.onProgressSec?.(sec);
+        if (expectedOutSec > 0) {
+          const pct = Math.max(6, Math.min(99, Math.round((sec / expectedOutSec) * 100)));
+          onRenderProgress(pct, `Đang đóng gói FFmpeg (${pct}%)`);
+        }
+      },
+    };
+  }
 
   const inputs: string[] = ['-i', videoPath];
   let audioInputIdx = 0;
@@ -4151,7 +4410,8 @@ async function renderVideoWithFfmpeg(opts: {
             '-max_muxing_queue_size',
             '4096',
           ],
-          finalPath
+          finalPath,
+          resolvedFfmpegOpts
         );
       } else {
         await runFfmpeg([
@@ -4163,12 +4423,14 @@ async function renderVideoWithFfmpeg(opts: {
           '-movflags',
           '+faststart',
           finalPath,
-        ]);
+        ], resolvedFfmpegOpts);
       }
+      onRenderProgress?.(100, 'Hoàn tất xuất video');
       return;
     }
     if (format === 'mkv') {
-      await runFfmpeg([...inputs, '-c', 'copy', '-max_muxing_queue_size', '4096', finalPath]);
+      await runFfmpeg([...inputs, '-c', 'copy', '-max_muxing_queue_size', '4096', finalPath], resolvedFfmpegOpts);
+      onRenderProgress?.(100, 'Hoàn tất xuất video');
       return;
     }
     // webm still needs transcode from H264/HEVC/AAC
@@ -4192,7 +4454,8 @@ async function renderVideoWithFfmpeg(opts: {
       '-max_muxing_queue_size',
       '4096',
       finalPath,
-    ]);
+    ], resolvedFfmpegOpts);
+    onRenderProgress?.(100, 'Hoàn tất xuất video');
     return;
   }
 
@@ -4251,7 +4514,8 @@ async function renderVideoWithFfmpeg(opts: {
     await runH264EncodeWithFallback(
       [...inputs, '-filter_complex', filterComplex, '-map', '[vout]', ...audioMapAndCodecArgs],
       ['-max_muxing_queue_size', '4096'],
-      finalPath
+      finalPath,
+      resolvedFfmpegOpts
     );
   } else {
     await runFfmpeg([
@@ -4276,8 +4540,9 @@ async function renderVideoWithFfmpeg(opts: {
       '-max_muxing_queue_size',
       '4096',
       finalPath,
-    ]);
+    ], resolvedFfmpegOpts);
   }
+  onRenderProgress?.(100, 'Hoàn tất xuất video');
 }
 
 async function maybeApplyBatchLocalization(params: {
@@ -4329,6 +4594,7 @@ async function maybeApplyBatchLocalization(params: {
 
   job.status = 'processing';
   job.speedBytesPerSec = 0;
+  throwIfJobHalted(job);
 
   await applyBatchLocalizationToVideo({
     inputVideoPath,
@@ -4341,9 +4607,18 @@ async function maybeApplyBatchLocalization(params: {
     customLogo,
     videoTransform,
     watermarkDelogoFilter,
+    signal: job.abortController?.signal,
     onProgress: (pct, stepLabel) => {
+      if (job.paused || job.cancelled) return;
       job.progress = Math.max(job.progress, Math.min(99, Math.round(pct)));
       job.stepLabel = stepLabel;
+    },
+    onStageProgress: (stage, progress, detail) => {
+      updateJobStage(job, stage, {
+        status: progress >= 100 ? 'done' : 'active',
+        progress,
+        detail,
+      });
     },
   });
 }
@@ -4433,12 +4708,37 @@ async function downloadBilibiliViaYtDlpFallback(opts: {
   ];
 
   job.stepLabel = 'CDN trực tiếp chặn (HTTP 567), đang tải qua kênh dự phòng...';
+  updateJobStage(job, 'download', { status: 'active', progress: 4, detail: 'Tải qua kênh dự phòng' });
 
   try {
     await new Promise<void>((resolve, reject) => {
+      if (job.abortController?.signal.aborted || job.paused || job.cancelled) {
+        reject(new Error('JOB_ABORTED'));
+        return;
+      }
       const proc = spawn(ytDlpBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      job.activeProcs?.add(proc);
       let stderr = '';
       let stdoutBuf = '';
+      let settled = false;
+
+      const cleanupAbort = () => {
+        job.abortController?.signal.removeEventListener('abort', onAbort);
+        job.activeProcs?.delete(proc);
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        reject(new Error('JOB_ABORTED'));
+      };
+      job.abortController?.signal.addEventListener('abort', onAbort, { once: true });
 
       proc.stdout.on('data', (chunk) => {
         stdoutBuf += chunk.toString();
@@ -4454,6 +4754,11 @@ async function downloadBilibiliViaYtDlpFallback(opts: {
               job.totalBytes = totalB;
               job.downloadedBytes = Math.round((pct / 100) * totalB);
             }
+            updateJobStage(job, 'download', {
+              status: 'active',
+              progress: Math.round(pct),
+              detail: `${Math.round(pct)}% qua kênh dự phòng`,
+            });
           }
           const spdMatch = line.match(/\bat\s+([\d.]+)([KMG]i?B)\/s/i);
           if (spdMatch) {
@@ -4468,10 +4773,18 @@ async function downloadBilibiliViaYtDlpFallback(opts: {
       });
 
       proc.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
         if (code === 0) resolve();
         else reject(new Error(`Lỗi tải dự phòng Bilibili (code ${code}): ${stderr.slice(-260).trim()}`));
       });
-      proc.on('error', (err) => reject(err));
+      proc.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        reject(err);
+      });
     });
   } catch (err) {
     try {
@@ -4530,9 +4843,17 @@ async function processDownloadJob(
   let preLocSourcePath: string | undefined;
   let deferredDelogoFilter: string | null = null;
 
+  const jobSignal = job.abortController?.signal;
+  const runJobFfmpegOpts: RunFfmpegOptions = {
+    signal: jobSignal,
+    activeProcs: job.activeProcs,
+  };
+
   try {
+    throwIfJobHalted(job);
     job.status = 'downloading';
     job.progress = 2;
+    updateJobStage(job, 'download', { status: 'active', progress: 2, detail: 'Đang lấy luồng Bilibili' });
 
     const targetQn = params.qn > 0 ? params.qn : 120;
     const isAudioOnly = params.format === 'mp3' || params.format === 'm4a';
@@ -4565,6 +4886,7 @@ async function processDownloadJob(
       resolvedCid = viewJson.data.cid;
     }
 
+    throwIfJobHalted(job);
     const finalPath = path.join(DOWNLOAD_DIR, `${jobId}.${params.format}`);
     const avCacheKey = `bili_${params.bvid}_cid${resolvedCid}_qn${targetQn}_${isAudioOnly ? 'audio' : 'av'}`;
     const durlCacheKey = `bili_${params.bvid}_cid${resolvedCid}_qn${targetQn}_durl`;
@@ -4576,6 +4898,7 @@ async function processDownloadJob(
       widthHint?: number;
       heightHint?: number;
     }) => {
+      throwIfJobHalted(job);
       let delogoFilter: string | null = null;
       const needsDims =
         (params.watermark && params.watermark !== 'none') ||
@@ -4619,7 +4942,7 @@ async function processDownloadJob(
             '-max_muxing_queue_size',
             '4096',
             fastMuxPath,
-          ]);
+          ], runJobFfmpegOpts);
           preLocSourcePath = fastMuxPath;
         } else {
           preLocSourcePath = opts.videoPath;
@@ -4638,10 +4961,33 @@ async function processDownloadJob(
         customLogoFile,
         customLogo: params.customLogo,
         transform,
+        ffmpegOpts: runJobFfmpegOpts,
+        onRenderProgress: (pct, detail) => {
+          updateJobStage(job, 'render', {
+            status: pct >= 100 ? 'done' : 'active',
+            progress: pct,
+            detail,
+          });
+          job.progress = Math.max(job.progress, Math.min(99, 85 + Math.round((pct / 100) * 14)));
+          job.stepLabel = detail;
+        },
       });
     };
 
     const renderAudioOutput = async (sourcePath: string) => {
+      throwIfJobHalted(job);
+      updateJobStage(job, 'render', { status: 'active', progress: 15, detail: 'Đang xuất âm thanh FFmpeg' });
+      const rawDur = await probeMediaDurationSec(sourcePath);
+      const audioFfmpegOpts: RunFfmpegOptions = {
+        ...runJobFfmpegOpts,
+        onProgressSec: (sec) => {
+          if (rawDur > 0) {
+            const pct = Math.max(15, Math.min(99, Math.round((sec / rawDur) * 100)));
+            updateJobStage(job, 'render', { status: 'active', progress: pct, detail: `Xuất âm thanh (${pct}%)` });
+            job.progress = Math.max(job.progress, Math.min(99, 85 + Math.round((pct / 100) * 14)));
+          }
+        },
+      };
       const afArgs = transform.hasSpeed
         ? [
             '-af',
@@ -4649,7 +4995,7 @@ async function processDownloadJob(
           ]
         : [];
       if (params.format === 'mp3') {
-        await runFfmpeg(['-i', sourcePath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath]);
+        await runFfmpeg(['-i', sourcePath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath], audioFfmpegOpts);
       } else if (transform.hasSpeed) {
         await runFfmpeg([
           '-i',
@@ -4665,13 +5011,14 @@ async function processDownloadJob(
           '-b:a',
           '192k',
           finalPath,
-        ]);
+        ], audioFfmpegOpts);
       } else {
-        await runFfmpeg(['-i', sourcePath, '-vn', '-c:a', 'copy', finalPath]);
+        await runFfmpeg(['-i', sourcePath, '-vn', '-c:a', 'copy', finalPath], audioFfmpegOpts);
       }
+      updateJobStage(job, 'render', { status: 'done', progress: 100, detail: 'Hoàn tất xuất âm thanh' });
     };
 
-    // Check if completed raw source streams are already cached on disk (skip download on retry!)
+    // Check if completed raw source streams are already cached on disk (skip download on retry/resume!)
     const cachedAv = readValidRawCache(avCacheKey);
     const cachedDurl = !cachedAv ? readValidRawCache(durlCacheKey) : null;
 
@@ -4679,6 +5026,7 @@ async function processDownloadJob(
       job.rawCacheKey = avCacheKey;
       const audioPath = cachedAv.meta.files.audio;
       hasCachedRawSource = true;
+      updateJobStage(job, 'download', { status: 'done', progress: 100, detail: 'Dùng tệp gốc đã lưu đệm' });
       job.status = 'processing';
       job.progress = 85;
       job.totalBytes = fs.statSync(audioPath).size;
@@ -4689,6 +5037,7 @@ async function processDownloadJob(
       const videoPath = cachedAv.meta.files.video;
       const audioPath = cachedAv.meta.files.audio;
       hasCachedRawSource = true;
+      updateJobStage(job, 'download', { status: 'done', progress: 100, detail: 'Dùng tệp gốc đã lưu đệm' });
       job.status = 'processing';
       job.progress = 85;
       job.totalBytes =
@@ -4706,6 +5055,7 @@ async function processDownloadJob(
       job.rawCacheKey = durlCacheKey;
       const rawPath = cachedDurl.meta.files.raw;
       hasCachedRawSource = true;
+      updateJobStage(job, 'download', { status: 'done', progress: 100, detail: 'Dùng tệp gốc đã lưu đệm' });
       job.status = 'processing';
       job.progress = 85;
       job.totalBytes = fs.statSync(rawPath).size;
@@ -4771,13 +5121,16 @@ async function processDownloadJob(
                   job.totalBytes = total;
                   job.speedBytesPerSec = speed;
                   job.progress = total > 0 ? Math.min(78, Math.round((dl / total) * 78)) : 40;
-                });
+                  const dlPct = total > 0 ? Math.min(99, Math.round((dl / total) * 100)) : 50;
+                  updateJobStage(job, 'download', { status: 'active', progress: dlPct, detail: `Luồng âm thanh (${dlPct}%)` });
+                }, jobSignal);
                 fs.renameSync(audioPart, audioPath);
                 downloadedAudio = true;
                 break;
               } catch (err) {
-                directErr = err;
                 if (fs.existsSync(audioPart)) fs.unlink(audioPart, () => {});
+                if (jobSignal?.aborted || String((err as any)?.message || '').includes('JOB_ABORTED')) throw err;
+                directErr = err;
               }
             }
             if (!downloadedAudio) {
@@ -4800,14 +5153,17 @@ async function processDownloadJob(
                   job.totalBytes = total;
                   job.speedBytesPerSec = speed;
                   job.progress = total > 0 ? Math.min(60, Math.round((dl / total) * 60)) : 30;
-                });
+                  const dlPct = total > 0 ? Math.min(75, Math.round((dl / total) * 75)) : 35;
+                  updateJobStage(job, 'download', { status: 'active', progress: dlPct, detail: `Luồng hình (${dlPct}%)` });
+                }, jobSignal);
                 fs.renameSync(videoPart, videoPath);
                 pickedVideoStream = vidStream;
                 downloadedVideo = true;
                 break;
               } catch (err) {
-                directErr = err;
                 if (fs.existsSync(videoPart)) fs.unlink(videoPart, () => {});
+                if (jobSignal?.aborted || String((err as any)?.message || '').includes('JOB_ABORTED')) throw err;
+                directErr = err;
               }
             }
             if (!downloadedVideo) {
@@ -4827,14 +5183,17 @@ async function processDownloadJob(
                     job.speedBytesPerSec = speed;
                     const audioPct = total > 0 ? Math.round((dl / total) * 20) : 10;
                     job.progress = Math.min(80, 60 + audioPct);
-                  });
+                    const stagePct = total > 0 ? Math.min(99, 75 + Math.round((dl / total) * 24)) : 85;
+                    updateJobStage(job, 'download', { status: 'active', progress: stagePct, detail: 'Luồng âm thanh gốc' });
+                  }, jobSignal);
                   fs.renameSync(audioPart, audioPath);
                   cachedFiles.audio = audioPath;
                   hasDownloadedAudio = true;
                   break;
                 } catch (err) {
-                  directErr = err;
                   if (fs.existsSync(audioPart)) fs.unlink(audioPart, () => {});
+                  if (jobSignal?.aborted || String((err as any)?.message || '').includes('JOB_ABORTED')) throw err;
+                  directErr = err;
                 }
               }
               if (!hasDownloadedAudio) {
@@ -4857,12 +5216,14 @@ async function processDownloadJob(
             };
           }
         } catch (dashErr) {
+          if (jobSignal?.aborted || String((dashErr as any)?.message || '').includes('JOB_ABORTED')) throw dashErr;
           directErr = dashErr;
         }
       }
 
       // Legacy durl fallback (when playurl returned durl OR when DASH mirrors all returned HTTP 567)
       if (!resolvedSource) {
+        throwIfJobHalted(job);
         const durlLists: any[][] = [];
         if (Array.isArray(data.durl) && data.durl.length > 0) {
           durlLists.push(data.durl);
@@ -4906,8 +5267,11 @@ async function processDownloadJob(
                   job.totalBytes = total;
                   job.speedBytesPerSec = speed;
                   job.progress = total > 0 ? Math.min(80, Math.round((dl / total) * 80)) : 40;
+                  const dlPct = total > 0 ? Math.min(99, Math.round((dl / total) * 100)) : 50;
+                  updateJobStage(job, 'download', { status: 'active', progress: dlPct, detail: `Đang tải (${dlPct}%)` });
                 },
-                tempFiles
+                tempFiles,
+                jobSignal
               );
               fs.renameSync(rawPart, rawPath);
               writeRawCacheMeta(durlCacheKey, { files: { raw: rawPath } });
@@ -4915,8 +5279,9 @@ async function processDownloadJob(
               resolvedSource = { kind: 'raw', rawPath };
               break;
             } catch (dErr) {
-              directErr = dErr;
               if (fs.existsSync(rawPart)) fs.unlink(rawPart, () => {});
+              if (jobSignal?.aborted || String((dErr as any)?.message || '').includes('JOB_ABORTED')) throw dErr;
+              directErr = dErr;
             }
           }
         }
@@ -4924,6 +5289,7 @@ async function processDownloadJob(
 
       // Final download fallback via yt-dlp when direct CDN mirrors block all streams (e.g. HTTP 567)
       if (!resolvedSource) {
+        throwIfJobHalted(job);
         const cacheDir = getRawCacheDir(durlCacheKey);
         job.rawCacheKey = durlCacheKey;
         const targetBiliUrl = params.sourceUrl || `https://www.bilibili.com/video/${params.bvid}`;
@@ -4942,10 +5308,13 @@ async function processDownloadJob(
           hasCachedRawSource = true;
           resolvedSource = { kind: 'raw', rawPath };
         } catch (ytErr: any) {
+          if (jobSignal?.aborted || String(ytErr?.message || '').includes('JOB_ABORTED')) throw ytErr;
           throw directErr || ytErr || new Error('Không có luồng phát khả dụng cho video này');
         }
       }
 
+      throwIfJobHalted(job);
+      updateJobStage(job, 'download', { status: 'done', progress: 100, detail: 'Đã tải xong tệp gốc' });
       job.status = 'processing';
       job.progress = 85;
       job.stepLabel = undefined;
@@ -4992,18 +5361,33 @@ async function processDownloadJob(
       tempDirs,
     });
 
+    throwIfJobHalted(job);
     const stat = fs.statSync(finalPath);
     job.filePath = finalPath;
     job.fileSize = stat.size;
     job.progress = 100;
     job.stepLabel = undefined;
     job.status = 'completed';
-    // FFmpeg succeeded: immediately remove raw temporary video/audio files from C:\Temp\bili-downloads\raw_cache
+    completeJobStages(job);
+    // FFmpeg succeeded: immediately remove raw temporary source file from C:\Temp\bili-downloads\raw_cache
     cleanupRawCacheIfUnused(job.rawCacheKey, jobId);
   } catch (err: any) {
+    if (job.cancelled) {
+      deleteJobTempOutputFile(job);
+      cleanupRawCacheIfUnused(job.rawCacheKey, jobId);
+      return;
+    }
+    if (job.paused) {
+      job.status = 'paused';
+      job.speedBytesPerSec = 0;
+      job.stepLabel = 'Đã tạm dừng';
+      pauseJobStages(job);
+      return;
+    }
     job.status = 'error';
     job.stepLabel = undefined;
     const rawMsg = err?.message || 'Lỗi không xác định trong quá trình tải';
+    failJobActiveStage(job, rawMsg);
     job.error = hasCachedRawSource
       ? `Đã giữ lại video gốc đã tải (bấm Thử lại để xuất lại không cần tải lại từ đầu): ${rawMsg}`
       : rawMsg;
@@ -5053,9 +5437,17 @@ async function processYouTubeDownloadJob(
   const transform = normalizeVideoTransform(params.videoTransform);
   let hasCachedRawSource = false;
 
+  const jobSignal = job.abortController?.signal;
+  const runJobFfmpegOpts: RunFfmpegOptions = {
+    signal: jobSignal,
+    activeProcs: job.activeProcs,
+  };
+
   try {
+    throwIfJobHalted(job);
     job.status = 'downloading';
     job.progress = 2;
+    updateJobStage(job, 'download', { status: 'active', progress: 2, detail: `Đang tải từ ${platformDisplayName}` });
 
     const isAudioOnly = params.format === 'mp3' || params.format === 'm4a';
 
@@ -5085,10 +5477,12 @@ async function processYouTubeDownloadJob(
     if (cached?.meta.files.raw) {
       rawPath = cached.meta.files.raw;
       hasCachedRawSource = true;
+      updateJobStage(job, 'download', { status: 'done', progress: 100, detail: 'Dùng tệp gốc đã lưu đệm' });
       job.totalBytes = fs.statSync(rawPath).size;
       job.downloadedBytes = job.totalBytes;
       job.progress = 80;
     } else {
+      throwIfJobHalted(job);
       const ytDlpBin = await ensureYtDlpPath();
       const cookiePath = writeYtCookiesFile(jobId, params.ytCookies);
       if (cookiePath) tempFiles.push(cookiePath);
@@ -5157,9 +5551,33 @@ async function processYouTubeDownloadJob(
 
       try {
         await new Promise<void>((resolve, reject) => {
+          if (jobSignal?.aborted || job.paused || job.cancelled) {
+            reject(new Error('JOB_ABORTED'));
+            return;
+          }
           const proc = spawn(ytDlpBin, ytArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+          job.activeProcs?.add(proc);
           let stderr = '';
           let stdoutBuf = '';
+          let settled = false;
+
+          const cleanupAbort = () => {
+            jobSignal?.removeEventListener('abort', onAbort);
+            job.activeProcs?.delete(proc);
+          };
+
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanupAbort();
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            reject(new Error('JOB_ABORTED'));
+          };
+          jobSignal?.addEventListener('abort', onAbort, { once: true });
 
           proc.stdout.on('data', (chunk) => {
             stdoutBuf += chunk.toString();
@@ -5175,6 +5593,11 @@ async function processYouTubeDownloadJob(
                   job.totalBytes = totalB;
                   job.downloadedBytes = Math.round((pct / 100) * totalB);
                 }
+                updateJobStage(job, 'download', {
+                  status: 'active',
+                  progress: Math.round(pct),
+                  detail: `${Math.round(pct)}% từ ${platformDisplayName}`,
+                });
               }
               const spdMatch = line.match(/\bat\s+([\d.]+)([KMG]i?B)\/s/i);
               if (spdMatch) {
@@ -5189,6 +5612,9 @@ async function processYouTubeDownloadJob(
           });
 
           proc.on('close', (code) => {
+            if (settled) return;
+            settled = true;
+            cleanupAbort();
             if (code === 0) {
               resolve();
             } else if (/Sign in to confirm you.?re not a bot/i.test(stderr)) {
@@ -5210,7 +5636,12 @@ async function processYouTubeDownloadJob(
               reject(new Error(`Lỗi tải ${platformDisplayName} (code ${code}): ${stderr.slice(-260).trim()}`));
             }
           });
-          proc.on('error', (err) => reject(err));
+          proc.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            cleanupAbort();
+            reject(err);
+          });
         });
       } catch (dlErr) {
         // Clean partial files on failed yt-dlp attempt
@@ -5218,6 +5649,9 @@ async function processYouTubeDownloadJob(
           if (f.startsWith(stem)) {
             fs.unlink(path.join(cacheDir, f), () => {});
           }
+        }
+        if (jobSignal?.aborted || String((dlErr as any)?.message || '').includes('JOB_ABORTED')) {
+          throw dlErr;
         }
 
         // For Facebook, try direct HTML HD/SD stream extraction as a resilient fallback
@@ -5245,13 +5679,22 @@ async function processYouTubeDownloadJob(
                   if (total > 0) {
                     job.totalBytes = total;
                     job.progress = Math.min(78, Math.max(4, Math.round((downloaded / total) * 78)));
+                    updateJobStage(job, 'download', {
+                      status: 'active',
+                      progress: Math.round((downloaded / total) * 100),
+                      detail: 'Đang tải luồng Facebook',
+                    });
                   }
                   job.speedBytesPerSec = speed;
-                }
+                },
+                jobSignal
               );
               recoveredViaFacebookFallback = true;
             }
-          } catch {
+          } catch (fbErr) {
+            if (jobSignal?.aborted || String((fbErr as any)?.message || '').includes('JOB_ABORTED')) {
+              throw fbErr;
+            }
             // fall through and rethrow original error
           }
         }
@@ -5272,8 +5715,10 @@ async function processYouTubeDownloadJob(
       rawPath = stableRawPath;
       writeRawCacheMeta(cacheKey, { files: { raw: rawPath } });
       hasCachedRawSource = true;
+      updateJobStage(job, 'download', { status: 'done', progress: 100, detail: 'Đã tải xong tệp gốc' });
     }
 
+    throwIfJobHalted(job);
     job.status = 'processing';
     job.progress = 85;
 
@@ -5287,9 +5732,21 @@ async function processYouTubeDownloadJob(
     const localizationActiveYt = Boolean(normalizedLocYt?.enabled && !isAudioOnly);
 
     if (isAudioOnly) {
+      updateJobStage(job, 'render', { status: 'active', progress: 15, detail: 'Đang xuất âm thanh FFmpeg' });
       const hasAudio = await probeHasAudio(rawPath);
       if (!hasAudio) throw new Error(`Video ${platformDisplayName} này không có luồng âm thanh`);
       const codecs = await probeStreamCodecs(rawPath);
+      const rawDur = await probeMediaDurationSec(rawPath);
+      const audioFfmpegOpts: RunFfmpegOptions = {
+        ...runJobFfmpegOpts,
+        onProgressSec: (sec) => {
+          if (rawDur > 0) {
+            const pct = Math.max(15, Math.min(99, Math.round((sec / rawDur) * 100)));
+            updateJobStage(job, 'render', { status: 'active', progress: pct, detail: `Xuất âm thanh (${pct}%)` });
+            job.progress = Math.max(job.progress, Math.min(99, 85 + Math.round((pct / 100) * 14)));
+          }
+        },
+      };
       const afArgs = transform.hasSpeed
         ? [
             '-af',
@@ -5297,7 +5754,7 @@ async function processYouTubeDownloadJob(
           ]
         : [];
       if (params.format === 'mp3') {
-        await runFfmpeg(['-i', rawPath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath]);
+        await runFfmpeg(['-i', rawPath, '-vn', ...afArgs, '-c:a', 'libmp3lame', '-b:a', '320k', finalPath], audioFfmpegOpts);
       } else if (transform.hasSpeed || codecs.acodec !== 'aac') {
         await runFfmpeg([
           '-i',
@@ -5313,10 +5770,11 @@ async function processYouTubeDownloadJob(
           '-b:a',
           '192k',
           finalPath,
-        ]);
+        ], audioFfmpegOpts);
       } else {
-        await runFfmpeg(['-i', rawPath, '-vn', '-c:a', 'copy', finalPath]);
+        await runFfmpeg(['-i', rawPath, '-vn', '-c:a', 'copy', finalPath], audioFfmpegOpts);
       }
+      updateJobStage(job, 'render', { status: 'done', progress: 100, detail: 'Hoàn tất xuất âm thanh' });
     } else {
       const hasAudioStream = await probeHasAudio(rawPath);
       const codecs = await probeStreamCodecs(rawPath);
@@ -5364,6 +5822,16 @@ async function processYouTubeDownloadJob(
           customLogo: params.customLogo,
           transform,
           forceMp4Transcode,
+          ffmpegOpts: runJobFfmpegOpts,
+          onRenderProgress: (pct, detail) => {
+            updateJobStage(job, 'render', {
+              status: pct >= 100 ? 'done' : 'active',
+              progress: pct,
+              detail,
+            });
+            job.progress = Math.max(job.progress, Math.min(99, 85 + Math.round((pct / 100) * 14)));
+            job.stepLabel = detail;
+          },
         });
       }
     }
@@ -5384,18 +5852,33 @@ async function processYouTubeDownloadJob(
       tempDirs,
     });
 
+    throwIfJobHalted(job);
     const stat = fs.statSync(finalPath);
     job.filePath = finalPath;
     job.fileSize = stat.size;
     job.progress = 100;
     job.stepLabel = undefined;
     job.status = 'completed';
+    completeJobStages(job);
     // FFmpeg succeeded: immediately remove raw temporary source file from C:\Temp\bili-downloads\raw_cache
     cleanupRawCacheIfUnused(job.rawCacheKey, jobId);
   } catch (err: any) {
+    if (job.cancelled) {
+      deleteJobTempOutputFile(job);
+      cleanupRawCacheIfUnused(job.rawCacheKey, jobId);
+      return;
+    }
+    if (job.paused) {
+      job.status = 'paused';
+      job.speedBytesPerSec = 0;
+      job.stepLabel = 'Đã tạm dừng';
+      pauseJobStages(job);
+      return;
+    }
     job.status = 'error';
     job.stepLabel = undefined;
     const rawMsg = err?.message || `Lỗi không xác định khi tải video ${platformDisplayName}`;
+    failJobActiveStage(job, rawMsg);
     job.error = hasCachedRawSource
       ? `Đã giữ lại video gốc đã tải (bấm Thử lại để xuất lại không cần tải lại từ đầu): ${rawMsg}`
       : rawMsg;
@@ -9798,6 +10281,9 @@ async function startServer() {
         : '';
     const fileName = `${baseName}${locSuffix}.${format}`;
 
+    const isAudioOnlyReq = format === 'mp3' || format === 'm4a';
+    const localizationActiveReq = Boolean(normalizedLoc?.enabled && !isAudioOnlyReq);
+
     jobs.set(jobId, {
       jobId,
       status: 'queued',
@@ -9806,6 +10292,11 @@ async function startServer() {
       downloadedBytes: 0,
       totalBytes: 0,
       fileName,
+      stages: createInitialJobStages(localizationActiveReq, isAudioOnlyReq),
+      paused: false,
+      cancelled: false,
+      abortController: new AbortController(),
+      activeProcs: new Set(),
       createdAt: Date.now(),
     });
 
@@ -9841,7 +10332,7 @@ async function startServer() {
       });
     }
 
-    res.json({ jobId, fileName });
+    res.json({ jobId, fileName, stages: jobs.get(jobId)?.stages || [] });
   });
 
   // Poll job status
@@ -9860,8 +10351,43 @@ async function startServer() {
       fileSize: job.fileSize,
       fileName: job.fileName,
       stepLabel: job.stepLabel,
+      stages: job.stages || [],
       error: job.error,
     });
+  });
+
+  // Pause an active job while keeping downloaded raw cache on disk for fast resume
+  app.post('/api/bilibili/jobs/:jobId/pause', (req, res) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) {
+      return res.json({ ok: true, missing: true });
+    }
+    if (job.status === 'completed') {
+      return res.json({ ok: true, status: job.status, stages: job.stages || [] });
+    }
+    job.paused = true;
+    job.status = 'paused';
+    job.speedBytesPerSec = 0;
+    job.stepLabel = 'Đã tạm dừng';
+    pauseJobStages(job);
+    abortJobExecution(job);
+    res.json({ ok: true, status: job.status, stages: job.stages || [] });
+  });
+
+  // Cancel & delete an active/paused/queued job immediately and clean up its temp/cache files
+  app.post('/api/bilibili/jobs/:jobId/cancel', (req, res) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) {
+      return res.json({ ok: true, missing: true });
+    }
+    job.cancelled = true;
+    job.paused = false;
+    job.speedBytesPerSec = 0;
+    abortJobExecution(job);
+    deleteJobTempOutputFile(job);
+    cleanupRawCacheIfUnused(job.rawCacheKey, job.jobId);
+    jobs.delete(job.jobId);
+    res.json({ ok: true });
   });
 
   const resolveJobFile = (jobId: string) => {
@@ -9991,9 +10517,12 @@ async function startServer() {
     if (Array.isArray(jobIds)) {
       for (const id of jobIds) {
         const job = jobs.get(id);
-        if (job && job.status !== 'downloading' && job.status !== 'processing') {
+        if (job) {
+          job.cancelled = true;
+          abortJobExecution(job);
           deleteJobTempOutputFile(job);
           cleanupRawCacheIfUnused(job.rawCacheKey, job.jobId);
+          jobs.delete(id);
         }
       }
     }

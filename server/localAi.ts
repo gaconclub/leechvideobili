@@ -85,6 +85,13 @@ function getLocalAsrOcrScriptPath(): string {
 interface SpawnAsyncOptions {
   hardTimeoutMs?: number;
   inactivityTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error('JOB_ABORTED');
+  }
 }
 
 function spawnAsync(
@@ -99,6 +106,11 @@ function spawnAsync(
   const inactivityTimeoutMs = opts.inactivityTimeoutMs ?? 0;
 
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new Error('JOB_ABORTED'));
+      return;
+    }
+
     const proc = spawn(bin, args, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -119,6 +131,9 @@ function spawnAsync(
         clearTimeout(inactivityTimer);
         inactivityTimer = null;
       }
+      if (opts.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
     };
 
     const failTimeout = (msg: string) => {
@@ -132,6 +147,11 @@ function spawnAsync(
       }
       reject(new Error(msg));
     };
+
+    const onAbort = () => failTimeout('JOB_ABORTED');
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const resetInactivityTimer = () => {
       if (inactivityTimeoutMs <= 0) return;
@@ -541,7 +561,9 @@ export async function transcribeAudioWithLocalWhisper(params: {
   workDir: string;
   durationSec?: number;
   hintLanguage?: 'zh' | 'auto';
+  signal?: AbortSignal;
 }): Promise<{ segments: RawTimedCue[]; language: string }> {
+  throwIfAborted(params.signal);
   const pyInfo = await resolveLocalAiPython(false);
   if (!pyInfo.py || !pyInfo.fasterWhisperInstalled) {
     throw new Error(
@@ -574,7 +596,7 @@ export async function transcribeAudioWithLocalWhisper(params: {
       '--out',
       outJson,
     ],
-    whisperTimeoutMs
+    { hardTimeoutMs: whisperTimeoutMs, signal: params.signal }
   );
 
   let parsed: any = null;
@@ -637,7 +659,9 @@ export async function extractHardsubWithLocalOcr(params: {
   yOffsetPercent?: number;
   heightPercent?: number;
   fps?: number;
+  signal?: AbortSignal;
 }): Promise<{ segments: RawTimedCue[]; detectedBox: DetectedSubtitleBox | null }> {
+  throwIfAborted(params.signal);
   const pyInfo = await resolveLocalAiPython(false);
   if (!pyInfo.py || !pyInfo.rapidOcrInstalled) {
     return { segments: [], detectedBox: null };
@@ -671,7 +695,7 @@ export async function extractHardsubWithLocalOcr(params: {
         '6',
         path.join(framesDir, 'frame_%05d.jpg'),
       ],
-      { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 180_000 }
+      { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 180_000, signal: params.signal }
     );
 
     const ocrScriptTimeoutMs = Math.max(
@@ -696,7 +720,7 @@ export async function extractHardsubWithLocalOcr(params: {
         '--out',
         outJson,
       ],
-      ocrScriptTimeoutMs
+      { hardTimeoutMs: ocrScriptTimeoutMs, signal: params.signal }
     );
 
     let parsed: any = null;
@@ -1271,9 +1295,12 @@ export async function translateSegmentsWithOllama(params: {
   videoTitle: string;
   config: BatchLocalizationConfig;
   onProgress?: (label: string) => void;
+  onStageProgress?: (progress: number, detail?: string) => void;
+  signal?: AbortSignal;
 }): Promise<LocalizedDialogueSegment[]> {
-  const { cues, videoTitle, config, onProgress } = params;
+  const { cues, videoTitle, config, onProgress, onStageProgress, signal } = params;
   if (cues.length === 0) return [];
+  throwIfAborted(signal);
 
   const ollamaUrl = normalizeOllamaUrl(config.localOllamaUrl);
   const model = (config.localOllamaModel || 'qwen2.5:3b').trim() || 'qwen2.5:3b';
@@ -1298,6 +1325,7 @@ export async function translateSegmentsWithOllama(params: {
   const continuationFlags = computeContinuationFlags(workingCues);
 
   onProgress?.(`Ollama (${matchedModel}) đang phân tích bối cảnh & xưng hô nhân vật...`);
+  onStageProgress?.(8, `Phân tích bối cảnh (${matchedModel})`);
   const bible = await analyzeLocalPronounBible({
     ollamaUrl,
     model: matchedModel,
@@ -1313,13 +1341,17 @@ export async function translateSegmentsWithOllama(params: {
   const translatedResults: LocalizedDialogueSegment[] = [];
 
   for (let c = 0; c < totalChunks; c += 1) {
+    throwIfAborted(signal);
     const startIdx = c * CHUNK_SIZE;
     const chunk = workingCues.slice(startIdx, startIdx + CHUNK_SIZE);
     const isLastChunk = c === totalChunks - 1;
     const willRunPolishAfter = isVi && workingCues.length >= 4;
 
-    onProgress?.(
-      `Ollama (${matchedModel}) đang dịch ngữ cảnh đoạn ${c + 1}/${totalChunks} (${langMeta.vi})...`
+    const msg = `Ollama (${matchedModel}) đang dịch ngữ cảnh đoạn ${c + 1}/${totalChunks} (${langMeta.vi})...`;
+    onProgress?.(msg);
+    onStageProgress?.(
+      Math.min(92, 12 + Math.round(((c + 0.3) / Math.max(1, totalChunks)) * 78)),
+      `Đoạn ${c + 1}/${totalChunks}`
     );
 
     const payloadItems = chunk.map((cue, idx) => {
@@ -1756,9 +1788,12 @@ export async function translateSegmentsWithMuseSpark(params: {
   videoTitle: string;
   config: BatchLocalizationConfig;
   onProgress?: (label: string) => void;
+  onStageProgress?: (progress: number, detail?: string) => void;
+  signal?: AbortSignal;
 }): Promise<LocalizedDialogueSegment[]> {
-  const { cues, videoTitle, config, onProgress } = params;
+  const { cues, videoTitle, config, onProgress, onStageProgress, signal } = params;
   if (cues.length === 0) return [];
+  throwIfAborted(signal);
 
   const langMeta = LANGUAGE_NAME_MAP[config.targetLanguage] || LANGUAGE_NAME_MAP.vi;
   const styleRule = STYLE_PROMPT_VI[config.translationStyle] || STYLE_PROMPT_VI.natural_drama;
@@ -1768,6 +1803,7 @@ export async function translateSegmentsWithMuseSpark(params: {
   const continuationFlags = computeContinuationFlags(workingCues);
 
   onProgress?.(`Gemini Teacher & AI Muse đang chuẩn bị bối cảnh, sửa lỗi thoại và chốt xưng hô...`);
+  onStageProgress?.(8, 'Chuẩn bị bối cảnh & xưng hô');
   const briefing = await geminiPrepareBriefingForMuse({
     cues: workingCues,
     videoTitle,
@@ -2076,6 +2112,7 @@ export async function translateSegmentsWithMuseSpark(params: {
       (async () => {
         const assignedAccount = readyAccounts[workerIdx % Math.max(1, readyAccounts.length)];
         while (true) {
+          throwIfAborted(signal);
           const c = nextChunkCursor;
           nextChunkCursor += 1;
           if (c >= totalChunks) break;
@@ -2083,20 +2120,24 @@ export async function translateSegmentsWithMuseSpark(params: {
           const resSegs = await processSingleChunk(c, assignedAccount);
           chunkResults[c] = resSegs;
           completedChunks += 1;
+          const stagePct = Math.min(78, 15 + Math.round((completedChunks / Math.max(1, totalChunks)) * 63));
           if (workerCount >= 2) {
             onProgress?.(
               `AI Muse đang dịch song song (${completedChunks}/${totalChunks} phân đoạn · ${workerCount} tài khoản cùng chạy)...`
             );
+            onStageProgress?.(stagePct, `${completedChunks}/${totalChunks} đoạn (${workerCount} luồng)`);
           } else {
             onProgress?.(
               `AI Muse (${assignedAccount?.label || 'Spark'}) xong đoạn ${completedChunks}/${totalChunks}...`
             );
+            onStageProgress?.(stagePct, `${completedChunks}/${totalChunks} đoạn`);
           }
         }
       })()
     )
   );
 
+  throwIfAborted(signal);
   const translatedResults: LocalizedDialogueSegment[] = [];
   for (const segs of chunkResults) {
     for (const seg of segs) {
@@ -2111,6 +2152,7 @@ export async function translateSegmentsWithMuseSpark(params: {
   let geminiAuditedSome = false;
   if (geminiCoachWillAudit && translatedResults.length > 0) {
     onProgress?.('Gemini Teacher đang biên tập lại mạch thoại & sửa câu khó hiểu...');
+    onStageProgress?.(82, 'Gemini Teacher biên tập mạch thoại');
     const auditRes = await geminiAuditAndRescueMuseTranslationWithStatus({
       segments: translatedResults,
       videoTitle,
@@ -2123,6 +2165,7 @@ export async function translateSegmentsWithMuseSpark(params: {
   } else {
     unauditedIndices = translatedResults.map((_, idx) => idx);
   }
+  onStageProgress?.(95, `Hoàn tất dịch ${translatedResults.length} câu`);
 
   const polishTargets = geminiAuditedSome
     ? unauditedIndices
@@ -2217,16 +2260,20 @@ async function extractLocalAudioAndOcrCues(params: {
   config: BatchLocalizationConfig;
   workDir: string;
   onProgress?: (pct: number, label: string) => void;
+  onStageProgress?: (stage: 'asr_ocr' | 'translate', progress: number, detail?: string) => void;
+  signal?: AbortSignal;
 }): Promise<{
   mergedCues: RawTimedCue[];
   detectedBox: DetectedSubtitleBox | null;
 }> {
-  const { inputVideoPath, durationSec, hasAudio, videoTitle, config, workDir, onProgress } = params;
+  const { inputVideoPath, durationSec, hasAudio, videoTitle, config, workDir, onProgress, onStageProgress, signal } = params;
+  throwIfAborted(signal);
   let audioCues: RawTimedCue[] = [];
 
   // Step 1 (Audio-First): Extract filtered vocal-enhanced 16kHz mono WAV + run faster-whisper
   if (hasAudio) {
     onProgress?.(85, `Local Whisper (${config.localWhisperModel}) đang lọc tạp âm & nhận dạng giọng nói...`);
+    onStageProgress?.('asr_ocr', 15, `Tách âm thanh (${config.localWhisperModel})`);
     const fullAudioWav = path.join(workDir, 'local_src_16k.wav');
     const wavTimeoutMs = Math.max(
       300_000,
@@ -2249,8 +2296,11 @@ async function extractLocalAudioAndOcrCues(params: {
         'pcm_s16le',
         fullAudioWav,
       ],
-      { hardTimeoutMs: wavTimeoutMs, inactivityTimeoutMs: 150_000 }
-    ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+      { hardTimeoutMs: wavTimeoutMs, inactivityTimeoutMs: 150_000, signal }
+    ).catch((err) => {
+      if (String(err?.message || '').includes('JOB_ABORTED')) throw err;
+      return { code: 1, stdout: '', stderr: '' };
+    });
 
     if (extractFiltered.code !== 0 || !fs.existsSync(fullAudioWav)) {
       await spawnAsync(
@@ -2268,10 +2318,11 @@ async function extractLocalAudioAndOcrCues(params: {
           'pcm_s16le',
           fullAudioWav,
         ],
-        { hardTimeoutMs: wavTimeoutMs, inactivityTimeoutMs: 150_000 }
+        { hardTimeoutMs: wavTimeoutMs, inactivityTimeoutMs: 150_000, signal }
       );
     }
 
+    onStageProgress?.('asr_ocr', 35, `Whisper (${config.localWhisperModel}) đang nhận dạng`);
     const hintLanguage: 'zh' | 'auto' = /[\u4e00-\u9fff]/.test(videoTitle) ? 'zh' : 'auto';
     const asr = await transcribeAudioWithLocalWhisper({
       audioPath: fullAudioWav,
@@ -2279,14 +2330,18 @@ async function extractLocalAudioAndOcrCues(params: {
       workDir,
       durationSec,
       hintLanguage,
+      signal,
     });
     audioCues = asr.segments;
+    onStageProgress?.('asr_ocr', 65, `Nhận dạng xong ${audioCues.length} câu thoại`);
     try {
       if (fs.existsSync(fullAudioWav)) fs.unlinkSync(fullAudioWav);
     } catch {
       // ignore
     }
   }
+
+  throwIfAborted(signal);
 
   // Step 2 (OCR-Fallback): Run RapidOCR ONNX if audio has sparse dialogue, silent gaps >= 2.2s, or user forced 'always'
   const totalSpeechChars = audioCues.reduce((acc, s) => acc + s.text.length, 0);
@@ -2320,12 +2375,14 @@ async function extractLocalAudioAndOcrCues(params: {
     const pyInfo = await resolveLocalAiPython(false);
     if (pyInfo.rapidOcrInstalled) {
       onProgress?.(87, 'RapidOCR (ONNX) đang quét bù chữ cứng trên màn hình để chống sót đoạn...');
+      onStageProgress?.('asr_ocr', 75, 'RapidOCR đang quét phụ đề gốc');
       const ocrRes = await extractHardsubWithLocalOcr({
         videoPath: inputVideoPath,
         durationSec,
         workDir,
         yOffsetPercent: Math.max(45, config.subBandTopPercent - 12),
         heightPercent: Math.min(55, 100 - Math.max(45, config.subBandTopPercent - 12)),
+        signal,
       });
       ocrCues = ocrRes.segments;
       ocrDetectedBox = ocrRes.detectedBox;
@@ -2333,6 +2390,7 @@ async function extractLocalAudioAndOcrCues(params: {
   }
 
   const mergedCues = mergeAudioAndOcrCues(audioCues, ocrCues);
+  onStageProgress?.('asr_ocr', 100, `Tổng hợp ${mergedCues.length} câu thoại`);
   return { mergedCues, detectedBox: ocrDetectedBox };
 }
 
@@ -2344,15 +2402,19 @@ export async function runLocalAudioFirstOcrPipeline(params: {
   config: BatchLocalizationConfig;
   workDir: string;
   onProgress?: (pct: number, label: string) => void;
+  onStageProgress?: (stage: 'asr_ocr' | 'translate', progress: number, detail?: string) => void;
+  signal?: AbortSignal;
 }): Promise<{
   segments: LocalizedDialogueSegment[];
   detectedBox: DetectedSubtitleBox | null;
 }> {
-  const { videoTitle, config, onProgress } = params;
+  const { videoTitle, config, onProgress, onStageProgress, signal } = params;
 
   return withLocalAiLock(async () => {
+    throwIfAborted(signal);
     const { mergedCues, detectedBox } = await extractLocalAudioAndOcrCues(params);
     if (mergedCues.length === 0) {
+      onStageProgress?.('translate', 100, 'Không có lời thoại để dịch');
       return { segments: [], detectedBox };
     }
 
@@ -2361,12 +2423,16 @@ export async function runLocalAudioFirstOcrPipeline(params: {
       88,
       `Ollama (${config.localOllamaModel}) đang dịch ngữ cảnh (${mergedCues.length} câu)...`
     );
+    onStageProgress?.('translate', 5, `Ollama (${config.localOllamaModel})`);
     const translated = await translateSegmentsWithOllama({
       cues: mergedCues,
       videoTitle,
       config,
       onProgress: (msg) => onProgress?.(89, msg),
+      onStageProgress: (pct, detail) => onStageProgress?.('translate', pct, detail),
+      signal,
     });
+    onStageProgress?.('translate', 100, `Đã dịch ${translated.length} câu`);
 
     return {
       segments: translated,
@@ -2383,11 +2449,14 @@ export async function runMuseAudioFirstOcrPipeline(params: {
   config: BatchLocalizationConfig;
   workDir: string;
   onProgress?: (pct: number, label: string) => void;
+  onStageProgress?: (stage: 'asr_ocr' | 'translate', progress: number, detail?: string) => void;
+  signal?: AbortSignal;
 }): Promise<{
   segments: LocalizedDialogueSegment[];
   detectedBox: DetectedSubtitleBox | null;
 }> {
-  const { videoTitle, config, onProgress } = params;
+  const { videoTitle, config, onProgress, onStageProgress, signal } = params;
+  throwIfAborted(signal);
 
   // Fail fast before heavy Whisper/OCR if Muse2API is offline or has 0 Muse accounts
   let museStatus = await getMuse2ApiStatus(false);
@@ -2416,20 +2485,26 @@ export async function runMuseAudioFirstOcrPipeline(params: {
     extractLocalAudioAndOcrCues(params)
   );
   if (mergedCues.length === 0) {
+    onStageProgress?.('translate', 100, 'Không có lời thoại để dịch');
     return { segments: [], detectedBox };
   }
 
+  throwIfAborted(signal);
   onProgress?.(
     88,
     `AI Muse (${museStatus.healthyAccounts || museStatus.accountsCount || 1} tài khoản) đang dịch ngữ cảnh (${mergedCues.length} câu)...`
   );
+  onStageProgress?.('translate', 5, `AI Muse (${mergedCues.length} câu)`);
 
   const translated = await translateSegmentsWithMuseSpark({
     cues: mergedCues,
     videoTitle,
     config,
     onProgress: (msg) => onProgress?.(89, msg),
+    onStageProgress: (pct, detail) => onStageProgress?.('translate', pct, detail),
+    signal,
   });
+  onStageProgress?.('translate', 100, `Đã dịch ${translated.length} câu`);
 
   return {
     segments: translated,

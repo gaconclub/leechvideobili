@@ -7,7 +7,8 @@ import {
   CheckCircle2,
   AlertTriangle,
   Film,
-  Loader2,
+  Pause,
+  Play,
   Save,
   Clapperboard,
 } from 'lucide-react';
@@ -43,6 +44,10 @@ interface QueueTableProps {
     watermark: WatermarkMode
   ) => void;
   onStartSingle: (id: string) => void;
+  onPauseItem?: (id: string) => void;
+  onResumeItem?: (id: string) => void;
+  onPauseAllActive?: () => void;
+  onResumeAllPaused?: () => void;
   onRemoveItem: (id: string) => void;
   onRemoveSelected: () => void;
   onStartSelected: () => void;
@@ -103,6 +108,10 @@ export const QueueTable: React.FC<QueueTableProps> = ({
   onToggleSelect,
   onUpdateItemConfig,
   onStartSingle,
+  onPauseItem,
+  onResumeItem,
+  onPauseAllActive,
+  onResumeAllPaused,
   onRemoveItem,
   onRemoveSelected,
   onStartSelected,
@@ -115,13 +124,16 @@ export const QueueTable: React.FC<QueueTableProps> = ({
   videoTransform,
   batchLocalization,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'pending' | 'completed' | 'error'>('all');
+  const [filter, setFilter] = useState<'all' | 'pending' | 'paused' | 'completed' | 'error'>('all');
   const [sortBy, setSortBy] = useState<'default' | 'newest' | 'views'>('default');
   const [pageSize, setPageSize] = useState<50 | 100 | 150 | 200 | 'all'>(50);
   const [currentPage, setCurrentPage] = useState<number>(1);
 
   const selectedItems = items.filter((i) => i.selected);
   const selectedCount = selectedItems.length;
+  const activeRunCount = items.filter(
+    (i) => i.status === 'queued' || i.status === 'downloading' || i.status === 'processing'
+  ).length;
   const pendingCount = items.filter(
     (i) =>
       i.status === 'idle' ||
@@ -129,6 +141,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
       i.status === 'downloading' ||
       i.status === 'processing'
   ).length;
+  const pausedCount = items.filter((i) => i.status === 'paused').length;
   const completedCount = items.filter((i) => i.status === 'completed').length;
   const errorCount = items.filter((i) => i.status === 'error').length;
 
@@ -158,6 +171,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
           item.status === 'downloading' ||
           item.status === 'processing'
         );
+      if (filter === 'paused') return item.status === 'paused';
       if (filter === 'completed') return item.status === 'completed';
       if (filter === 'error') return item.status === 'error';
       return true;
@@ -214,11 +228,13 @@ export const QueueTable: React.FC<QueueTableProps> = ({
           {[
             { key: 'all', label: `Tất cả (${items.length})` },
             { key: 'pending', label: `Đang chờ / tải (${pendingCount})` },
+            ...(pausedCount > 0 ? [{ key: 'paused', label: `Tạm dừng (${pausedCount})` }] : []),
             { key: 'completed', label: `Hoàn tất (${completedCount})` },
             { key: 'error', label: `Lỗi / Cookie (${errorCount})` },
           ].map((tab) => {
             const active = filter === tab.key;
             const isErrTab = tab.key === 'error';
+            const isPausedTab = tab.key === 'paused';
             return (
               <button
                 key={tab.key}
@@ -229,6 +245,8 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                     ? 'bg-violet-500/20 dark:bg-violet-500/25 text-violet-800 dark:text-violet-200 border-violet-400/45'
                     : isErrTab && errorCount > 0
                     ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/25 hover:bg-rose-500/20'
+                    : isPausedTab
+                    ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25 hover:bg-amber-500/20'
                     : 'bg-slate-50 dark:bg-[#0c1021] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-400/20 hover:bg-slate-100 dark:hover:bg-white/5'
                 }`}
               >
@@ -329,6 +347,28 @@ export const QueueTable: React.FC<QueueTableProps> = ({
             </>
           )}
 
+          {activeRunCount > 0 && onPauseAllActive && (
+            <button
+              type="button"
+              onClick={onPauseAllActive}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold text-amber-800 dark:text-amber-200 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 transition whitespace-nowrap cursor-pointer tabular-nums"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              <span>Tạm dừng ({activeRunCount})</span>
+            </button>
+          )}
+
+          {pausedCount > 0 && onResumeAllPaused && (
+            <button
+              type="button"
+              onClick={onResumeAllPaused}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold text-emerald-800 dark:text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 transition whitespace-nowrap cursor-pointer tabular-nums"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Tiếp tục ({pausedCount})</span>
+            </button>
+          )}
+
           {completedCount > 0 && (
             <button
               type="button"
@@ -375,7 +415,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
               <th className="py-2.5 px-2 w-32">Độ phân giải</th>
               <th className="py-2.5 px-2 w-24">Định dạng</th>
               <th className="py-2.5 px-2 w-36">Xóa logo</th>
-              <th className="py-2.5 px-2 w-40">Tiến trình</th>
+              <th className="py-2.5 px-2 w-60 min-w-[230px]">Tiến trình</th>
               <th className="py-2.5 pl-2 pr-4 w-44 text-right">Thao tác</th>
             </tr>
           </thead>
@@ -606,28 +646,113 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                       </span>
                     )}
 
-                    {(item.status === 'downloading' || item.status === 'processing') && (
-                      <div className="space-y-1 max-w-[165px]">
+                    {(item.status === 'downloading' ||
+                      item.status === 'processing' ||
+                      item.status === 'paused') && (
+                      <div className="space-y-1.5 min-w-[215px] w-full max-w-[250px]">
                         <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono tabular-nums">
                           <span
-                            className="text-cyan-700 dark:text-cyan-300 font-sans font-semibold truncate"
-                            title={item.stepLabel || (item.status === 'processing' ? 'FFmpeg' : 'Đang tải')}
+                            className={`font-sans font-semibold truncate ${
+                              item.status === 'paused'
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-cyan-700 dark:text-cyan-300'
+                            }`}
+                            title={
+                              item.status === 'paused'
+                                ? 'Đã tạm dừng (giữ bộ nhớ đệm)'
+                                : item.stepLabel || (item.status === 'processing' ? 'FFmpeg' : 'Đang tải')
+                            }
                           >
-                            {item.status === 'processing'
+                            {item.status === 'paused'
+                              ? 'Tạm dừng'
+                              : item.status === 'processing'
                               ? item.stepLabel || 'FFmpeg'
                               : 'Đang tải'}
                           </span>
-                          <span className="text-cyan-700 dark:text-cyan-300 font-semibold shrink-0">
+                          <span
+                            className={`font-semibold shrink-0 ${
+                              item.status === 'paused'
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-cyan-700 dark:text-cyan-300'
+                            }`}
+                          >
                             {item.progress}%
-                            {item.speedBytesPerSec ? ` · ${formatSpeed(item.speedBytesPerSec)}` : ''}
+                            {item.status !== 'paused' && item.speedBytesPerSec
+                              ? ` · ${formatSpeed(item.speedBytesPerSec)}`
+                              : ''}
                           </span>
                         </div>
-                        <div className="w-full h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                          <div
-                            className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-200"
-                            style={{ width: `${item.progress}%` }}
-                          />
-                        </div>
+
+                        {item.stages && item.stages.length > 0 ? (
+                          <div className="space-y-1 pt-0.5">
+                            {item.stages.map((st, idx) => {
+                              const stPct = Math.min(100, Math.max(0, Math.round(st.progress || 0)));
+                              const stColor =
+                                st.status === 'done'
+                                  ? 'bg-emerald-500'
+                                  : st.status === 'paused'
+                                  ? 'bg-amber-400'
+                                  : st.status === 'active'
+                                  ? 'bg-gradient-to-r from-cyan-400 to-emerald-400'
+                                  : st.status === 'error'
+                                  ? 'bg-rose-500'
+                                  : 'bg-transparent';
+                              const shortLabel =
+                                {
+                                  download: '1. Tải gốc',
+                                  asr_ocr: '2. ASR/OCR',
+                                  translate: '3. Dịch AI',
+                                  tts: '4. Lồng tiếng',
+                                  render:
+                                    item.stages!.length > 2 ? '5. Xuất FFmpeg' : '2. Xuất FFmpeg',
+                                }[st.key] || `${idx + 1}. ${st.label}`;
+
+                              return (
+                                <div
+                                  key={st.key}
+                                  className="flex items-center gap-1.5 text-[10px]"
+                                  title={`${st.label}${st.detail ? ` — ${st.detail}` : ''}: ${stPct}%`}
+                                >
+                                  <span
+                                    className={`w-[78px] shrink-0 truncate ${
+                                      st.status === 'active'
+                                        ? 'text-cyan-700 dark:text-cyan-300 font-semibold'
+                                        : st.status === 'done'
+                                        ? 'text-emerald-700 dark:text-emerald-300 font-medium'
+                                        : st.status === 'paused'
+                                        ? 'text-amber-700 dark:text-amber-300 font-semibold'
+                                        : st.status === 'error'
+                                        ? 'text-rose-600 dark:text-rose-300 font-semibold'
+                                        : 'text-slate-500 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    {shortLabel}
+                                  </span>
+                                  <div className="flex-1 h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden min-w-[64px]">
+                                    <div
+                                      className={`h-full transition-all duration-200 ${stColor}`}
+                                      style={{ width: `${stPct}%` }}
+                                    />
+                                  </div>
+                                  <span className="w-7 text-right font-mono tabular-nums font-semibold text-slate-600 dark:text-slate-300 shrink-0">
+                                    {stPct}%
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="w-full h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                            <div
+                              className={`h-full transition-all duration-200 ${
+                                item.status === 'paused'
+                                  ? 'bg-amber-400'
+                                  : 'bg-gradient-to-r from-cyan-400 to-emerald-400'
+                              }`}
+                              style={{ width: `${item.progress}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -676,10 +801,25 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                           <Save className="w-3 h-3" />
                           <span>Lưu</span>
                         </button>
+                      ) : item.status === 'paused' ? (
+                        <button
+                          type="button"
+                          onClick={() => (onResumeItem ? onResumeItem(item.id) : onStartSingle(item.id))}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-lg transition whitespace-nowrap cursor-pointer"
+                        >
+                          <Play className="w-3 h-3" />
+                          <span>Tiếp tục</span>
+                        </button>
                       ) : isBusy ? (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 text-cyan-600 dark:text-cyan-300">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onPauseItem?.(item.id)}
+                          title="Tạm dừng tiến trình này"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 rounded-lg transition whitespace-nowrap cursor-pointer"
+                        >
+                          <Pause className="w-3 h-3" />
+                          <span>Tạm dừng</span>
+                        </button>
                       ) : (
                         <button
                           type="button"
@@ -715,10 +855,14 @@ export const QueueTable: React.FC<QueueTableProps> = ({
 
                       <button
                         type="button"
-                        disabled={isBusy}
                         onClick={() => onRemoveItem(item.id)}
+                        title={
+                          isBusy || item.status === 'paused'
+                            ? 'Hủy & xóa tiến trình này để hệ thống chuyển sang video kế tiếp'
+                            : 'Xóa khỏi hàng đợi'
+                        }
                         aria-label="Xóa khỏi hàng đợi"
-                        className="p-1 text-slate-400 hover:text-rose-500 disabled:opacity-30 rounded-lg transition cursor-pointer"
+                        className="p-1 text-slate-400 hover:text-rose-500 rounded-lg transition cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

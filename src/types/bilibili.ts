@@ -177,8 +177,20 @@ export type JobStatus =
   | 'queued'
   | 'downloading'
   | 'processing'
+  | 'paused'
   | 'completed'
   | 'error';
+
+export type JobStageKey = 'download' | 'asr_ocr' | 'translate' | 'tts' | 'render';
+export type JobStageStatus = 'pending' | 'active' | 'paused' | 'done' | 'error';
+
+export interface JobStageProgress {
+  key: JobStageKey;
+  label: string;
+  status: JobStageStatus;
+  progress: number; // 0 - 100
+  detail?: string;
+}
 
 export type VideoPlatform =
   | 'bilibili'
@@ -343,6 +355,7 @@ export interface QueueVideoItem {
   fileSize?: number;
   fileName?: string;
   stepLabel?: string;
+  stages?: JobStageProgress[];
   savedToDisk?: boolean;
   saveError?: string;
   error?: string;

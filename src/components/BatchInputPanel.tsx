@@ -38,7 +38,7 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
   return (
     <section
       id="input-panel"
-      className="glass-card rounded-2xl p-4 sm:p-5 space-y-3.5"
+      className="w-full h-full flex flex-col glass-card rounded-2xl p-4 sm:p-5 space-y-3.5"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1 max-w-2xl">
@@ -72,16 +72,16 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
         </div>
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-3.5">
+      <form onSubmit={handleSubmit} className="flex-1 flex flex-col space-y-3.5">
         <textarea
-          rows={5}
+          rows={6}
           value={rawText}
           onChange={(e) => {
             setRawText(e.target.value);
             if (inspectErrors.length > 0) onClearErrors();
           }}
           placeholder={`https://space.bilibili.com/vi/11997177/lists/4423430?type=season\nhttps://www.bilibili.com/video/BV1xx411c7mD\nhttps://www.youtube.com/watch?v=...\nhttps://www.facebook.com/reel/...\nhttps://www.tiktok.com/@user/video/...`}
-          className="w-full rounded-xl bg-slate-50 dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-400/20 focus:border-cyan-500 dark:focus:border-cyan-400/70 focus:outline-none p-3.5 text-xs sm:text-sm font-mono text-slate-900 dark:text-cyan-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors resize-y"
+          className="w-full flex-1 min-h-[150px] rounded-xl bg-slate-50 dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-400/20 focus:border-cyan-500 dark:focus:border-cyan-400/70 focus:outline-none p-3.5 text-xs sm:text-sm font-mono text-slate-900 dark:text-cyan-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors resize-y"
         />
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
