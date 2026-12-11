@@ -12,6 +12,7 @@ import {
   setMuse2ApiRuntimeOverride,
 } from './muse2api';
 import {
+  executeWithGeminiKeyFailover,
   getGeminiAccountSecretById,
   getGeminiPoolSummary,
   hasAnyEnabledGeminiAccount,
@@ -1725,7 +1726,7 @@ async function generateQuickDirectorDialogPair(params: {
         : '';
       const resp = await Promise.race([
         ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
+          model: prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite'])[0],
           contents: `Sự cố ${params.inc.code} [${params.inc.categoryLabel}] tại ${scLabel} (mốc ${params.inc.timestampRange || '0s'}).
 Mô tả lỗi từ Muse AI 05 / hệ thống: ${params.inc.errorDescription}${cmContext}
 Dữ liệu tham chiếu: ${params.inc.referenceDataSummary}
@@ -3160,7 +3161,7 @@ async function runAgentTextInference(params: {
     }
     parts.push({ text: `${params.systemPrompt}\n\n${params.userPrompt}` });
 
-    const candidates = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
+    const candidates = prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']);
     let lastErr: any;
     for (const model of candidates) {
       const t0 = Date.now();
@@ -3337,7 +3338,7 @@ async function runAgentJsonInference(params: {
         if (m) parts.push({ inlineData: { mimeType: m[1], data: m[2] } });
       }
       parts.push({ text: `${repairSystem}\n\n${repairUser}` });
-      const candidates = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
+      const candidates = prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']);
       for (const model of candidates) {
         try {
           const gRes = await retryWithGeminiBackoff(
@@ -3412,21 +3413,43 @@ Thông số dự án:
   let usedAccount = 'Gemini API (Chủ tịch)';
 
   if (isChairmanTask) {
-    const ai = getGeminiClient();
-    const resp = await retryWithGeminiBackoff(
-      () =>
-        ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
-          contents: user,
-          config: {
-            systemInstruction: sys,
-            responseMimeType: 'application/json',
-          },
-        }),
-      [1500, 3200]
-    );
-    rawText = (resp.text || '').trim();
-    parsed = parseAiBlueprintJsonSafe(rawText) || {};
+    const chairmanModels = prioritizeGeminiCandidateModels([
+      'gemini-3.5-flash-lite',
+      'gemini-3.5-flash',
+      'gemini-3.1-flash-lite',
+    ]);
+    let lastPlanErr: any = null;
+    for (const model of chairmanModels) {
+      try {
+        const { result: resp } = await executeWithGeminiKeyFailover(
+          ({ ai }) =>
+            retryWithGeminiBackoff(
+              () =>
+                ai.models.generateContent({
+                  model,
+                  contents: user,
+                  config: {
+                    systemInstruction: sys,
+                    responseMimeType: 'application/json',
+                  },
+                }),
+              [1000, 2200]
+            ),
+          { label: 'Chủ tịch lập kế hoạch sản xuất', distributeKeys: true, maxTransientKeyAttempts: 5 }
+        );
+        rawText = (resp.text || '').trim();
+        parsed = parseAiBlueprintJsonSafe(rawText) || {};
+        lastPlanErr = null;
+        break;
+      } catch (err: any) {
+        lastPlanErr = err;
+        markGeminiModelOverloaded(model, err);
+        if (!shouldFallbackGeminiModel(err)) break;
+      }
+    }
+    if (lastPlanErr && !rawText) {
+      throw new Error(formatGeminiError(lastPlanErr));
+    }
   } else {
     const res = await runAgentJsonInference({
       agent,
@@ -8269,16 +8292,17 @@ ${recentChannelHistory ? `\nHỘI THOẠI GẦN ĐÂY TRONG KÊNH:\n${recentChan
 TIN NHẮN CỦA NGƯỜI DÙNG:
 ${text}`;
 
-    const allowedChatModels = ['gemini-3.1-flash-lite', 'gemini-4-neon'];
+    const allowedChatModels = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-4-neon'];
     const rawPreferred =
-      workerPublic?.preferredModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : workerPublic?.preferredModel;
+      workerPublic?.preferredModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash-lite' : workerPublic?.preferredModel;
     const preferredFromAcc =
       rawPreferred && allowedChatModels.includes(rawPreferred)
         ? rawPreferred
         : null;
+    const defaultFallbacks = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite'];
     const baseModels = preferredFromAcc
-      ? [preferredFromAcc, ...['gemini-3.1-flash-lite'].filter((m) => m !== preferredFromAcc)]
-      : ['gemini-3.1-flash-lite'];
+      ? [preferredFromAcc, ...defaultFallbacks.filter((m) => m !== preferredFromAcc)]
+      : defaultFallbacks;
     const candidateModels = prioritizeGeminiCandidateModels(baseModels);
 
     let resp: any = null;
@@ -8509,7 +8533,7 @@ Nguyên tắc điều hành:
 3. Khi cần giao việc, hỏi tiến độ, chất vấn lỗi, yêu cầu sửa prompt/ảnh/video hoặc chỉ đạo kiểm định lại: thêm danh sách "museDirectives" (tối đa 3 lệnh). Hệ thống sẽ gửi thật chỉ thị xuống kênh riêng của từng Muse, tự tạo Task nếu có "enqueueTaskType", và gọi Muse trả lời bất đồng bộ (live stream vào phòng chat) nếu "askMuseToReply": true.
 4. Không giả lập kết quả nếu chưa chạy. Trả về JSON đúng schema.`;
 
-    const candidateModels = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
+    const candidateModels = prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']);
     let resp: any = null;
     let lastErr: any = null;
     for (const modelName of candidateModels) {
@@ -9409,74 +9433,96 @@ Nhiệm vụ của bạn:
   const userPrompt = `Dưới đây là toàn bộ tình hình thực tế của Phòng Điều Hành AI Muse:\n${contextJson}\n\nHãy phân tích sâu, chỉ rõ điểm chưa ổn của đội 5 Muse AI và lập 3 phương án hành động thực thi được ngay.`;
 
   const chairmanAccount = resolveChairmanGeminiAccount(run?.chairmanGeminiAccountId);
-  const ai = getGeminiClient(chairmanAccount?.apiKey);
   let responseText = '';
   try {
-    const resp = await retryWithGeminiBackoff(
-      () =>
-        ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
-          contents: userPrompt,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                rootCauseDiagnosis: {
-                  type: Type.STRING,
-                  description: 'Chẩn đoán nguyên nhân gốc rễ cụ thể bằng tiếng Việt.',
-                },
-                critiqueOfMuseTeam: {
-                  type: Type.STRING,
-                  description: 'Nhận xét thẳng thắn chỗ xử lý kém hoặc sai hướng của Muse 01-05.',
-                },
-                executiveSummary: {
-                  type: Type.STRING,
-                  description: 'Kết luận và chỉ đạo trọng tâm của Chủ tịch Điều hành.',
-                },
-                options: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      label: { type: Type.STRING },
-                      recommended: { type: Type.BOOLEAN },
-                      riskLevel: { type: Type.STRING, description: 'low | medium | high' },
-                      summary: { type: Type.STRING },
-                      actionType: { type: Type.STRING },
-                      targetAgentId: { type: Type.STRING, description: 'muse-01..muse-05' },
-                      executionCommand: { type: Type.STRING },
-                      estimatedOutcome: { type: Type.STRING },
-                      scenePatch: {
-                        type: Type.OBJECT,
-                        properties: {
-                          dialogue: { type: Type.STRING },
-                          costume: { type: Type.STRING },
-                          actionDetail: { type: Type.STRING },
-                          settingDetail: { type: Type.STRING },
+    const planModels = prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']);
+    let lastChairmanErr: any = null;
+    for (const model of planModels) {
+      try {
+        const { result: resp } = await executeWithGeminiKeyFailover(
+          ({ ai }) =>
+            retryWithGeminiBackoff(
+              () =>
+                ai.models.generateContent({
+                  model,
+                  contents: userPrompt,
+                  config: {
+                    systemInstruction,
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                        rootCauseDiagnosis: {
+                          type: Type.STRING,
+                          description: 'Chẩn đoán nguyên nhân gốc rễ cụ thể bằng tiếng Việt.',
+                        },
+                        critiqueOfMuseTeam: {
+                          type: Type.STRING,
+                          description: 'Nhận xét thẳng thắn chỗ xử lý kém hoặc sai hướng của Muse 01-05.',
+                        },
+                        executiveSummary: {
+                          type: Type.STRING,
+                          description: 'Kết luận và chỉ đạo trọng tâm của Chủ tịch Điều hành.',
+                        },
+                        options: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              label: { type: Type.STRING },
+                              recommended: { type: Type.BOOLEAN },
+                              riskLevel: { type: Type.STRING, description: 'low | medium | high' },
+                              summary: { type: Type.STRING },
+                              actionType: { type: Type.STRING },
+                              targetAgentId: { type: Type.STRING, description: 'muse-01..muse-05' },
+                              executionCommand: { type: Type.STRING },
+                              estimatedOutcome: { type: Type.STRING },
+                              scenePatch: {
+                                type: Type.OBJECT,
+                                properties: {
+                                  dialogue: { type: Type.STRING },
+                                  costume: { type: Type.STRING },
+                                  actionDetail: { type: Type.STRING },
+                                  settingDetail: { type: Type.STRING },
+                                },
+                              },
+                            },
+                            required: [
+                              'label',
+                              'riskLevel',
+                              'summary',
+                              'actionType',
+                              'targetAgentId',
+                              'executionCommand',
+                              'estimatedOutcome',
+                            ],
+                          },
                         },
                       },
+                      required: ['rootCauseDiagnosis', 'critiqueOfMuseTeam', 'executiveSummary', 'options'],
                     },
-                    required: [
-                      'label',
-                      'riskLevel',
-                      'summary',
-                      'actionType',
-                      'targetAgentId',
-                      'executionCommand',
-                      'estimatedOutcome',
-                    ],
                   },
-                },
-              },
-              required: ['rootCauseDiagnosis', 'critiqueOfMuseTeam', 'executiveSummary', 'options'],
-            },
-          },
-        }),
-      [1500, 3200]
-    );
-    responseText = (resp.text || '').trim();
+                }),
+              [1000, 2000]
+            ),
+          {
+            label: 'Chủ tịch phân tích phương án Command Center',
+            preferredAccountId: chairmanAccount?.id,
+            maxTransientKeyAttempts: 5,
+          }
+        );
+        responseText = (resp.text || '').trim();
+        lastChairmanErr = null;
+        break;
+      } catch (err: any) {
+        lastChairmanErr = err;
+        markGeminiModelOverloaded(model, err);
+        if (!shouldFallbackGeminiModel(err)) throw err;
+      }
+    }
+    if (!responseText && lastChairmanErr) {
+      throw lastChairmanErr;
+    }
   } catch (err: any) {
     throw new Error(formatGeminiError(err));
   }

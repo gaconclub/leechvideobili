@@ -52,9 +52,12 @@ import {
   stripConflictingSourceWardrobePhrases,
 } from './skills/shortDramaProductionRules';
 import {
+  analyzeVideoStructureWithLocalAi,
   callLocalOllamaChat,
   extractHardsubWithLocalOcr,
   isOllamaVisionModel,
+  LocalAnalyzedShot,
+  LocalVideoStructureAnalysis,
   resolveBestLocalOllamaModel,
   transcribeAudioWithLocalWhisper,
 } from './localAi';
@@ -413,6 +416,7 @@ export interface StudioAssetRecord {
   hasAudio?: boolean;
   cachedTranscript?: string;
   cachedKeyframes?: { timestampLabel: string; mimeType: string; base64: string }[];
+  cachedLocalStructure?: LocalVideoStructureAnalysis;
   createdAt: number;
 }
 
@@ -525,13 +529,13 @@ export function shouldFallbackGeminiModel(err: any): boolean {
 
 const geminiModelCooldownUntil = new Map<string, number>();
 
-export function markGeminiModelOverloaded(model: string, err: any, cooldownMs = 90_000): void {
+export function markGeminiModelOverloaded(model: string, err: any, cooldownMs = 45_000): void {
   if (isTransientGemini503Error(err) || isGeminiRateLimit429Error(err)) {
     geminiModelCooldownUntil.set(model, Date.now() + cooldownMs);
   } else {
     const raw = String(err?.message || err || '').toLowerCase();
     if (raw.includes('404') || raw.includes('not found') || raw.includes('no longer available')) {
-      geminiModelCooldownUntil.set(model, Date.now() + 10 * 60_000);
+      geminiModelCooldownUntil.set(model, Date.now() + 5 * 60_000);
     }
   }
 }
@@ -578,17 +582,55 @@ export function resolveStudioGeminiCandidates(params: {
   const picked = String(params.geminiModel || '').trim();
   let ordered: string[];
   if (picked === 'gemini-4-carbon' || picked === 'gemini-4-argon' || params.useProModel) {
-    ordered = ['gemini-4-carbon', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+    ordered = ['gemini-4-carbon', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-4-hydrogen'];
   } else if (picked === 'gemini-3.5-flash-lite') {
     ordered = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
   } else if (picked === 'gemini-4-hydrogen') {
-    ordered = ['gemini-4-hydrogen', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+    ordered = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-3.1-flash-lite'];
   } else if (picked === 'gemini-3.1-flash-lite') {
     ordered = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-4-hydrogen'];
   } else {
-    ordered = ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+    ordered = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
   }
   return Array.from(new Set(ordered));
+}
+
+function getStudioModelCallProfile(
+  model: string,
+  isLastCandidate: boolean,
+  baseTimeoutMs = 30_000
+): { timeoutMs: number; backoffDelays: number[]; transientRetries: number; maxTransientKeyAttempts: number } {
+  if (model === 'gemini-3.5-flash-lite') {
+    return {
+      timeoutMs: Math.min(38_000, Math.max(24_000, baseTimeoutMs)),
+      backoffDelays: [],
+      transientRetries: 0,
+      maxTransientKeyAttempts: 6,
+    };
+  }
+  if (model === 'gemini-3.5-flash') {
+    return {
+      timeoutMs: Math.min(34_000, Math.max(24_000, Math.round(baseTimeoutMs * 0.72))),
+      backoffDelays: [],
+      transientRetries: 0,
+      maxTransientKeyAttempts: 3,
+    };
+  }
+  if (model === 'gemini-2.5-flash' || model === 'gemini-4-carbon') {
+    return {
+      timeoutMs: Math.min(32_000, Math.max(22_000, Math.round(baseTimeoutMs * 0.72))),
+      backoffDelays: [],
+      transientRetries: 0,
+      maxTransientKeyAttempts: 3,
+    };
+  }
+  // Tail fallback models (gemini-4-hydrogen / gemini-3.1-flash-lite)
+  return {
+    timeoutMs: isLastCandidate ? 26_000 : 18_000,
+    backoffDelays: isLastCandidate ? [800] : [],
+    transientRetries: 0,
+    maxTransientKeyAttempts: 3,
+  };
 }
 
 export async function retryWithGeminiBackoff<T>(
@@ -614,6 +656,7 @@ export async function retryWithGeminiBackoff<T>(
 
 export function formatGeminiError(err: any): string {
   const raw = String(err?.message || err || 'Lỗi kết nối Gemini AI');
+  const lower = raw.toLowerCase();
   if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('403') || raw.includes('API key not valid')) {
     return 'API Key Gemini không hợp lệ hoặc mô hình này yêu cầu API Key trả phí (có thanh toán). Vui lòng kiểm tra khóa trong Settings > Secrets hoặc tệp .env.';
   }
@@ -622,6 +665,15 @@ export function formatGeminiError(err: any): string {
   }
   if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
     return 'Đã chạm giới hạn tần suất / hạn mức Gemini API (429). Hãy thêm thêm API Key dự phòng trong Cài đặt > Kết nối API Gemini (Quản lý Cụm API Gemini) để hệ thống tự động chuyển key khi hết lượt, hoặc thử lại sau.';
+  }
+  const hasExplicit503 =
+    Number(err?.status ?? err?.code ?? 0) === 503 ||
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded');
+  if (!hasExplicit503 && (lower.includes('aborted') || lower.includes('timeout') || lower.includes('timed out') || lower.includes('deadline'))) {
+    return 'Kết nối Gemini AI phản hồi quá thời gian chờ (Timeout) khi xử lý dữ liệu đa phương tiện. Bạn hãy bấm thử lại ngay hoặc giảm độ dài đoạn phân tích.';
   }
   if (isTransientGemini503Error(err) || raw.includes('truy cập cao tạm thời')) {
     return 'Máy chủ Gemini đang có lượng truy cập cao tạm thời (503) trên cả mô hình chính và dự phòng. Hệ thống đã tự thử lại nhưng chưa thành công — bạn vui lòng đợi vài giây rồi bấm thử lại hoặc chuyển sang Muse AI / nhà cung cấp khác.';
@@ -1928,7 +1980,12 @@ export async function testAiProviderConnection(provider: AiProviderId): Promise<
   }
 
   if (provider === 'gemini') {
-    const models = ['gemini-3.1-flash-lite'];
+    const models = prioritizeGeminiCandidateModels([
+      'gemini-3.5-flash-lite',
+      'gemini-3.5-flash',
+      'gemini-4-hydrogen',
+      'gemini-3.1-flash-lite',
+    ]);
     let lastErr: any;
     for (const model of models) {
       try {
@@ -1940,9 +1997,9 @@ export async function testAiProviderConnection(provider: AiProviderId): Promise<
                   model,
                   contents: 'Trả lời đúng 1 cụm từ: Sẵn sàng',
                 }),
-              [1200, 2500]
+              [900]
             ),
-          { label: 'Kiểm tra kết nối AI viết kịch bản' }
+          { label: 'Kiểm tra kết nối AI viết kịch bản', maxTransientKeyAttempts: 4 }
         );
         const text = (res.text || '').trim();
         const switchNote = switchedFromLabel
@@ -1952,6 +2009,7 @@ export async function testAiProviderConnection(provider: AiProviderId): Promise<
         return { ok: true, model, message: note };
       } catch (err: any) {
         lastErr = err;
+        markGeminiModelOverloaded(model, err);
         if (!shouldFallbackGeminiModel(err)) {
           return { ok: false, model, message: formatGeminiError(err) };
         }
@@ -2416,10 +2474,13 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
         })
       );
       let lastErr: any;
-      for (const candidateModel of candidateModels) {
+      for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
+        const candidateModel = candidateModels[mIdx];
+        const isLastCandidate = mIdx === candidateModels.length - 1;
+        const prof = getStudioModelCallProfile(candidateModel, isLastCandidate, 45_000);
         try {
           const activeParts =
-            candidateModel === 'gemini-3.1-flash-lite'
+            candidateModel === 'gemini-3.1-flash-lite' || candidateModel === 'gemini-3.5-flash-lite'
               ? [...frameBuffers.slice(0, 8).map((fb) => ({ inlineData: { mimeType: 'image/jpeg', data: fb.toString('base64') } })), { text: analysisPrompt }]
               : parts;
           const { result: response } = await executeWithGeminiKeyFailover(
@@ -2430,7 +2491,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
                     model: candidateModel,
                     contents: { parts: activeParts },
                 config: {
-                  httpOptions: { timeout: 60_000 },
+                  httpOptions: { timeout: prof.timeoutMs },
                   maxOutputTokens: 2048,
                   ...(candidateModel.startsWith('gemini-4-')
                     ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
@@ -2461,9 +2522,14 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
                   },
                 },
               }),
-                [1200, 2600]
+                prof.backoffDelays
               ),
-            { label: 'Học phong cách video tham chiếu' }
+            {
+              label: 'Học phong cách video tham chiếu',
+              distributeKeys: true,
+              transientRetries: prof.transientRetries,
+              maxTransientKeyAttempts: prof.maxTransientKeyAttempts,
+            }
           );
           parsed = parseAiBlueprintJsonSafe((response?.text ?? '{}').trim());
           if (String(parsed?.promptDirective || '').trim()) {
@@ -2472,6 +2538,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
           }
         } catch (err: any) {
           lastErr = err;
+          markGeminiModelOverloaded(candidateModel, err);
           if (!shouldFallbackGeminiModel(err) && !(err instanceof SyntaxError)) {
             throw err;
           }
@@ -3415,7 +3482,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
         const candidateModel = candidateModels[mIdx];
         const isLastCandidate = mIdx === candidateModels.length - 1;
-        const callTimeoutMs = isLastCandidate ? 45_000 : 28_000;
+        const prof = getStudioModelCallProfile(candidateModel, isLastCandidate, 40_000);
         try {
           const { result: response } = await executeWithGeminiKeyFailover(
             ({ ai }) =>
@@ -3425,7 +3492,7 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
                     model: candidateModel,
                     contents: [{ text: expandPrompt }],
                     config: {
-                      httpOptions: { timeout: callTimeoutMs },
+                      httpOptions: { timeout: prof.timeoutMs },
                       maxOutputTokens: dynamicMaxTokens,
                       ...(candidateModel.startsWith('gemini-4-')
                         ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
@@ -3455,9 +3522,14 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI MẢNG "ideas" CÓ
                       },
                     },
                   }),
-                isLastCandidate ? [800] : []
+                prof.backoffDelays
               ),
-            { label: 'Mở rộng ý tưởng kịch bản' }
+            {
+              label: 'Mở rộng ý tưởng kịch bản',
+              distributeKeys: true,
+              transientRetries: prof.transientRetries,
+              maxTransientKeyAttempts: prof.maxTransientKeyAttempts,
+            }
           );
           const candidateParsed = parseAiBlueprintJsonSafe((response?.text ?? '{}').trim());
           if (
@@ -3565,10 +3637,10 @@ async function extractSinglePassSegmentFrames(
   segStart: number,
   segEnd: number,
   targetCount: number,
-  scaleWidth = 480
+  scaleWidth = 384
 ): Promise<{ sec: number; timestampLabel: string; mimeType: string; base64: string }[]> {
   const segDur = Math.max(0.5, segEnd - segStart);
-  const count = Math.max(2, Math.min(18, Math.round(targetCount)));
+  const count = Math.max(2, Math.min(14, Math.round(targetCount)));
   const fpsVal = Math.max(0.05, count / segDur);
   const frameDir = path.join(
     STUDIO_ASSETS_DIR,
@@ -3594,7 +3666,7 @@ async function extractSinglePassSegmentFrames(
         '-frames:v',
         String(count),
         '-q:v',
-        '6',
+        '7',
         outPattern,
       ],
       frameDir,
@@ -3616,7 +3688,7 @@ async function extractSinglePassSegmentFrames(
         const fallbackOut = path.join(frameDir, `fb_${String(i + 1).padStart(3, '0')}.jpg`);
         await spawnPromise(
           'ffmpeg',
-          ['-y', '-ss', seekSec.toFixed(2), '-i', filePath, '-vframes', '1', '-vf', `scale=${scaleWidth}:-2`, '-q:v', '6', fallbackOut],
+          ['-y', '-ss', seekSec.toFixed(2), '-i', filePath, '-vframes', '1', '-vf', `scale=${scaleWidth}:-2`, '-q:v', '7', fallbackOut],
           frameDir,
           10_000
         ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
@@ -3660,7 +3732,7 @@ async function extractSinglePassSegmentFrames(
 
 async function extractDenseVideoFrames(
   asset: StudioAssetRecord,
-  maxFrames = 10
+  maxFrames = 8
 ): Promise<{ timestampLabel: string; mimeType: string; base64: string }[]> {
   if (!asset.filePath || !fs.existsSync(asset.filePath)) return [];
   if (asset.cachedKeyframes && asset.cachedKeyframes.length >= Math.min(6, maxFrames)) {
@@ -3673,7 +3745,7 @@ async function extractDenseVideoFrames(
     0.05,
     Math.max(0.5, duration - 0.05),
     frameCount,
-    480
+    384
   );
   const results = extracted.map(({ timestampLabel, mimeType, base64 }) => ({
     timestampLabel,
@@ -3690,7 +3762,7 @@ async function extractVideoSegmentAndDenseFrames(
   asset: StudioAssetRecord,
   startSec: number,
   endSec: number,
-  maxFrames = 12,
+  maxFrames = 10,
   _includeCompactClip = false
 ): Promise<{
   frames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[];
@@ -3700,65 +3772,200 @@ async function extractVideoSegmentAndDenseFrames(
   const segStart = Math.max(0, Number(startSec) || 0);
   const segEnd = Math.max(segStart + 0.5, Number(endSec) || segStart + 10);
   const segDur = Math.max(0.5, segEnd - segStart);
-  const frameCount = Math.max(4, Math.min(maxFrames, Math.ceil(segDur / 2.2) + 1));
-  const frames = await extractSinglePassSegmentFrames(asset.filePath, segStart, segEnd, frameCount, 480);
+  const frameCount = Math.max(4, Math.min(maxFrames, Math.ceil(segDur / 2.8) + 1));
+  const frames = await extractSinglePassSegmentFrames(asset.filePath, segStart, segEnd, frameCount, 384);
   return { frames };
 }
 
-async function extractLocalTranscriptForReferenceAsset(asset: StudioAssetRecord): Promise<string> {
-  if (!asset.filePath || !fs.existsSync(asset.filePath)) return '';
-  const tmpDir = path.join(STUDIO_ASSETS_DIR, `local_ref_asr_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`);
-  fs.mkdirSync(tmpDir, { recursive: true });
-  const lines: string[] = [];
-  try {
-    if (asset.hasAudio !== false) {
-      const wavPath = path.join(tmpDir, 'ref_16k.wav');
-      const ff = await spawnPromise(
-        'ffmpeg',
-        ['-y', '-i', asset.filePath, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wavPath],
-        tmpDir,
-        60_000
-      ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-      if (ff.code === 0 && fs.existsSync(wavPath)) {
-        const asr = await transcribeAudioWithLocalWhisper({
-          audioPath: wavPath,
-          model: 'small',
-          workDir: tmpDir,
-        }).catch(() => null);
-        if (asr?.segments?.length) {
-          lines.push(
-            '[Lời thoại trích xuất theo mốc thời gian bằng Local Whisper]:',
-            ...asr.segments
-              .slice(0, 60)
-              .map((s) => `- [${formatSecToMmSs(s.startSec)} - ${formatSecToMmSs(s.endSec)}] ${s.text}`)
-          );
-        }
+async function ensureAssetLocalStructure(
+  asset: StudioAssetRecord,
+  videoTitle?: string
+): Promise<LocalVideoStructureAnalysis | null> {
+  if (!asset?.filePath || !fs.existsSync(asset.filePath)) return null;
+  if (asset.cachedLocalStructure) return asset.cachedLocalStructure;
+
+  const structure = await analyzeVideoStructureWithLocalAi({
+    videoPath: asset.filePath,
+    durationSec: Math.max(1, Number(asset.durationSec || 20)),
+    hasAudio: asset.hasAudio !== false,
+    videoTitle,
+  }).catch(() => null);
+
+  if (structure) {
+    asset.cachedLocalStructure = structure;
+    // Populate cachedTranscript from AI Local Whisper + RapidOCR (or mark silent if no audio bursts) so downstream audio transcription skips redundant calls
+    if (typeof asset.cachedTranscript !== 'string') {
+      const textParts: string[] = [];
+      if (structure.speechSegments.length > 0) {
+        textParts.push(
+          '[Thoại AI Local]:',
+          ...structure.speechSegments
+            .slice(0, 45)
+            .map((s) => `- [${formatSecToMmSs(s.startSec)} - ${formatSecToMmSs(s.endSec)}] ${s.text}`)
+        );
+      }
+      if (structure.ocrSegments.length > 0) {
+        textParts.push(
+          '[Phụ đề/chữ màn hình RapidOCR]:',
+          ...structure.ocrSegments
+            .slice(0, 35)
+            .map((s) => `- [${formatSecToMmSs(s.startSec)} - ${formatSecToMmSs(s.endSec)}] ${s.text}`)
+        );
+      }
+      if (textParts.length > 0) {
+        asset.cachedTranscript = textParts.join('\n').slice(0, 3200);
+      } else if (asset.hasAudio === false || structure.audioBursts.length === 0) {
+        asset.cachedTranscript = '';
       }
     }
-    const ocr = await extractHardsubWithLocalOcr({
-      videoPath: asset.filePath,
-      durationSec: Math.max(1, Number(asset.durationSec || 30)),
-      workDir: tmpDir,
-      fps: 1.0,
-    }).catch(() => null);
-    if (ocr?.segments?.length) {
-      lines.push(
-        '[Chữ trên màn hình trích xuất theo mốc thời gian bằng RapidOCR]:',
-        ...ocr.segments
-          .slice(0, 40)
-          .map((s) => `- [${formatSecToMmSs(s.startSec)} - ${formatSecToMmSs(s.endSec)}] ${s.text}`)
-      );
-    }
-  } catch {
-    // non-fatal enrichment
-  } finally {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {
-      // ignore
+  }
+  return structure;
+}
+
+async function extractShotAlignedPeakFrames(
+  asset: StudioAssetRecord,
+  startSec: number,
+  endSec: number,
+  shotsInRange: LocalAnalyzedShot[],
+  maxFrames = 8
+): Promise<{ sec: number; timestampLabel: string; mimeType: string; base64: string; reason?: string }[]> {
+  if (!asset.filePath || !fs.existsSync(asset.filePath)) return [];
+  const segStart = Math.max(0, Number(startSec) || 0);
+  const segEnd = Math.max(segStart + 0.5, Number(endSec) || segStart + 10);
+  const segDur = Math.max(0.5, segEnd - segStart);
+  const budget = Math.max(3, Math.min(10, Math.round(maxFrames)));
+
+  if (!Array.isArray(shotsInRange) || shotsInRange.length === 0) {
+    const uniform = await extractSinglePassSegmentFrames(asset.filePath, segStart, segEnd, Math.min(budget, Math.max(4, Math.ceil(segDur / 3))), 384);
+    return uniform;
+  }
+
+  interface TargetFramePoint {
+    sec: number;
+    reason: string;
+    priority: number;
+  }
+  const candidates: TargetFramePoint[] = [];
+
+  for (let i = 0; i < shotsInRange.length; i += 1) {
+    const sh = shotsInRange[i];
+    const clipStart = Math.max(segStart + 0.08, sh.startSec);
+    const clipEnd = Math.min(segEnd - 0.08, sh.endSec);
+    if (clipEnd <= clipStart + 0.15) continue;
+
+    const peakClamped = Math.min(clipEnd, Math.max(clipStart, sh.peakMotionSec));
+    const isDynamic = sh.motionIntensity === 'medium' || sh.motionIntensity === 'high' || sh.motionIntensity === 'rapid';
+    candidates.push({
+      sec: Number(peakClamped.toFixed(2)),
+      reason: `Cảnh ${sh.shotIndex} đỉnh CĐ (${sh.motionIntensity})`,
+      priority: 100 + sh.peakMotionScore + (i === 0 || i === shotsInRange.length - 1 ? 15 : 0),
+    });
+
+    if (shotsInRange.length * 2 <= budget || (isDynamic && sh.durationSec >= 3.0)) {
+      const openSec = Math.min(clipEnd, clipStart + Math.min(0.4, Math.max(0.12, (clipEnd - clipStart) * 0.18)));
+      if (Math.abs(openSec - peakClamped) >= 0.7) {
+        candidates.push({
+          sec: Number(openSec.toFixed(2)),
+          reason: `Cảnh ${sh.shotIndex} mở cảnh`,
+          priority: 60 + (isDynamic ? 10 : 0),
+        });
+      }
     }
   }
-  return lines.join('\n').slice(0, 4500);
+
+  // Sort by priority first if exceeding budget, keep top frames, then re-sort chronologically & deduplicate close timestamps
+  candidates.sort((a, b) => b.priority - a.priority);
+  const selected: TargetFramePoint[] = [];
+  for (const c of candidates) {
+    if (selected.length >= budget) break;
+    if (!selected.some((s) => Math.abs(s.sec - c.sec) < 0.65)) {
+      selected.push(c);
+    }
+  }
+
+  // Ensure minimum 4 frames across >4s segments if video had only 1-2 static shots
+  const desiredMin = Math.min(budget, segDur >= 4 ? 4 : 3);
+  if (selected.length < desiredMin) {
+    for (let k = 0; k < desiredMin && selected.length < desiredMin; k += 1) {
+      const t = Number((segStart + 0.15 + ((segDur - 0.3) * k) / Math.max(1, desiredMin - 1)).toFixed(2));
+      if (!selected.some((s) => Math.abs(s.sec - t) < 0.65)) {
+        selected.push({ sec: t, reason: 'Mốc bổ sung theo trình tự', priority: 10 });
+      }
+    }
+  }
+
+  selected.sort((a, b) => a.sec - b.sec);
+
+  const frameDir = path.join(
+    STUDIO_ASSETS_DIR,
+    `ff_peak_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`
+  );
+  fs.mkdirSync(frameDir, { recursive: true });
+  const results: { sec: number; timestampLabel: string; mimeType: string; base64: string; reason?: string }[] = [];
+
+  try {
+    for (let batchStart = 0; batchStart < selected.length; batchStart += 4) {
+      const batch = selected.slice(batchStart, batchStart + 4);
+      await Promise.all(
+        batch.map(async (pt, localIdx) => {
+          const globalIdx = batchStart + localIdx;
+          const outFile = path.join(frameDir, `pk_${String(globalIdx + 1).padStart(3, '0')}.jpg`);
+          await spawnPromise(
+            'ffmpeg',
+            [
+              '-y',
+              '-ss',
+              pt.sec.toFixed(2),
+              '-i',
+              asset.filePath,
+              '-vframes',
+              '1',
+              '-vf',
+              'scale=384:-2',
+              '-q:v',
+              '7',
+              outFile,
+            ],
+            frameDir,
+            10_000
+          ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+          if (fs.existsSync(outFile)) {
+            try {
+              const jpgBuf = fs.readFileSync(outFile);
+              if (jpgBuf.byteLength > 400) {
+                results.push({
+                  sec: pt.sec,
+                  timestampLabel: formatSecToMmSs(pt.sec),
+                  mimeType: 'image/jpeg',
+                  base64: jpgBuf.toString('base64'),
+                  reason: pt.reason,
+                });
+              }
+            } catch {
+              // ignore bad frame
+            }
+          }
+        })
+      );
+    }
+    results.sort((a, b) => a.sec - b.sec);
+  } finally {
+    try {
+      fs.rmSync(frameDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  if (results.length > 0) {
+    return results;
+  }
+  return extractSinglePassSegmentFrames(asset.filePath, segStart, segEnd, desiredMin, 384);
+}
+
+async function extractLocalTranscriptForReferenceAsset(asset: StudioAssetRecord): Promise<string> {
+  const structure = await ensureAssetLocalStructure(asset);
+  return structure ? structure.formattedDossier.slice(0, 4500) : '';
 }
 
 async function analyzeReferenceVideosMotionCopyTimeline(params: {
@@ -3798,6 +4005,20 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
     })
     .join('\n');
 
+  onProgress?.(14, 'AI Local đang lọc âm thanh, đọc sub & cắt phân cảnh thực tế...');
+  const localStructuresByVideoIndex = new Map<number, LocalVideoStructureAnalysis>();
+  await Promise.all(
+    contexts.map(async (ctx, idx) => {
+      if (!ctx.source.localAssetId) return;
+      const asset = getStudioAsset(ctx.source.localAssetId);
+      if (!asset) return;
+      const struct = await ensureAssetLocalStructure(asset, ctx.source.translatedTitle || ctx.source.title);
+      if (struct) {
+        localStructuresByVideoIndex.set(idx, struct);
+      }
+    })
+  );
+
   const dossierLines = contexts.map((ctx) => {
     const s = ctx.source;
     return [
@@ -3812,7 +4033,7 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
       .join('\n');
   });
 
-  // Build chronological analysis windows covering the ENTIRE duration of the primary/all reference video(s)
+  // Build chronological analysis windows snapped to real FFmpeg shot-cut boundaries
   interface MotionChunkPlan {
     videoIndex: number;
     videoTitle: string;
@@ -3820,12 +4041,13 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
     startSec: number;
     endSec: number;
     globalOffsetSec: number;
+    localShotsInChunk: LocalAnalyzedShot[];
     fallbackImages: { timestampLabel: string; mimeType: string; base64: string }[];
   }
 
   const chunkPlans: MotionChunkPlan[] = [];
   let runningOffset = 0;
-  // Single pass for clips <= 65s (iCast-style instant director pass); 55s chunks for longer videos
+  // Single pass for clips <= 65s; longer videos snap split boundaries near ~55s onto true FFmpeg shot cuts
   const MAX_CHUNKS = 8;
 
   for (let i = 0; i < contexts.length && chunkPlans.length < MAX_CHUNKS; i += 1) {
@@ -3835,13 +4057,37 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
     const asset = src.localAssetId ? getStudioAsset(src.localAssetId) : null;
     const vidDur = Math.max(4, Math.round(Number(asset?.durationSec || src.duration || 20)));
     const chunkWindowSec = vidDur <= 65 ? 65 : 55;
+    const localStruct = localStructuresByVideoIndex.get(i);
+    const allShots = localStruct?.shots || [];
 
     if (asset?.filePath && fs.existsSync(asset.filePath)) {
       const numChunks = Math.max(1, Math.min(MAX_CHUNKS - chunkPlans.length, Math.ceil(vidDur / chunkWindowSec)));
       const exactStep = vidDur / numChunks;
-      for (let c = 0; c < numChunks; c += 1) {
-        const sSec = Number((c * exactStep).toFixed(1));
-        const eSec = Number((c === numChunks - 1 ? vidDur : (c + 1) * exactStep).toFixed(1));
+      const chunkBoundaries: number[] = [0];
+      for (let c = 1; c < numChunks; c += 1) {
+        const idealSec = c * exactStep;
+        const prevB = chunkBoundaries[chunkBoundaries.length - 1];
+        let snappedSec = idealSec;
+        if (allShots.length > 1) {
+          let bestDist = Infinity;
+          for (const sh of allShots) {
+            if (sh.endSec > prevB + 12 && sh.endSec < vidDur - 8) {
+              const dist = Math.abs(sh.endSec - idealSec);
+              if (dist <= 16 && dist < bestDist) {
+                bestDist = dist;
+                snappedSec = sh.endSec;
+              }
+            }
+          }
+        }
+        chunkBoundaries.push(Number(snappedSec.toFixed(1)));
+      }
+      chunkBoundaries.push(vidDur);
+
+      for (let c = 0; c < chunkBoundaries.length - 1; c += 1) {
+        const sSec = Number(chunkBoundaries[c].toFixed(1));
+        const eSec = Number(chunkBoundaries[c + 1].toFixed(1));
+        const shotsInRange = allShots.filter((sh) => sh.endSec > sSec + 0.25 && sh.startSec < eSec - 0.25);
         chunkPlans.push({
           videoIndex: i,
           videoTitle: title,
@@ -3849,6 +4095,7 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
           startSec: sSec,
           endSec: eSec,
           globalOffsetSec: runningOffset,
+          localShotsInChunk: shotsInRange,
           fallbackImages: [],
         });
       }
@@ -3881,6 +4128,7 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
         startSec: 0,
         endSec: vidDur,
         globalOffsetSec: runningOffset,
+        localShotsInChunk: [],
         fallbackImages,
       });
       runningOffset += vidDur;
@@ -3889,26 +4137,6 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
 
   const totalDurationSec = Math.max(1, Math.round(runningOffset));
 
-  // If local_offline with text-only Ollama, enrich local assets with local Whisper + RapidOCR timeline cues
-  let localAudioOcrCues = '';
-  if (provider === 'local_offline') {
-    const resolved = await resolveBestLocalOllamaModel();
-    const hasVision = resolved.models.some((m) => isOllamaVisionModel(m));
-    if (!hasVision) {
-      const cueParts: string[] = [];
-      for (const ctx of contexts.slice(0, 2)) {
-        if (ctx.source.localAssetId) {
-          const asset = getStudioAsset(ctx.source.localAssetId);
-          if (asset) {
-            const cues = await extractLocalTranscriptForReferenceAsset(asset);
-            if (cues) cueParts.push(cues);
-          }
-        }
-      }
-      localAudioOcrCues = cueParts.join('\n\n');
-    }
-  }
-
   const mergedCharactersMap = new Map<string, ReferenceMotionCharacter>();
   const mergedScenes: ReferenceMotionScene[] = [];
   const mergedSignatures = new Set<string>();
@@ -3916,12 +4144,11 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
   let previousEndState = 'Khởi đầu video tham chiếu';
   let usedModel: string = geminiModel || 'gemini-3.5-flash';
 
-  onProgress?.(22, `Đang trích xuất khung hình (${chunkPlans.length} đoạn)...`);
+  onProgress?.(24, `Đang trích xuất khung hình tại đỉnh chuyển động (${chunkPlans.length} đoạn)...`);
 
-  // Pre-extract all chunk frames in single-pass FFmpeg (max concurrency 2) so AI calls never wait on FFmpeg
-  const preExtractedFrames: { sec: number; timestampLabel: string; mimeType: string; base64: string }[][] = new Array(
-    chunkPlans.length
-  );
+  // Pre-extract shot-aligned peak-motion frames (max concurrency 2) so AI Director gets exact moment of action
+  const preExtractedFrames: { sec: number; timestampLabel: string; mimeType: string; base64: string; reason?: string }[][] =
+    new Array(chunkPlans.length);
   for (let i = 0; i < chunkPlans.length; i += 2) {
     await Promise.all(
       chunkPlans.slice(i, i + 2).map(async (plan, localOffset) => {
@@ -3929,15 +4156,15 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
         const absStart = Math.round(plan.globalOffsetSec + plan.startSec);
         const absEnd = Math.max(absStart + 1, Math.round(plan.globalOffsetSec + plan.endSec));
         if (plan.asset) {
-          const maxF = chunkPlans.length === 1 ? 14 : 11;
-          const extracted = await extractVideoSegmentAndDenseFrames(
+          const maxF = chunkPlans.length === 1 ? 10 : 8;
+          const frames = await extractShotAlignedPeakFrames(
             plan.asset,
             plan.startSec,
             plan.endSec,
-            maxF,
-            false
+            plan.localShotsInChunk,
+            maxF
           );
-          preExtractedFrames[idx] = extracted.frames.map((f) => ({
+          preExtractedFrames[idx] = frames.map((f) => ({
             ...f,
             sec: Number((plan.globalOffsetSec + f.sec).toFixed(1)),
             timestampLabel: formatSecToMmSs(plan.globalOffsetSec + f.sec),
@@ -3963,8 +4190,33 @@ async function analyzeReferenceVideosMotionCopyTimeline(params: {
     const absStart = Math.round(plan.globalOffsetSec + plan.startSec);
     const absEnd = Math.max(absStart + 1, Math.round(plan.globalOffsetSec + plan.endSec));
     const chunkRangeLabel = `${formatSecToMmSs(absStart)} - ${formatSecToMmSs(absEnd)}`;
-    const expectedSubScenes = Math.max(2, Math.min(5, Math.round((absEnd - absStart) / 6)));
+    const shotCountInChunk = plan.localShotsInChunk.length;
+    const expectedSubScenes =
+      shotCountInChunk >= 2
+        ? Math.max(2, Math.min(12, shotCountInChunk))
+        : Math.max(2, Math.min(5, Math.round((absEnd - absStart) / 6)));
     const chunkFrames = preExtractedFrames[chunkIdx] || [];
+    const localChunkMapText =
+      plan.localShotsInChunk.length > 0
+        ? [
+            `BẢN ĐỒ PHÂN CẢNH, ĐỈNH CHUYỂN ĐỘNG & ÂM THANH/SUB ĐÃ TÁCH BẰNG AI LOCAL (${plan.localShotsInChunk.length} phân cảnh thực tế):`,
+            ...plan.localShotsInChunk.map((sh) => {
+              const sAbs = Number((plan.globalOffsetSec + Math.max(plan.startSec, sh.startSec)).toFixed(1));
+              const eAbs = Number((plan.globalOffsetSec + Math.min(plan.endSec, sh.endSec)).toFixed(1));
+              const pkAbs = Number((plan.globalOffsetSec + sh.peakMotionSec).toFixed(1));
+              const items = [
+                `- Cảnh #${sh.shotIndex} [${formatSecToMmSs(sAbs)} - ${formatSecToMmSs(eAbs)}] (${sAbs}s -> ${eAbs}s): cường độ CĐ=${sh.motionIntensity} (tb=${sh.avgMotionScore}, đỉnh @${pkAbs}s=${sh.peakMotionScore})`,
+                `vùng/quỹ đạo=${sh.spatialZoneHint}`,
+                `camera=${sh.cameraHint}`,
+                `âm thanh=${sh.audioActivityHint}`,
+              ];
+              if (sh.dialogueText) items.push(`thoại="${sh.dialogueText}"`);
+              if (sh.onScreenSubText) items.push(`sub màn hình="${sh.onScreenSubText}"`);
+              return items.join(' | ');
+            }),
+            `-> BẮT BUỘC dùng đúng các mốc chuyển cảnh [startSec -> endSec] và điểm đỉnh chuyển động ở trên làm xương sống để phân tích chính xác hành động, hướng di chuyển và góc máy từng phân cảnh (có thể giữ nguyên từng cảnh hoặc gộp các cảnh ngắn cùng bối cảnh liên tiếp, KHÔNG được lệch mốc thời gian).`,
+          ].join('\n')
+        : '';
 
     const existingCharRegistry = charSnapshot
       .map((c) =>
@@ -4001,10 +4253,10 @@ ${chunkIdx > 0 && prevStateHint ? `- TRẠNG THÁI NỐI TIẾP: ${prevStateHint
 
 TƯ LIỆU BỔ SUNG:
 ${dossierLines.join('\n\n')}
-${localAudioOcrCues ? `\nDỮ LIỆU ÂM THANH & CHỮ CỨNG:\n${localAudioOcrCues}` : ''}
+${localChunkMapText ? `\n${localChunkMapText}` : ''}
 
 NHIỆM VỤ [${chunkRangeLabel}]:
-Chia đoạn [${absStart}s -> ${absEnd}s] thành ${expectedSubScenes} phân cảnh liên tiếp bao phủ 100% thời lượng. Mỗi phân cảnh mô tả súc tích nhưng chính xác 7 yếu tố:
+Chia đoạn [${absStart}s -> ${absEnd}s] thành ${expectedSubScenes} phân cảnh liên tiếp bao phủ 100% thời lượng (ưu tiên khớp đúng các cảnh do AI Local đã tách sẵn). Mỗi phân cảnh mô tả súc tích nhưng chính xác 7 yếu tố:
 1) Vị trí/quỹ đạo từng CHAR_x; 2) Hành động, cử chỉ tay/chân, tư thế, biểu cảm; 3) Hướng/tốc độ & mốc giây; 4) Tương tác giữa nhân vật & đồ vật; 5) Góc máy & chuyển động camera (pan/tilt/zoom/tracking); 6) Bối cảnh, bố cục đồ vật & ánh sáng; 7) "continuityFromPrev", "endStateForNext" và "recreationPrompt" tái hiện chuẩn chuyển động + bối cảnh${enforceLibraryWardrobeLock ? ' (KHÔNG mô tả quần áo video gốc)' : ''}.
 
 TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (ngắn gọn, súc tích, không markdown):
@@ -4137,7 +4389,7 @@ TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (ngắn gọn, súc tích, không markdo
 
       const frameChunkParts: any[] = [];
       for (const f of chunkFrames) {
-        frameChunkParts.push({ text: `[Khung hình tại mốc ${f.timestampLabel}]` });
+        frameChunkParts.push({ text: `[Khung hình${f.reason ? ` (${f.reason})` : ''} tại mốc ${f.timestampLabel}]` });
         frameChunkParts.push({ inlineData: { mimeType: f.mimeType, data: f.base64 } });
       }
 
@@ -4145,7 +4397,7 @@ TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (ngắn gọn, súc tích, không markdo
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
         const candidateModel = candidateModels[mIdx];
         const isLastCandidate = mIdx === candidateModels.length - 1;
-        const timeoutMs = isLastCandidate ? 52_000 : 38_000;
+        const prof = getStudioModelCallProfile(candidateModel, isLastCandidate, 48_000);
 
         try {
           const { result: response } = await executeWithGeminiKeyFailover(
@@ -4156,7 +4408,7 @@ TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (ngắn gọn, súc tích, không markdo
                     model: candidateModel,
                     contents: { parts: [...frameChunkParts, { text: chunkPrompt }] },
                     config: {
-                      httpOptions: { timeout: timeoutMs },
+                      httpOptions: { timeout: prof.timeoutMs },
                       maxOutputTokens: 6144,
                       ...(candidateModel.startsWith('gemini-4-')
                         ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
@@ -4166,12 +4418,13 @@ TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (ngắn gọn, súc tích, không markdo
                       responseMimeType: 'application/json',
                     },
                   }),
-                isLastCandidate ? [900] : []
+                prof.backoffDelays
               ),
             {
               label: `Phân tích chuyển động đoạn ${chunkIdx + 1}/${chunkPlans.length}`,
               distributeKeys: true,
-              transientRetries: 0,
+              transientRetries: prof.transientRetries,
+              maxTransientKeyAttempts: prof.maxTransientKeyAttempts,
             }
           );
           parsedChunk = parseAiBlueprintJsonSafe(response.text || '{}');
@@ -4518,7 +4771,19 @@ export async function analyzeReferenceVideosToIdeaPrompt(
 
   const outputLang: DerivativeOutputLanguage = params.outputLanguage || 'vi';
   const styleMeta = resolveVideoStyleMeta(params.videoStyle, params.customStylePrompt);
-  params.onProgress?.(10, 'Đang thu thập thông tin & lời thoại video...');
+  params.onProgress?.(10, 'AI Local đang lọc âm thanh, đọc sub & tách phân cảnh thực tế...');
+  // Pre-run AI Local structure & filtered speech/OCR for local uploaded videos BEFORE gatherSourceContexts so Whisper/OCR cues are reused immediately
+  const preStructureMap = new Map<string, LocalVideoStructureAnalysis>();
+  await Promise.all(
+    safeVideos.map(async (src) => {
+      if (!src.localAssetId) return;
+      const asset = getStudioAsset(src.localAssetId);
+      if (!asset) return;
+      const st = await ensureAssetLocalStructure(asset, src.translatedTitle || src.title);
+      if (st) preStructureMap.set(src.localAssetId, st);
+    })
+  );
+
   const contexts = await gatherSourceContexts(safeVideos, {
     fastAudioCapMs: analysisMode === 'motion_copy' ? 12_000 : 18_000,
   });
@@ -4542,8 +4807,8 @@ export async function analyzeReferenceVideosToIdeaPrompt(
     };
   }
 
-  // Prepare multimodal parts: fast dense chronological keyframes + optional compact native clip (<= 2.5MB, <= 25s)
-  params.onProgress?.(28, 'Đang trích xuất khung hình video tham chiếu...');
+  // Prepare multimodal parts using shot-aligned peak keyframes from AI Local structure analysis
+  params.onProgress?.(28, 'Đang trích xuất khung hình theo phân cảnh thực tế...');
   const geminiNativeParts: any[] = [];
   const keyframeParts: any[] = [];
   const openAiImageUrls: string[] = [];
@@ -4561,7 +4826,7 @@ export async function analyzeReferenceVideosToIdeaPrompt(
     if (src.localAssetId) {
       const asset = getStudioAsset(src.localAssetId);
       let attachedNativeForThis = false;
-      const isShortClipForNative = Boolean(asset && (asset.durationSec || src.duration || 0) <= 25);
+      const isShortClipForNative = Boolean(asset && (asset.durationSec || src.duration || 0) <= 15);
       if (
         provider === 'gemini' &&
         isShortClipForNative &&
@@ -4571,7 +4836,7 @@ export async function analyzeReferenceVideosToIdeaPrompt(
       ) {
         try {
           const stat = fs.statSync(asset.filePath);
-          if (stat.size > 1024 && stat.size <= 2.5 * 1024 * 1024) {
+          if (stat.size > 1024 && stat.size <= 1.2 * 1024 * 1024) {
             const videoBuf = fs.readFileSync(asset.filePath);
             geminiNativeParts.push({ text: `[Tệp video gốc đầy đủ — ${label}]` });
             geminiNativeParts.push({
@@ -4584,21 +4849,32 @@ export async function analyzeReferenceVideosToIdeaPrompt(
             attachedNativeForThis = true;
           }
         } catch {
-          // fall back to dense keyframes below
+          // fall back to shot-aligned keyframes below
         }
       }
 
+      const localStruct = preStructureMap.get(src.localAssetId) || asset?.cachedLocalStructure;
+      const frameBudget = contexts.length === 1 ? 8 : 5;
       const denseFrames = asset
-        ? await extractDenseVideoFrames(asset, contexts.length === 1 ? 8 : 5)
+        ? localStruct?.shots && localStruct.shots.length >= 2
+          ? await extractShotAlignedPeakFrames(
+              asset,
+              0,
+              Math.max(1, Number(asset.durationSec || src.duration || 20)),
+              localStruct.shots,
+              frameBudget
+            )
+          : await extractDenseVideoFrames(asset, frameBudget)
         : [];
 
       if (denseFrames.length > 0) {
-        keyframeParts.push({ text: `[Chuỗi ${denseFrames.length} khung hình theo trình tự thời gian của ${label}]` });
+        keyframeParts.push({ text: `[Chuỗi ${denseFrames.length} khung hình theo phân cảnh thực tế của ${label}]` });
         if (!attachedNativeForThis) {
-          geminiNativeParts.push({ text: `[Chuỗi ${denseFrames.length} khung hình theo trình tự thời gian của ${label}]` });
+          geminiNativeParts.push({ text: `[Chuỗi ${denseFrames.length} khung hình theo phân cảnh thực tế của ${label}]` });
         }
         for (const f of denseFrames) {
-          const labelPart = { text: `[Mốc ${f.timestampLabel}]` };
+          const reasonTag = (f as any).reason ? ` (${(f as any).reason})` : '';
+          const labelPart = { text: `[Mốc ${f.timestampLabel}${reasonTag}]` };
           const imgPart = { inlineData: { mimeType: f.mimeType, data: f.base64 } };
           keyframeParts.push(labelPart, imgPart);
           if (!attachedNativeForThis) {
@@ -4649,6 +4925,9 @@ export async function analyzeReferenceVideosToIdeaPrompt(
 
   const dossierLines = contexts.map((ctx) => {
     const s = ctx.source;
+    const localStruct = s.localAssetId
+      ? preStructureMap.get(s.localAssetId) || getStudioAsset(s.localAssetId)?.cachedLocalStructure
+      : undefined;
     return [
       `=== VIDEO THAM CHIẾU #${ctx.index + 1} ===`,
       `- Nguồn: ${s.localAssetId ? 'Video người dùng tải lên' : s.platformLabel}`,
@@ -4656,6 +4935,7 @@ export async function analyzeReferenceVideosToIdeaPrompt(
       `- Thời lượng: ${s.duration > 0 ? `${Math.round(s.duration)} giây` : 'Chưa rõ'}`,
       ctx.tags.length > 0 ? `- Tags: ${ctx.tags.join(', ')}` : '',
       ctx.description ? `- Mô tả: ${ctx.description.slice(0, 600)}` : '',
+      localStruct ? localStruct.formattedDossier.slice(0, 2600) : '',
       ctx.captionsText ? `- Lời thoại / Âm thanh trích xuất:\n${ctx.captionsText.slice(0, 2200)}` : '',
     ]
       .filter(Boolean)
@@ -4827,7 +5107,9 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
         candidateModel: string,
         mediaParts: any[],
         timeoutMs: number,
-        retryDelays: number[]
+        retryDelays: number[],
+        transientRetries: number,
+        maxTransientKeyAttempts: number
       ) => {
         const { result } = await executeWithGeminiKeyFailover(
           ({ ai }) =>
@@ -4861,7 +5143,12 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
                 }),
               retryDelays
             ),
-          { label: 'Phân tích video tham chiếu viết kịch bản', distributeKeys: true, transientRetries: 0 }
+          {
+            label: 'Phân tích video tham chiếu viết kịch bản',
+            distributeKeys: true,
+            transientRetries,
+            maxTransientKeyAttempts,
+          }
         );
         return result;
       };
@@ -4870,16 +5157,30 @@ TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ (không markdown, không
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
         const candidateModel = candidateModels[mIdx];
         const isLastCandidate = mIdx === candidateModels.length - 1;
-        const callTimeoutMs = hasNativeVideoBytes ? 28_000 : isLastCandidate ? 48_000 : 35_000;
-        const retryDelays = isLastCandidate ? [800] : [];
+        const prof = getStudioModelCallProfile(candidateModel, isLastCandidate, 45_000);
+        const callTimeoutMs = hasNativeVideoBytes ? 28_000 : prof.timeoutMs;
         try {
           let response;
           try {
-            response = await runGeminiWatch(candidateModel, geminiNativeParts, callTimeoutMs, retryDelays);
+            response = await runGeminiWatch(
+              candidateModel,
+              geminiNativeParts,
+              callTimeoutMs,
+              prof.backoffDelays,
+              prof.transientRetries,
+              prof.maxTransientKeyAttempts
+            );
           } catch (nativeErr: any) {
             // If native video inline bytes rejected or timed out, retry cleanly with dense keyframes on the same model
             if (hasNativeVideoBytes && keyframeParts.length > 0) {
-              response = await runGeminiWatch(candidateModel, keyframeParts, 35_000, retryDelays);
+              response = await runGeminiWatch(
+                candidateModel,
+                keyframeParts,
+                prof.timeoutMs,
+                prof.backoffDelays,
+                prof.transientRetries,
+                prof.maxTransientKeyAttempts
+              );
             } else {
               throw nativeErr;
             }
@@ -5693,7 +5994,9 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
         activeParts: any[],
         withSchema: boolean,
         timeoutMs: number,
-        backoffDelays: number[]
+        backoffDelays: number[],
+        transientRetries: number,
+        maxTransientKeyAttempts: number
       ) => {
         const { result, account, switchedFromLabel } = await executeWithGeminiKeyFailover(
           ({ ai }) =>
@@ -5734,7 +6037,12 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
                 }),
               backoffDelays
             ),
-          { label: 'AI viết kịch bản phân cảnh', distributeKeys: true }
+          {
+            label: 'AI viết kịch bản phân cảnh',
+            distributeKeys: true,
+            transientRetries,
+            maxTransientKeyAttempts,
+          }
         );
         return { response: result, account, switchedFromLabel };
       };
@@ -5742,22 +6050,37 @@ BẮT BUỘC mảng "scenes" có ĐÚNG ${desiredScenes} phân cảnh đánh s�
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
         const candidateModel = candidateModels[mIdx];
         const isLastCandidate = mIdx === candidateModels.length - 1;
-        const callTimeoutMs = isLastCandidate
-          ? Math.min(55_000, Math.max(38_000, 26_000 + desiredScenes * 1400))
-          : Math.min(34_000, Math.max(22_000, 16_000 + desiredScenes * 1200));
-        const backoffDelays = isLastCandidate ? [900, 1800] : [];
+        const baseDurTimeout = Math.min(58_000, Math.max(36_000, 24_000 + desiredScenes * 1400));
+        const prof = getStudioModelCallProfile(candidateModel, isLastCandidate, baseDurTimeout);
+        const callTimeoutMs = prof.timeoutMs;
         const activeParts = candidateModel === 'gemini-3.1-flash-lite' ? compactParts : parts;
         const mStart = Date.now();
         console.log(`[Studio AI] Calling ${candidateModel} (scenes=${desiredScenes}, mode=${studioMode}, timeout=${callTimeoutMs}ms)...`);
         try {
           let callOutcome;
           try {
-            callOutcome = await callGeminiBlueprint(candidateModel, activeParts, true, callTimeoutMs, backoffDelays);
+            callOutcome = await callGeminiBlueprint(
+              candidateModel,
+              activeParts,
+              true,
+              callTimeoutMs,
+              prof.backoffDelays,
+              prof.transientRetries,
+              prof.maxTransientKeyAttempts
+            );
           } catch (schemaErr: any) {
             const msg = String(schemaErr?.message || schemaErr || '').toLowerCase();
             if (msg.includes('too many states') || msg.includes('invalid_argument')) {
               console.warn(`[Studio AI] Schema constraint too large on ${candidateModel}, retrying JSON-only without responseSchema...`);
-              callOutcome = await callGeminiBlueprint(candidateModel, activeParts, false, callTimeoutMs, backoffDelays);
+              callOutcome = await callGeminiBlueprint(
+                candidateModel,
+                activeParts,
+                false,
+                callTimeoutMs,
+                prof.backoffDelays,
+                prof.transientRetries,
+                prof.maxTransientKeyAttempts
+              );
             } else {
               throw schemaErr;
             }
@@ -6381,8 +6704,7 @@ TRẢ VỀ JSON HỢP LỆ VỚI ĐÚNG ${params.videoCount} PHẦN TỬ TRONG M
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
       const candidateModel = candidateModels[mIdx];
       const isLastCandidate = mIdx === candidateModels.length - 1;
-      const callTimeoutMs = isLastCandidate ? 38_000 : 22_000;
-      const backoffDelays = isLastCandidate ? [900, 1800] : [];
+      const prof = getStudioModelCallProfile(candidateModel, isLastCandidate, 40_000);
       try {
         const { result: response } = await executeWithGeminiKeyFailover(
           ({ ai }) =>
@@ -6392,7 +6714,7 @@ TRẢ VỀ JSON HỢP LỆ VỚI ĐÚNG ${params.videoCount} PHẦN TỬ TRONG M
                   model: candidateModel,
                   contents: { parts },
                   config: {
-                    httpOptions: { timeout: callTimeoutMs },
+                    httpOptions: { timeout: prof.timeoutMs },
                     maxOutputTokens: 12288,
                     ...(candidateModel.startsWith('gemini-4-')
                       ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
@@ -6427,9 +6749,14 @@ TRẢ VỀ JSON HỢP LỆ VỚI ĐÚNG ${params.videoCount} PHẦN TỬ TRONG M
                     },
                   },
                 }),
-              backoffDelays
+              prof.backoffDelays
             ),
-          { label: 'Lập kế hoạch kịch bản hàng loạt' }
+          {
+            label: 'Lập kế hoạch kịch bản hàng loạt',
+            distributeKeys: true,
+            transientRetries: prof.transientRetries,
+            maxTransientKeyAttempts: prof.maxTransientKeyAttempts,
+          }
         );
         const candidateConceptParsed = parseAiBlueprintJsonSafe((response?.text ?? '{}').trim());
         if (
@@ -7156,15 +7483,16 @@ THÔNG TIN PHÂN CẢNH:
 
 YÊU CẦU: Trả về JSON dạng {"matchedIndices": [0, ...]} liệt kê CHỈ SỐ (index 0..${validRefs.length - 1}) của TẤT CẢ nhân vật có xuất hiện trong phân cảnh này. Nếu phân cảnh mô tả nhiều nhân vật (hoặc không loại trừ ai rõ ràng), phải liệt kê ĐẦY ĐỦ tất cả nhân vật xuất hiện.`;
 
+      const mapCandidates = prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']);
       const { result: resp } = await executeWithGeminiKeyFailover(
         ({ ai }) =>
           retryWithGeminiBackoff(
             () =>
               ai.models.generateContent({
-                model: 'gemini-3.1-flash-lite',
+                model: mapCandidates[0],
                 contents: analyzePrompt,
                 config: {
-                  httpOptions: { timeout: 12_000 },
+                  httpOptions: { timeout: 15_000 },
                   responseMimeType: 'application/json',
                   responseSchema: {
                     type: Type.OBJECT,
@@ -7178,9 +7506,9 @@ YÊU CẦU: Trả về JSON dạng {"matchedIndices": [0, ...]} liệt kê CHỈ
                   },
                 },
               }),
-            [800]
+            [700]
           ),
-        { label: 'Ánh xạ nhân vật phân cảnh', distributeKeys: true }
+        { label: 'Ánh xạ nhân vật phân cảnh', distributeKeys: true, maxTransientKeyAttempts: 5 }
       );
       const parsed = parseAiBlueprintJsonSafe((resp.text || '{}').trim());
       if (Array.isArray(parsed?.matchedIndices)) {
@@ -7748,7 +8076,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO MẪU:
     });
     parts.push({ text: analysisInstruction });
 
-    const candidateModels = prioritizeGeminiCandidateModels(['gemini-3.1-flash-lite']);
+    const candidateModels = prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']);
     for (const model of candidateModels) {
       try {
         const { result: resp } = await executeWithGeminiKeyFailover(
@@ -7790,7 +8118,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO MẪU:
                 }),
               [800]
             ),
-          { label: 'Phân tích hồ sơ 5 phần nhân vật' }
+          { label: 'Phân tích hồ sơ 5 phần nhân vật', distributeKeys: true, maxTransientKeyAttempts: 5 }
         );
         ingestParsed(parseAiBlueprintJsonSafe((resp.text || '{}').trim()));
         usedModel = model;
@@ -7812,17 +8140,18 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO MẪU:
           },
           { inlineData: { mimeType: parsedImg.mimeType, data: parsedImg.buffer.toString('base64') } },
         ];
+        const singleModel = prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite'])[0];
         const { result: singleResp } = await executeWithGeminiKeyFailover(
           ({ ai }) =>
             ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
+              model: singleModel,
               contents: { parts: singleParts },
               config: {
-                httpOptions: { timeout: 18_000 },
+                httpOptions: { timeout: 22_000 },
                 responseMimeType: 'application/json',
               },
             }),
-          { label: 'Phân tích đơn lẻ nhân vật' }
+          { label: 'Phân tích đơn lẻ nhân vật', distributeKeys: true, maxTransientKeyAttempts: 5 }
         );
         const one = parseAiBlueprintJsonSafe((singleResp.text || '{}').trim());
         if (one?.face || one?.costume) {
