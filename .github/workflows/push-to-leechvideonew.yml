@@ -22,10 +22,10 @@ jobs:
 
       - name: Smart timestamp-first sync to gaconclub/leechvideonew
         env:
-          TARGET_TOKEN: ${{ secrets.leechvideonew }}
+          TARGET_TOKEN: ${{ secrets.SYNCLEECHVIDEONEW }}
         run: |
           if [ -z "${TARGET_TOKEN}" ]; then
-            echo "::error::Chua cau hinh Repository Secret 'leechvideonew' trong gaconclub/leechvideobili (Settings -> Secrets and variables -> Actions -> Repository secrets)."
+            echo "::error::Chua cau hinh Repository Secret 'SYNCLEECHVIDEONEW' trong gaconclub/leechvideobili (Settings -> Secrets and variables -> Actions -> Repository secrets)."
             exit 1
           fi
 
