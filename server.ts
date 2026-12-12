@@ -107,6 +107,24 @@ import {
   testAiProviderConnection,
 } from './server/derivative';
 import {
+  getMotionTransferCapabilities,
+  getSavedMotionMap,
+  listSavedMotionMaps,
+  resolveMotionMapArtifactPath,
+} from './server/motionTransferAnalyzer';
+import {
+  getMotionMapAnalysisJob,
+  getMotionTransferJob,
+  listMotionTransferJobs,
+  rerunMotionTransferVerification,
+  resolveMotionTransferJobArtifactPath,
+  resolveMotionTransferJobOutputVideoPath,
+  resumeMotionTransferJob,
+  retryMotionTransferSegments,
+  startMotionMapAnalysisJob,
+  startMotionTransferJob,
+} from './server/motionTransferEngine';
+import {
   addMuse2ApiAccount,
   autoStartLocalMuse2ApiOnServerBoot,
   deleteMuse2ApiAccount,
@@ -7582,6 +7600,204 @@ async function startServer() {
       ...(job.result ? { result: job.result } : {}),
       ...(job.error ? { error: job.error } : {}),
     });
+  });
+
+  // =========================================================================
+  // VIDEO-TO-VIDEO MOTION TRANSFER ROUTES
+  // =========================================================================
+  const streamMediaFileWithRange = (
+    req: express.Request,
+    res: express.Response,
+    filePath: string
+  ) => {
+    const ext = path.extname(filePath).toLowerCase();
+    const mime =
+      ext === '.mp4'
+        ? 'video/mp4'
+        : ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+        ? 'image/webp'
+        : 'image/jpeg';
+    const stat = fs.statSync(filePath);
+    const total = stat.size;
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Accept-Ranges', 'bytes');
+    const range = req.headers.range;
+    if (range) {
+      const m = range.match(/bytes=(\d+)-(\d*)/);
+      if (m) {
+        const start = parseInt(m[1], 10);
+        const end = m[2] ? Math.min(total - 1, parseInt(m[2], 10)) : total - 1;
+        if (start < total && end >= start) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', end - start + 1);
+          fs.createReadStream(filePath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+    res.setHeader('Content-Length', total);
+    fs.createReadStream(filePath).pipe(res);
+  };
+
+  app.get('/api/studio/motion-transfer/capabilities', async (_req, res) => {
+    try {
+      const caps = await getMotionTransferCapabilities();
+      res.json(caps);
+    } catch (err: any) {
+      res.status(500).json({ error: String(err?.message || 'Không kiểm tra được năng lực Motion Transfer.') });
+    }
+  });
+
+  app.post('/api/studio/motion-transfer/analyze', (req, res) => {
+    try {
+      const { assetId = '', sampleFps = 2 } = (req.body || {}) as {
+        assetId?: string;
+        sampleFps?: number;
+      };
+      if (!String(assetId).trim()) {
+        return res.status(400).json({ error: 'Vui lòng tải lên hoặc chọn video nguồn trước khi phân tích chuyển động.' });
+      }
+      const job = startMotionMapAnalysisJob({
+        assetId: String(assetId).trim(),
+        sampleFps: Number(sampleFps) || 2,
+      });
+      res.status(202).json(job);
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || 'Không thể khởi tạo phân tích Motion Map.') });
+    }
+  });
+
+  app.get('/api/studio/motion-transfer/analyze/jobs/:jobId', (req, res) => {
+    const job = getMotionMapAnalysisJob(String(req.params.jobId || '').trim());
+    if (!job) {
+      return res.status(404).json({ error: 'Phiên phân tích Motion Map không tồn tại hoặc đã hết hạn.' });
+    }
+    res.json(job);
+  });
+
+  app.get('/api/studio/motion-transfer/maps', (_req, res) => {
+    try {
+      res.json({ maps: listSavedMotionMaps() });
+    } catch (err: any) {
+      res.status(500).json({ error: String(err?.message || 'Không đọc được danh sách Motion Map.') });
+    }
+  });
+
+  app.get('/api/studio/motion-transfer/maps/:mapId', (req, res) => {
+    const map = getSavedMotionMap(String(req.params.mapId || '').trim());
+    if (!map) {
+      return res.status(404).json({ error: 'Motion Map không tồn tại.' });
+    }
+    res.json({ map });
+  });
+
+  app.get('/api/studio/motion-transfer/maps/:mapId/artifacts/*', (req, res) => {
+    const rel = String((req.params as any)[0] || '');
+    const filePath = resolveMotionMapArtifactPath(String(req.params.mapId || ''), rel);
+    if (!filePath) {
+      return res.status(404).json({ error: 'Không tìm thấy tệp artifact Motion Map.' });
+    }
+    streamMediaFileWithRange(req, res, filePath);
+  });
+
+  app.post('/api/studio/motion-transfer/start', (req, res) => {
+    try {
+      const {
+        mapId = '',
+        replacements = [],
+        preservationTier = 99,
+        adapterId = 'muse2api',
+        keepSourceAudio = true,
+        customExternalEndpoint = '',
+      } = (req.body || {}) as {
+        mapId?: string;
+        replacements?: any[];
+        preservationTier?: 95 | 97 | 99;
+        adapterId?: 'muse2api' | 'alibaba_wan_animate' | 'gemini_veo' | 'external_v2v';
+        keepSourceAudio?: boolean;
+        customExternalEndpoint?: string;
+      };
+      if (!String(mapId).trim()) {
+        return res.status(400).json({ error: 'Thiếu mapId Motion Map.' });
+      }
+      const job = startMotionTransferJob({
+        mapId: String(mapId).trim(),
+        replacements: Array.isArray(replacements) ? replacements : [],
+        preservationTier,
+        adapterId,
+        keepSourceAudio,
+        customExternalEndpoint,
+      });
+      res.status(202).json({ job });
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || 'Không thể khởi tạo tác vụ Video-to-Video.') });
+    }
+  });
+
+  app.get('/api/studio/motion-transfer/jobs', (_req, res) => {
+    try {
+      res.json({ jobs: listMotionTransferJobs() });
+    } catch (err: any) {
+      res.status(500).json({ error: String(err?.message || 'Không đọc được danh sách tác vụ.') });
+    }
+  });
+
+  app.get('/api/studio/motion-transfer/jobs/:jobId', (req, res) => {
+    const job = getMotionTransferJob(String(req.params.jobId || '').trim());
+    if (!job) {
+      return res.status(404).json({ error: 'Không tìm thấy tác vụ Video-to-Video.' });
+    }
+    res.json({ job });
+  });
+
+  app.get('/api/studio/motion-transfer/jobs/:jobId/video', (req, res) => {
+    const filePath = resolveMotionTransferJobOutputVideoPath(String(req.params.jobId || '').trim());
+    if (!filePath) {
+      return res.status(404).json({ error: 'Video đầu ra chưa sẵn sàng hoặc không tồn tại.' });
+    }
+    streamMediaFileWithRange(req, res, filePath);
+  });
+
+  app.get('/api/studio/motion-transfer/jobs/:jobId/artifacts/:fileName', (req, res) => {
+    const filePath = resolveMotionTransferJobArtifactPath(
+      String(req.params.jobId || '').trim(),
+      String(req.params.fileName || '').trim()
+    );
+    if (!filePath) {
+      return res.status(404).json({ error: 'Không tìm thấy tệp kết quả phân đoạn.' });
+    }
+    streamMediaFileWithRange(req, res, filePath);
+  });
+
+  app.post('/api/studio/motion-transfer/jobs/:jobId/retry-segment', (req, res) => {
+    try {
+      const { segmentIndices = [] } = (req.body || {}) as { segmentIndices?: number[] };
+      const job = retryMotionTransferSegments(String(req.params.jobId || '').trim(), segmentIndices);
+      res.json({ job });
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || 'Không thể xếp hàng xử lý lại đoạn lỗi.') });
+    }
+  });
+
+  app.post('/api/studio/motion-transfer/jobs/:jobId/resume', (req, res) => {
+    try {
+      const job = resumeMotionTransferJob(String(req.params.jobId || '').trim());
+      res.json({ job });
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || 'Không thể tiếp tục tác vụ.') });
+    }
+  });
+
+  app.post('/api/studio/motion-transfer/jobs/:jobId/verify', async (req, res) => {
+    try {
+      const job = await rerunMotionTransferVerification(String(req.params.jobId || '').trim());
+      res.json({ job });
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || 'Không thể kiểm định lại video.') });
+    }
   });
 
   app.post('/api/derivative/learn', async (req, res) => {

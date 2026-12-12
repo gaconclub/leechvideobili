@@ -40,6 +40,7 @@ import {
   Pencil,
   RotateCcw,
   RefreshCw,
+  Activity,
 } from 'lucide-react';
 import {
   AiMusicStyleId,
@@ -106,6 +107,7 @@ import {
 import { StudioSceneCard } from './studio/StudioSceneCard';
 import { StudioStylePicker } from './studio/StudioStylePicker';
 import { LearnStyleModal } from './studio/LearnStyleModal';
+import { MotionTransferPanel } from './studio/MotionTransferPanel';
 import {
   deleteLocalCharacter,
   loadLocalCharacterLibrary,
@@ -217,6 +219,7 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
   const [referenceMotionTimeline, setReferenceMotionTimeline] =
     useState<ReferenceMotionTimeline | null>(null);
   const [showMotionTimelineDetails, setShowMotionTimelineDetails] = useState(false);
+  const [derivativeSubMode, setDerivativeSubMode] = useState<'script_remix' | 'video_motion_transfer'>('script_remix');
 
   // Inline Project Library Drawer for Derivative Reference Videos
   const [libraryItems, setLibraryItems] = useState<StudioLibraryVideoItem[]>([]);
@@ -4070,7 +4073,44 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
           <p className="text-[11px] text-emerald-600 dark:text-emerald-300 font-medium">{projectStatusMsg}</p>
         )}
 
+        {studioMode === 'derivative' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-400/15 text-xs">
+            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              Quy trình Tạo Video Phái Sinh:
+            </span>
+            <div className="inline-flex p-0.5 rounded-xl bg-slate-100 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20">
+              <button
+                type="button"
+                onClick={() => setDerivativeSubMode('script_remix')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  derivativeSubMode === 'script_remix'
+                    ? 'bg-white dark:bg-[#131a35] text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                Kịch bản &amp; Phối cảnh AI
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDerivativeSubMode('video_motion_transfer');
+                  void fetchLibraryVideos();
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  derivativeSubMode === 'video_motion_transfer'
+                    ? 'bg-gradient-to-r from-indigo-600 to-cyan-500 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5" />
+                <span>Sao chép chuyển động video gốc</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 2-Step Workspace Stepper */}
+        {!(studioMode === 'derivative' && derivativeSubMode === 'video_motion_transfer') && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-slate-200/80 dark:border-slate-400/15 text-xs">
           <button
             type="button"
@@ -4132,12 +4172,41 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
             </span>
           </button>
         </div>
+        )}
       </div>
+
+      {studioMode === 'derivative' && derivativeSubMode === 'video_motion_transfer' && (
+        <MotionTransferPanel
+          characterLibrary={characterLibrary}
+          libraryVideos={libraryItems}
+          preselectedSource={
+            sources.find((s) => s.localAssetId)?.localAssetId
+              ? {
+                  assetId: sources.find((s) => s.localAssetId)!.localAssetId!,
+                  fileName: sources.find((s) => s.localAssetId)!.title,
+                  durationSec: sources.find((s) => s.localAssetId)!.duration || 0,
+                  previewUrl: `/api/studio/assets/${sources.find((s) => s.localAssetId)!.localAssetId!}`,
+                  thumbnailUrl: sources.find((s) => s.localAssetId)!.keyframes?.[0],
+                }
+              : null
+          }
+          onRefreshLibraryVideos={() => void fetchLibraryVideos()}
+          onOpenSettings={onOpenSettings}
+        />
+      )}
 
       {/* ================================================================= */}
       {/* BƯỚC 1: NGUỒN NỘI DUNG, NHÂN VẬT & CẤU HÌNH AI / MEDIA / ÂM THANH */}
       {/* ================================================================= */}
-      <section className={activeStudioStep === 1 ? 'space-y-4' : 'hidden'}>
+      <section
+        className={
+          studioMode === 'derivative' && derivativeSubMode === 'video_motion_transfer'
+            ? 'hidden'
+            : activeStudioStep === 1
+            ? 'space-y-4'
+            : 'hidden'
+        }
+      >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           {/* LEFT COLUMN (6 cols): Input Source/Idea + Character Lock */}
           <div className="lg:col-span-6 space-y-4">
@@ -6765,7 +6834,15 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
       {/* ================================================================= */}
       {/* BƯỚC 2: BIÊN TẬP KỊCH BẢN, HỒ SƠ ĐỒNG BỘ & PHÂN CẢNH              */}
       {/* ================================================================= */}
-      <section className={activeStudioStep === 2 ? 'space-y-4' : 'hidden'}>
+      <section
+        className={
+          studioMode === 'derivative' && derivativeSubMode === 'video_motion_transfer'
+            ? 'hidden'
+            : activeStudioStep === 2
+            ? 'space-y-4'
+            : 'hidden'
+        }
+      >
         {!blueprint ? (
           <div className="glass-card rounded-2xl p-8 text-center space-y-3">
             <BookOpen className="w-8 h-8 text-cyan-500 mx-auto" />
