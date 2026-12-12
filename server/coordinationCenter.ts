@@ -46,6 +46,7 @@ import {
 } from './geminiPool';
 import {
   claimNextFlowBridgeJob,
+  claimPendingDirectFlowJob,
   getFlowBridgeStatus,
   isFlowBridgeOnline,
   markFlowBridgeJobDone,
@@ -4082,6 +4083,8 @@ export function claimNextFlowJobFromCenter(
   workerId?: string,
   options?: { preferKind?: 'image' | 'video'; allowRecoverError?: boolean }
 ): FlowBridgeClaimedJob | null {
+  const direct = claimPendingDirectFlowJob(workerId);
+  if (direct) return direct;
   const st = loadState();
   return claimNextFlowBridgeJob({
     state: st,

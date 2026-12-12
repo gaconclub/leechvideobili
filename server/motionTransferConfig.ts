@@ -11,6 +11,11 @@ const CONFIG_FILE = path.join(process.cwd(), 'data', 'motion_transfer_config.jso
 
 interface PersistedMotionTransferConfig {
   version: 1;
+  huggingFace: {
+    spaceId: string;
+    resolutionChoice: 'Low Res' | 'High Res';
+    tokens: string[];
+  };
   externalV2V: {
     preset: ExternalV2VPresetId;
     endpointUrl: string;
@@ -19,6 +24,16 @@ interface PersistedMotionTransferConfig {
   };
   dashscopeApiKeyOverride: string;
   updatedAt?: number;
+}
+
+export const DEFAULT_HF_ZEROGPU_SPACE = 'alexnasa/Wan2.2-Animate-ZEROGPU';
+
+export function assertValidHfSpaceId(raw: string): string {
+  const clean = String(raw || '').trim();
+  if (!/^[a-zA-Z0-9._-]{1,64}\/[a-zA-Z0-9._-]{1,96}$/.test(clean)) {
+    throw new Error('Mã Hugging Face Space không hợp lệ (định dạng đúng: owner/space-name).');
+  }
+  return clean;
 }
 
 function ensureDataDir(): void {
@@ -64,6 +79,11 @@ export function assertSafeV2VUrl(rawUrl: string): URL {
 function defaultConfig(): PersistedMotionTransferConfig {
   return {
     version: 1,
+    huggingFace: {
+      spaceId: DEFAULT_HF_ZEROGPU_SPACE,
+      resolutionChoice: 'Low Res',
+      tokens: [],
+    },
     externalV2V: {
       preset: 'comfyui_local',
       endpointUrl: '',
@@ -80,8 +100,24 @@ function loadRawConfig(): PersistedMotionTransferConfig {
     if (!fs.existsSync(CONFIG_FILE)) return defaultConfig();
     const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) as Partial<PersistedMotionTransferConfig>;
     const base = defaultConfig();
+    let hfSpace = base.huggingFace.spaceId;
+    try {
+      if (parsed.huggingFace?.spaceId) {
+        hfSpace = assertValidHfSpaceId(parsed.huggingFace.spaceId);
+      }
+    } catch {
+      hfSpace = base.huggingFace.spaceId;
+    }
+    const rawTokens = Array.isArray(parsed.huggingFace?.tokens)
+      ? parsed.huggingFace!.tokens.map((t) => String(t || '').trim()).filter(Boolean)
+      : [];
     return {
       version: 1,
+      huggingFace: {
+        spaceId: hfSpace,
+        resolutionChoice: parsed.huggingFace?.resolutionChoice === 'High Res' ? 'High Res' : 'Low Res',
+        tokens: Array.from(new Set(rawTokens)).slice(0, 20),
+      },
       externalV2V: {
         preset: parsed.externalV2V?.preset || base.externalV2V.preset,
         endpointUrl: String(parsed.externalV2V?.endpointUrl || ''),
@@ -119,11 +155,38 @@ export function getExternalV2VRuntimeSettings(): {
   return { ...cachedConfig.externalV2V };
 }
 
+export function getHuggingFaceRuntimeSettings(): {
+  spaceId: string;
+  resolutionChoice: 'Low Res' | 'High Res';
+  tokens: string[];
+} {
+  const envTok = String(process.env.HF_TOKEN || '').trim();
+  const merged = Array.from(
+    new Set([
+      ...(cachedConfig.huggingFace?.tokens || []),
+      ...(envTok ? [envTok] : []),
+    ].filter(Boolean))
+  );
+  return {
+    spaceId: cachedConfig.huggingFace?.spaceId || DEFAULT_HF_ZEROGPU_SPACE,
+    resolutionChoice: cachedConfig.huggingFace?.resolutionChoice === 'High Res' ? 'High Res' : 'Low Res',
+    tokens: merged,
+  };
+}
+
 export function getMotionTransferPublicConfig(): MotionTransferConfigPublic {
   const envDash = String(process.env.DASHSCOPE_API_KEY || '').trim();
   const uiDash = String(cachedConfig.dashscopeApiKeyOverride || '').trim();
   const activeDash = envDash || uiDash;
+  const hfRuntime = getHuggingFaceRuntimeSettings();
   return {
+    huggingFace: {
+      spaceId: hfRuntime.spaceId,
+      resolutionChoice: hfRuntime.resolutionChoice,
+      hasTokens: hfRuntime.tokens.length > 0,
+      tokenCount: hfRuntime.tokens.length,
+      maskedTokens: hfRuntime.tokens.map((t) => maskSecretValue(t)),
+    },
     externalV2V: {
       preset: cachedConfig.externalV2V.preset,
       endpointUrl: cachedConfig.externalV2V.endpointUrl,
@@ -141,6 +204,11 @@ export function getMotionTransferPublicConfig(): MotionTransferConfigPublic {
 }
 
 export function updateMotionTransferConfig(patch: {
+  hfSpaceId?: string;
+  hfResolutionChoice?: 'Low Res' | 'High Res';
+  hfTokensAdd?: string | string[];
+  clearHfTokens?: boolean;
+  removeHfTokenIndex?: number;
   externalPreset?: ExternalV2VPresetId;
   externalEndpointUrl?: string;
   externalAuthHeaderName?: string;
@@ -149,6 +217,44 @@ export function updateMotionTransferConfig(patch: {
   dashscopeApiKey?: string;
   clearDashscopeApiKey?: boolean;
 }): MotionTransferConfigPublic {
+  if (!cachedConfig.huggingFace) {
+    cachedConfig.huggingFace = {
+      spaceId: DEFAULT_HF_ZEROGPU_SPACE,
+      resolutionChoice: 'Low Res',
+      tokens: [],
+    };
+  }
+  if (typeof patch.hfSpaceId === 'string' && patch.hfSpaceId.trim()) {
+    cachedConfig.huggingFace.spaceId = assertValidHfSpaceId(patch.hfSpaceId);
+  }
+  if (patch.hfResolutionChoice === 'Low Res' || patch.hfResolutionChoice === 'High Res') {
+    cachedConfig.huggingFace.resolutionChoice = patch.hfResolutionChoice;
+  }
+  if (patch.clearHfTokens) {
+    cachedConfig.huggingFace.tokens = [];
+  } else if (
+    typeof patch.removeHfTokenIndex === 'number' &&
+    Number.isInteger(patch.removeHfTokenIndex) &&
+    patch.removeHfTokenIndex >= 0 &&
+    patch.removeHfTokenIndex < cachedConfig.huggingFace.tokens.length
+  ) {
+    cachedConfig.huggingFace.tokens.splice(patch.removeHfTokenIndex, 1);
+  }
+  const rawTokensInput = Array.isArray(patch.hfTokensAdd)
+    ? patch.hfTokensAdd.join('\n')
+    : typeof patch.hfTokensAdd === 'string'
+    ? patch.hfTokensAdd
+    : '';
+  if (rawTokensInput.trim()) {
+    const splitTokens = rawTokensInput
+      .split(/[\r\n,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 6);
+    cachedConfig.huggingFace.tokens = Array.from(
+      new Set([...cachedConfig.huggingFace.tokens, ...splitTokens])
+    ).slice(0, 20);
+  }
+
   if (
     patch.externalPreset === 'comfyui_local' ||
     patch.externalPreset === 'fal_wan_v2v' ||
@@ -188,10 +294,70 @@ export function updateMotionTransferConfig(patch: {
   return getMotionTransferPublicConfig();
 }
 
+export async function testHuggingFaceSpaceConnection(spaceIdOverride?: string): Promise<{
+  ok: boolean;
+  spaceId: string;
+  stage?: string;
+  hardware?: string;
+  host?: string;
+  endpoints?: string[];
+  latencyMs: number;
+  message: string;
+}> {
+  const spaceId = assertValidHfSpaceId(spaceIdOverride || getHuggingFaceRuntimeSettings().spaceId);
+  const startedAt = Date.now();
+  try {
+    const metaRes = await fetch(`https://huggingface.co/api/spaces/${spaceId}`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!metaRes.ok) {
+      throw new Error(`Hugging Face trả về HTTP ${metaRes.status} cho Space ${spaceId}.`);
+    }
+    const meta = (await metaRes.json()) as any;
+    const stage = String(meta?.runtime?.stage || 'UNKNOWN');
+    const hardware = String(meta?.runtime?.hardware?.current || 'unknown');
+    const host = String(meta?.host || '').trim();
+    let endpoints: string[] = [];
+    if (host && host.startsWith('https://')) {
+      const infoRes = await fetch(`${host.replace(/\/+$/, '')}/gradio_api/info`, {
+        signal: AbortSignal.timeout(10_000),
+      }).catch(() => null);
+      if (infoRes?.ok) {
+        const infoJson = (await infoRes.json().catch(() => ({}))) as any;
+        endpoints = Object.keys(infoJson?.named_endpoints || {});
+      }
+    }
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const ready = stage === 'RUNNING' && endpoints.length > 0;
+    return {
+      ok: ready,
+      spaceId,
+      stage,
+      hardware,
+      host,
+      endpoints,
+      latencyMs,
+      message: ready
+        ? `Space ${spaceId} đang RUNNING (${hardware}) · Endpoints: ${endpoints.join(', ')} (${latencyMs}ms).`
+        : `Space ${spaceId} hiện ở trạng thái "${stage}" (${hardware}). Hãy thử đổi sang Space RUNNING hoặc đánh thức trên Hugging Face.`,
+    };
+  } catch (err: any) {
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    return {
+      ok: false,
+      spaceId,
+      latencyMs,
+      message: `Không kiểm tra được Hugging Face Space ${spaceId}: ${String(err?.message || err).slice(0, 160)}`,
+    };
+  }
+}
+
 export async function testExternalV2VEndpoint(endpointOverride?: string): Promise<{
   ok: boolean;
   statusCode?: number;
   latencyMs: number;
+  isComfyUi?: boolean;
+  gpuSummary?: string;
   message: string;
 }> {
   const target = (endpointOverride || cachedConfig.externalV2V.endpointUrl || '').trim();
@@ -210,13 +376,38 @@ export async function testExternalV2VEndpoint(endpointOverride?: string): Promis
   }
   const startedAt = Date.now();
   try {
+    // Also probe ComfyUI /system_stats on origin to report local GPU & VRAM automatically
+    const statsRes = await fetch(`${safeUrl.origin}/system_stats`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(6000),
+    }).catch(() => null);
+    if (statsRes?.ok) {
+      const statsJson = (await statsRes.json().catch(() => null)) as any;
+      if (statsJson?.devices || statsJson?.system) {
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        const firstDev = Array.isArray(statsJson.devices) ? statsJson.devices[0] : undefined;
+        const vramGb = firstDev?.vram_total
+          ? `${(Number(firstDev.vram_total) / (1024 * 1024 * 1024)).toFixed(1)} GB VRAM`
+          : '';
+        const gpuSummary = firstDev?.name ? `${firstDev.name}${vramGb ? ` · ${vramGb}` : ''}` : 'ComfyUI Ready';
+        return {
+          ok: true,
+          statusCode: statsRes.status,
+          latencyMs,
+          isComfyUi: true,
+          gpuSummary,
+          message: `Đã kết nối ComfyUI cục bộ (${gpuSummary}) trong ${latencyMs}ms — sẵn sàng chạy Wan2.2-Animate Local!`,
+        };
+      }
+    }
+
     const res = await fetch(safeUrl.toString(), {
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(12_000),
     });
     const latencyMs = Math.max(1, Date.now() - startedAt);
-    // Many POST-only V2V endpoints return 405 Method Not Allowed or 404 on GET, which still proves reachability
     const reachable = res.status < 500;
     return {
       ok: reachable,
@@ -234,6 +425,94 @@ export async function testExternalV2VEndpoint(endpointOverride?: string): Promis
       message: `Không kết nối được tới ${safeUrl.origin}: ${String(err?.message || err).slice(0, 160)}`,
     };
   }
+}
+
+export function buildComfyUiWanAnimateWorkflowTemplate(): Record<string, any> {
+  return {
+    _comment:
+      'GaConPro V1.0 — ComfyUI Local API Workflow template cho Wan2.2-Animate-14B (yêu cầu ComfyUI + ComfyUI-WanVideoWrapper + VideoHelperSuite + GPU RTX >= 12GB VRAM)',
+    '1': {
+      class_type: 'VHS_LoadVideo',
+      inputs: {
+        video: 'source_segment.mp4',
+        force_rate: 24,
+        frame_load_cap: 120,
+        skip_first_frames: 0,
+        select_every_nth: 1,
+      },
+    },
+    '2': {
+      class_type: 'LoadImage',
+      inputs: {
+        image: 'replaced_character_keyframe.png',
+      },
+    },
+    '3': {
+      class_type: 'WanVideoModelLoader',
+      inputs: {
+        model: 'Wan2_2-Animate-14B-fp8_e4m3fn_scaled_KJ.safetensors',
+        base_precision: 'bf16',
+        quantization: 'fp8_e4m3fn',
+        load_device: 'offload_device',
+        attention_mode: 'sdpa',
+      },
+    },
+    '4': {
+      class_type: 'WanVideoAnimateEmbeds',
+      inputs: {
+        width: 832,
+        height: 480,
+        num_frames: 81,
+        force_offload: true,
+        frame_window_size: 77,
+        colormatch: 'mkl',
+        pose_strength: 1.0,
+        face_strength: 1.0,
+        ref_images: ['2', 0],
+        pose_images: ['1', 0],
+        bg_images: ['1', 0],
+      },
+    },
+    '5': {
+      class_type: 'WanVideoSampler',
+      inputs: {
+        model: ['3', 0],
+        image_embeds: ['4', 0],
+        steps: 6,
+        cfg: 1.0,
+        shift: 5.0,
+        seed: 42,
+        scheduler: 'dpm++_sde',
+        riflex_freq_index: 0,
+      },
+    },
+    '6': {
+      class_type: 'WanVideoDecode',
+      inputs: {
+        vae: ['7', 0],
+        samples: ['5', 0],
+        enable_vae_tiling: true,
+      },
+    },
+    '7': {
+      class_type: 'WanVideoVAELoader',
+      inputs: {
+        model_name: 'wan_2.1_vae.safetensors',
+        precision: 'bf16',
+      },
+    },
+    '8': {
+      class_type: 'VHS_VideoCombine',
+      inputs: {
+        frame_rate: 24,
+        loop_count: 0,
+        filename_prefix: 'gaconpro_wan_animate',
+        format: 'video/h264-mp4',
+        save_output: true,
+        images: ['6', 0],
+      },
+    },
+  };
 }
 
 // =========================================================================

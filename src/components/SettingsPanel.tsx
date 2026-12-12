@@ -27,6 +27,8 @@ import {
   PackagePlus,
   Plug,
   Save,
+  Download,
+  X,
 } from 'lucide-react';
 import {
   AiProviderId,
@@ -115,6 +117,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [motionCaps, setMotionCaps] = useState<MotionTransferCapabilities | null>(null);
   const [motionConfig, setMotionConfig] = useState<MotionTransferConfigPublic | null>(null);
   const [cvInstallState, setCvInstallState] = useState<MotionCvInstallState | null>(null);
+  const [hfSpaceDraft, setHfSpaceDraft] = useState('alexnasa/Wan2.2-Animate-ZEROGPU');
+  const [hfResolutionDraft, setHfResolutionDraft] = useState<'Low Res' | 'High Res'>('Low Res');
+  const [hfTokensInput, setHfTokensInput] = useState('');
+  const [testingMotionHf, setTestingMotionHf] = useState(false);
   const [extPresetDraft, setExtPresetDraft] = useState<ExternalV2VPresetId>('comfyui_local');
   const [extUrlDraft, setExtUrlDraft] = useState('');
   const [extApiKeyDraft, setExtApiKeyDraft] = useState('');
@@ -214,6 +220,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         const d = (await cfgR.json()) as { config?: MotionTransferConfigPublic };
         if (d.config) {
           setMotionConfig(d.config);
+          if (d.config.huggingFace) {
+            setHfSpaceDraft(d.config.huggingFace.spaceId || 'alexnasa/Wan2.2-Animate-ZEROGPU');
+            setHfResolutionDraft(d.config.huggingFace.resolutionChoice || 'Low Res');
+          }
           setExtPresetDraft(d.config.externalV2V.preset);
           setExtUrlDraft(d.config.externalV2V.endpointUrl);
         }
@@ -273,15 +283,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     }
   };
 
-  const handleSaveMotionConfig = async () => {
+  const handleSaveMotionConfig = async (opts?: {
+    clearHfTokens?: boolean;
+    removeHfTokenIndex?: number;
+  }) => {
     setSavingMotionCfg(true);
     setMotionCfgError('');
     setMotionCfgNotice('');
     try {
+      const parsedTokens = hfTokensInput
+        .split(/[\r\n,;]+/)
+        .map((t) => t.trim())
+        .filter(Boolean);
       const res = await fetch('/api/studio/motion-transfer/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          hfSpaceId: hfSpaceDraft.trim() || 'alexnasa/Wan2.2-Animate-ZEROGPU',
+          hfResolutionChoice: hfResolutionDraft,
+          hfTokensAdd: parsedTokens.length > 0 ? parsedTokens : undefined,
+          clearHfTokens: Boolean(opts?.clearHfTokens),
+          removeHfTokenIndex: typeof opts?.removeHfTokenIndex === 'number' ? opts.removeHfTokenIndex : undefined,
           externalPreset: extPresetDraft,
           externalEndpointUrl: extUrlDraft.trim(),
           externalApiKey: extApiKeyDraft.trim() || undefined,
@@ -293,14 +315,37 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
       setMotionConfig(data.config);
+      setHfTokensInput('');
       setExtApiKeyDraft('');
       setDashscopeDraft('');
-      setMotionCfgNotice('Đã lưu cấu hình External V2V & DashScope trên máy chủ.');
+      setMotionCfgNotice('Đã lưu cấu hình Motion Transfer (HF ZeroGPU · ComfyUI · V2V) trên máy chủ.');
       void fetchMotionSetupState();
     } catch (err: any) {
       setMotionCfgError(formatFriendlyFetchError(err, 'Không lưu được cấu hình V2V.'));
     } finally {
       setSavingMotionCfg(false);
+    }
+  };
+
+  const handleTestMotionHf = async () => {
+    setTestingMotionHf(true);
+    setMotionCfgError('');
+    setMotionCfgNotice('');
+    try {
+      const res = await fetch('/api/studio/motion-transfer/config/test-hf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spaceId: hfSpaceDraft.trim() || undefined }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.message || `HTTP ${res.status}`);
+      }
+      setMotionCfgNotice(data.message || 'HuggingFace ZeroGPU Space sẵn sàng!');
+    } catch (err: any) {
+      setMotionCfgError(formatFriendlyFetchError(err, 'Không kiểm tra được HuggingFace ZeroGPU Space.'));
+    } finally {
+      setTestingMotionHf(false);
     }
   };
 
@@ -318,9 +363,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       if (!res.ok || !data?.ok) {
         throw new Error(data?.message || `HTTP ${res.status}`);
       }
-      setMotionCfgNotice(data.message || 'Kết nối External V2V API thành công!');
+      setMotionCfgNotice(data.message || 'Kết nối External V2V / ComfyUI thành công!');
     } catch (err: any) {
-      setMotionCfgError(formatFriendlyFetchError(err, 'Không kết nối được tới External V2V API.'));
+      setMotionCfgError(formatFriendlyFetchError(err, 'Không kết nối được tới External V2V / ComfyUI.'));
     } finally {
       setTestingMotionExt(false);
     }
@@ -1899,25 +1944,96 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               )}
             </div>
 
-            {/* Card 6: External Native V2V & DashScope API Config */}
-            <div className="sm:col-span-2 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-cyan-500/35 p-3.5 space-y-2.5">
+            {/* Card 6: Free Wan2.2 ZeroGPU, ComfyUI Local GPU & External V2V Config */}
+            <div className="sm:col-span-2 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-cyan-500/35 p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-900 dark:text-white">
                 <span className="inline-flex items-center gap-1.5">
                   <Plug className="w-3.5 h-3.5 text-cyan-500" />
-                  <span>External Native V2V API &amp; Alibaba DashScope Key</span>
+                  <span>Motion Transfer V2V (Wan2.2 ZeroGPU · ComfyUI Local · External API)</span>
                 </span>
-                <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                  ComfyUI Local / Kling / Runway / Fal.ai / Wan Animate
-                </span>
+                <a
+                  href="/api/studio/motion-transfer/config/comfyui-workflow.json"
+                  download="wan2.2-animate-comfyui-workflow.json"
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Tải Workflow ComfyUI (.json)</span>
+                </a>
               </div>
+
+              {/* HF ZeroGPU Settings */}
+              <div className="p-2.5 rounded-lg bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                    1. HuggingFace ZeroGPU Space (Wan2.2-Animate Miễn phí)
+                  </span>
+                  {motionConfig?.huggingFace?.tokenCount ? (
+                    <span className="font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
+                      {motionConfig.huggingFace.tokenCount} HF Token
+                    </span>
+                  ) : null}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={hfSpaceDraft}
+                    onChange={(e) => setHfSpaceDraft(e.target.value)}
+                    placeholder="alexnasa/Wan2.2-Animate-ZEROGPU"
+                    className="sm:col-span-2 h-8 px-2.5 text-xs font-mono bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white"
+                  />
+                  <select
+                    value={hfResolutionDraft}
+                    onChange={(e) => setHfResolutionDraft(e.target.value as 'Low Res' | 'High Res')}
+                    aria-label="Độ phân giải ZeroGPU"
+                    className="h-8 px-2 text-xs bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white"
+                  >
+                    <option value="Low Res">Low Res (Nhanh)</option>
+                    <option value="High Res">High Res</option>
+                  </select>
+                </div>
+                <textarea
+                  rows={2}
+                  value={hfTokensInput}
+                  onChange={(e) => setHfTokensInput(e.target.value)}
+                  placeholder="Dán 1 hoặc nhiều HF_TOKEN miễn phí (hf_..., mỗi dòng 1 token để tự xoay vòng)..."
+                  className="w-full p-2 text-xs font-mono bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white"
+                />
+                {motionConfig?.huggingFace?.maskedTokens && motionConfig.huggingFace.maskedTokens.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {motionConfig.huggingFace.maskedTokens.map((tk, idx) => (
+                      <span
+                        key={`${tk}_${idx}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 font-mono text-[10px]"
+                      >
+                        <span>#{idx + 1} {tk}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveMotionConfig({ removeHfTokenIndex: idx })}
+                          className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* ComfyUI Local / External Webhook / DashScope */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <select
                   value={extPresetDraft}
-                  onChange={(e) => setExtPresetDraft(e.target.value as ExternalV2VPresetId)}
+                  onChange={(e) => {
+                    const nextId = e.target.value as ExternalV2VPresetId;
+                    setExtPresetDraft(nextId);
+                    if (nextId === 'comfyui_local' && !extUrlDraft.trim()) {
+                      setExtUrlDraft('http://127.0.0.1:8188');
+                    }
+                  }}
                   aria-label="Chọn dịch vụ V2V ngoài"
                   className="h-8 px-2 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white"
                 >
-                  <option value="comfyui_local">ComfyUI Local (http://127.0.0.1:8188/v2v)</option>
+                  <option value="comfyui_local">ComfyUI Local (http://127.0.0.1:8188 · RTX 12GB+)</option>
                   <option value="fal_wan_v2v">Fal.ai Wan / ControlNet V2V</option>
                   <option value="kling_motion">Kling Motion Control Webhook</option>
                   <option value="runway_gen4">Runway Gen-3 / Gen-4 Video-to-Video</option>
@@ -1927,7 +2043,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   type="url"
                   value={extUrlDraft}
                   onChange={(e) => setExtUrlDraft(e.target.value)}
-                  placeholder="URL Endpoint External V2V (VD: http://127.0.0.1:8188/v2v)"
+                  placeholder="http://127.0.0.1:8188 hoặc URL External V2V"
                   className="h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white"
                 />
                 <input
@@ -1937,7 +2053,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   placeholder={
                     motionConfig?.externalV2V.hasApiKey
                       ? `External Key đã lưu: ${motionConfig.externalV2V.maskedApiKey}`
-                      : 'API Key / Bearer Token cho External V2V...'
+                      : 'API Key External V2V (ComfyUI local để trống)...'
                   }
                   className="h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white"
                 />
@@ -1948,7 +2064,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   placeholder={
                     motionConfig?.dashscope.hasKey
                       ? `DASHSCOPE_API_KEY: ${motionConfig.dashscope.maskedKey}`
-                      : 'Dán Alibaba DASHSCOPE_API_KEY (sk-...) nếu dùng Wan Animate...'
+                      : 'Alibaba DASHSCOPE_API_KEY (sk-..., tùy chọn trả phí)...'
                   }
                   className="h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 rounded-lg text-slate-900 dark:text-white"
                 />
@@ -1961,7 +2077,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg cursor-pointer disabled:opacity-50"
                 >
                   {savingMotionCfg ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
-                  <span>Lưu cấu hình V2V &amp; Key</span>
+                  <span>Lưu cấu hình V2V &amp; HF</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={testingMotionHf}
+                  onClick={() => void handleTestMotionHf()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 rounded-lg cursor-pointer disabled:opacity-45"
+                >
+                  {testingMotionHf ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plug className="w-3 h-3" />}
+                  <span>Test HuggingFace Space</span>
                 </button>
                 <button
                   type="button"
@@ -1970,7 +2095,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 rounded-lg cursor-pointer disabled:opacity-45"
                 >
                   {testingMotionExt ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plug className="w-3 h-3" />}
-                  <span>Kiểm tra kết nối</span>
+                  <span>Test ComfyUI / External</span>
                 </button>
               </div>
               {motionCfgNotice && <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{motionCfgNotice}</p>}

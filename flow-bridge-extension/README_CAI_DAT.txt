@@ -3,7 +3,7 @@ HƯỚNG DẪN CÀI ĐẶT GOOGLE FLOW AUTO-BRIDGE v2.2.3 (CHROME EXTENSION)
 
 Gói Extension này đã tự động cấu hình sẵn:
 - App URL: http://127.0.0.1:3000
-- Bridge Token: fb_5d76e18e46072b4b04507380b6354269da3c99b0
+- Bridge Token: fb_2e689ac02c3873a55fdf3de5b6a364fa016dc1b4
 
 ĐIỂM NÂNG CẤP NỔI BẬT BẢN v2.2.3:
 - Chế độ CHẠY NGẦM KHÔNG NHẢY TAB (mặc định BẬT): giữ nguyên tab bạn đang làm việc, không bao giờ tự chuyển sang tab Flow và chống Chrome ngủ nền tab Flow.
