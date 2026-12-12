@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.74",
+    "version": "1.0.75",
     "date": "12/12/2026",
-    "title": "feat(motion-transfer): add AI background plate generation and lock consistency",
+    "title": "feat(navigation): add Video to Video tab and MotionTransferPanel",
     "changes": [
-      "feat(motion-transfer): add AI background plate generation and lock consistency"
+      "feat(navigation): add Video to Video tab and MotionTransferPanel"
     ]
   },
   {
