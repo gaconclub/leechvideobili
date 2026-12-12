@@ -89,6 +89,132 @@ const bridgeStats = {
 };
 const bridgeLogs: FlowBridgeLogEntry[] = [];
 
+export const MOTION_FLOW_DIRECT_SESSION_ID = 'MOTION_TRANSFER_DIRECT';
+
+interface PendingDirectFlowJob {
+  job: FlowBridgeClaimedJob;
+  claimed: boolean;
+  claimedAt?: number;
+  createdAt: number;
+  resolve: (buf: Buffer) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+const directFlowQueue = new Map<string, PendingDirectFlowJob>();
+
+export function countPendingDirectFlowJobs(): number {
+  let c = 0;
+  for (const item of directFlowQueue.values()) {
+    if (!item.claimed) c += 1;
+  }
+  return c;
+}
+
+export function enqueueDirectFlowVideoJob(params: {
+  prompt: string;
+  durationSec: number;
+  aspectRatio: '9:16' | '16:9' | '1:1';
+  sceneIndex: number;
+  referenceImages: FlowBridgeClaimedJob['referenceImages'];
+}): Promise<Buffer> {
+  if (!isFlowBridgeOnline()) {
+    throw new Error(
+      'Chrome Extension Google Flow Auto-Bridge chưa kết nối. Hãy mở trình duyệt Chrome với tab flow.google / labs.google và bật Extension.'
+    );
+  }
+  if (!flowTabReady) {
+    throw new Error(
+      'Extension đã kết nối nhưng chưa thấy tab Google Flow (flow.google / labs.google). Hãy mở 1 tab Google Flow rồi thử lại.'
+    );
+  }
+  const taskCode = `MT-VID-${params.sceneIndex}-${Date.now().toString(36)}`;
+  const jobId = `fbj_mt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const clampedDur = Math.max(4, Math.min(8, Math.round(params.durationSec || 5)));
+
+  const job: FlowBridgeClaimedJob = {
+    jobId,
+    sessionId: MOTION_FLOW_DIRECT_SESSION_ID,
+    sessionTitle: 'Video Motion Transfer (Miễn phí qua Google Flow)',
+    taskCode,
+    kind: 'video',
+    sceneIndex: params.sceneIndex,
+    sceneTitle: `Motion Segment #${params.sceneIndex}`,
+    aspectRatio: params.aspectRatio,
+    durationSec: clampedDur,
+    prompt: params.prompt,
+    referenceImages: params.referenceImages.slice(0, 4),
+  };
+
+  return new Promise<Buffer>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      directFlowQueue.delete(taskCode);
+      if (activeLease && activeLease.sessionId === MOTION_FLOW_DIRECT_SESSION_ID && activeLease.taskCode === taskCode) {
+        activeLease = null;
+      }
+      reject(new Error(`Google Flow quá thời gian phản hồi cho đoạn #${params.sceneIndex} (8 phút).`));
+    }, 8 * 60_000);
+
+    directFlowQueue.set(taskCode, {
+      job,
+      claimed: false,
+      createdAt: Date.now(),
+      resolve,
+      reject,
+      timer,
+    });
+    pushBridgeLog('info', `Motion Transfer đã đưa đoạn #${params.sceneIndex} [${taskCode}] vào hàng chờ Google Flow.`, {
+      sessionId: MOTION_FLOW_DIRECT_SESSION_ID,
+      taskCode,
+    });
+  });
+}
+
+export function claimPendingDirectFlowJob(workerId?: string): FlowBridgeClaimedJob | null {
+  expireStaleLease();
+  if (activeLease) return null;
+  for (const entry of directFlowQueue.values()) {
+    if (entry.claimed) continue;
+    entry.claimed = true;
+    entry.claimedAt = Date.now();
+    activeLease = {
+      jobId: entry.job.jobId,
+      sessionId: MOTION_FLOW_DIRECT_SESSION_ID,
+      taskCode: entry.job.taskCode,
+      kind: 'video',
+      claimedAt: Date.now(),
+      expiresAt: Date.now() + JOB_LEASE_TTL_MS,
+      workerId: String(workerId || 'chrome-ext').slice(0, 64),
+    };
+    pushBridgeLog('info', `Google Flow Extension đã nhận tác vụ Motion Transfer [${entry.job.taskCode}].`, {
+      sessionId: MOTION_FLOW_DIRECT_SESSION_ID,
+      taskCode: entry.job.taskCode,
+    });
+    return entry.job;
+  }
+  return null;
+}
+
+export function resolveDirectFlowJob(taskCode: string, buffer: Buffer): boolean {
+  const entry = directFlowQueue.get(taskCode);
+  if (!entry) return false;
+  clearTimeout(entry.timer);
+  directFlowQueue.delete(taskCode);
+  markFlowBridgeJobDone('video', MOTION_FLOW_DIRECT_SESSION_ID, taskCode, buffer.byteLength);
+  entry.resolve(buffer);
+  return true;
+}
+
+export function rejectDirectFlowJob(taskCode: string, error: string): boolean {
+  const entry = directFlowQueue.get(taskCode);
+  if (!entry) return false;
+  clearTimeout(entry.timer);
+  directFlowQueue.delete(taskCode);
+  markFlowBridgeJobFailed(MOTION_FLOW_DIRECT_SESSION_ID, taskCode, error);
+  entry.reject(new Error(error || 'Google Flow gặp lỗi khi tạo đoạn video.'));
+  return true;
+}
+
 function ensureDir(dir: string): void {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
@@ -249,7 +375,7 @@ export function getFlowBridgeStatus(state?: CoordinationCenterState): FlowBridge
     activeTabUrl,
     flowTabReady: online ? flowTabReady : false,
     activeLease,
-    pendingJobsCount: state ? countPendingFlowJobs(state) : 0,
+    pendingJobsCount: (state ? countPendingFlowJobs(state) : 0) + countPendingDirectFlowJobs(),
     stats: { ...bridgeStats },
     recentLogs: bridgeLogs.slice(0, 20),
   };

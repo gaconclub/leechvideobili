@@ -26,7 +26,11 @@ import {
 } from './geminiPool';
 import { getMuse2ApiStatus } from './muse2api';
 import { getAlibabaModelStudioStatus } from './alibabaModelStudio';
-import { getExternalV2VRuntimeSettings } from './motionTransferConfig';
+import { getFlowBridgeStatus } from './flowBridge';
+import {
+  getExternalV2VRuntimeSettings,
+  getHuggingFaceRuntimeSettings,
+} from './motionTransferConfig';
 
 export const MOTION_MAPS_DIR = path.join(process.cwd(), 'data', 'motion_maps');
 
@@ -209,6 +213,9 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
   const hasGemini = hasAnyEnabledGeminiAccount();
   const hasAlibaba = Boolean(alibabaStatus?.configured);
   const hasMuse = Boolean(museStatus?.ready);
+  const hfSettings = getHuggingFaceRuntimeSettings();
+  const flowStatus = getFlowBridgeStatus();
+  const hasFlowReady = Boolean(flowStatus.connected && flowStatus.flowTabReady);
   const extSettings = getExternalV2VRuntimeSettings();
   const hasExternalV2V = Boolean(extSettings.endpointUrl.trim());
 
@@ -230,22 +237,22 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
       recommendation: 'Không bắt buộc; có thể bấm "Cài InsightFace" trong bảng Cài đặt CV nếu cần.',
     });
   }
-  if (!hasAlibaba) {
+  if (!hasFlowReady) {
     missingRequirements.push({
-      component: 'Alibaba DashScope API Key (DASHSCOPE_API_KEY) cho Wan Animate / I2V',
-      type: 'paid_v2v_api',
-      requiredFor: 'Điều khiển video-to-video trực tiếp qua Alibaba Wan 2.2 Animate / Wan I2V.',
+      component: 'Google Flow Chrome Extension (tùy chọn miễn phí credit hàng ngày)',
+      type: 'config',
+      requiredFor: 'Chạy adapter Google Flow (Veo) miễn phí qua tài khoản Chrome của bạn.',
       recommendation:
-        'Nhập trực tiếp DASHSCOPE_API_KEY ngay trong bảng "Cài đặt thư viện & API ngoài" bên trên.',
+        'Mở tab flow.google / labs.google và kết nối Chrome Extension Flow Bridge (cài đặt tại mục Điều Phối AI) nếu muốn dùng thêm nguồn Google Flow miễn phí.',
     });
   }
   if (!hasExternalV2V) {
     missingRequirements.push({
-      component: 'API Video-to-Video Native (ComfyUI Local / Kling Motion / Runway / Fal.ai)',
-      type: 'paid_v2v_api',
-      requiredFor: 'Nhận thẳng video gốc + skeleton video làm điều kiện pixel-to-pixel để giữ chuyển động tới ~95-99%.',
+      component: 'ComfyUI Cục bộ / Wan2.2-Animate Local (khi nâng cấp máy có GPU RTX >= 12GB VRAM)',
+      type: 'config',
+      requiredFor: 'Chạy Video-to-Video không giới hạn lượt và không cần đợi hàng chờ miễn phí trên máy cá nhân.',
       recommendation:
-        'Dán URL ComfyUI cục bộ (http://127.0.0.1:8188/...) hoặc webhook V2V + API Key ngay trong phần Cấu hình External V2V.',
+        'Hiện bạn có thể dùng luôn Wan2.2-Animate HuggingFace ZeroGPU (Miễn phí) mà không cần card GPU. Sau khi nâng cấp máy, cài ComfyUI (127.0.0.1:8188) + import Workflow JSON có sẵn.',
     });
   }
 
@@ -256,43 +263,68 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
     pythonPackages,
     adapters: [
       {
+        id: 'wan_hf_zerogpu',
+        label: '1. Wan2.2-Animate (HuggingFace ZeroGPU · MIỄN PHÍ · Video-to-Video thật)',
+        ready: true,
+        nativeVideoConditioning: true,
+        detail:
+          'Gửi trực tiếp clip gốc + ảnh nhân vật đã khóa tư thế lên Space Wan2.2-Animate ZeroGPU miễn phí qua Gradio API để thay người và giữ ~95–99% chuyển động gốc (xoay vòng HF_TOKEN miễn phí nếu có).',
+        estimatedCostNote:
+          hfSettings.tokens.length > 0
+            ? `Miễn phí 100% (${hfSettings.tokens.length} HF_TOKEN xoay vòng · ${hfSettings.spaceId})`
+            : `Miễn phí 100% (Chế độ công khai · ${hfSettings.spaceId})`,
+      },
+      {
+        id: 'google_flow',
+        label: '2. Google Flow Bridge · Veo (MIỄN PHÍ credit hàng ngày)',
+        ready: hasFlowReady,
+        nativeVideoConditioning: false,
+        detail:
+          'Đẩy từng phân đoạn kèm keyframe thay nhân vật sang Chrome Extension Google Flow đang mở sẵn trên máy để tận dụng credit Veo miễn phí mỗi ngày.',
+        estimatedCostNote: hasFlowReady
+          ? `Đã kết nối Extension (${flowStatus.extensionVersion || 'online'})`
+          : flowStatus.connected
+          ? 'Đã bật Extension — hãy mở tab flow.google / labs.google'
+          : 'Chưa bật Chrome Extension Flow Bridge',
+      },
+      {
         id: 'muse2api',
-        label: 'Muse2API (Mặc định · Keyframe Pose-Lock + Motion Timing)',
+        label: '3. Muse2API (MIỄN PHÍ qua tài khoản Muse · Pose Keyframe + Retiming)',
         ready: hasMuse,
         nativeVideoConditioning: false,
         detail:
           'Sinh keyframe mở đầu đã thay mặt/trang phục khớp 1:1 với tư thế gốc, nối frame liên tục qua Muse2API rồi khóa lại tốc độ/thời lượng theo Motion Map.',
-        estimatedCostNote: hasMuse ? 'Dùng tài khoản Muse sẵn có' : 'Chưa sẵn sàng — kiểm tra kết nối Muse2API',
-      },
-      {
-        id: 'alibaba_wan_animate',
-        label: 'Alibaba Wan Animate / Wan I2V (DashScope)',
-        ready: hasAlibaba,
-        nativeVideoConditioning: true,
-        detail:
-          'Ưu tiên Wan Animate Character Swap / Wan I2V với khung hình khóa tư thế + mô tả chuyển động chuẩn xác.',
-        estimatedCostNote: hasAlibaba
-          ? `Sẵn sàng (${alibabaStatus?.keySource === 'ui_saved' ? 'Key lưu trên App' : 'ENV Key'})`
-          : 'Thiếu DASHSCOPE_API_KEY',
-      },
-      {
-        id: 'gemini_veo',
-        label: 'Gemini + Veo Video Engine',
-        ready: hasGemini,
-        nativeVideoConditioning: false,
-        detail: 'Dựng keyframe thay nhân vật bằng Gemini Image + dựng video bằng Veo từ khung hình khóa tư thế.',
-        estimatedCostNote: hasGemini ? 'Dùng Gemini Pool hiện tại' : 'Thiếu Gemini API Key',
+        estimatedCostNote: hasMuse ? 'Miễn phí · Dùng tài khoản Muse sẵn có' : 'Chưa sẵn sàng — kiểm tra kết nối Muse2API',
       },
       {
         id: 'external_v2v',
-        label: 'External V2V Webhook / ComfyUI / Kling / Runway',
+        label: '4. ComfyUI Local GPU (Wan2.2-Animate) / External V2V Webhook',
         ready: hasExternalV2V,
         nativeVideoConditioning: true,
         detail:
-          'Gửi trực tiếp clip gốc + control pose video + ảnh nhân vật + Motion Map JSON tới endpoint Video-to-Video chuyên dụng bên ngoài.',
+          'Kết nối thẳng ComfyUI cục bộ (http://127.0.0.1:8188) chạy Wan2.2-Animate không giới hạn khi máy có GPU RTX >= 12GB VRAM, hoặc webhook V2V ngoài.',
         estimatedCostNote: hasExternalV2V
           ? `Đã lưu: ${extSettings.endpointUrl}`
-          : 'Chưa lưu URL External V2V',
+          : 'Tùy chọn nâng cấp GPU tại nhà hoặc webhook riêng',
+      },
+      {
+        id: 'alibaba_wan_animate',
+        label: 'Alibaba Wan Animate / Wan I2V (DashScope API — Trả phí)',
+        ready: hasAlibaba,
+        nativeVideoConditioning: true,
+        detail:
+          'Ưu tiên Wan Animate Character Swap / Wan I2V qua tài khoản Alibaba DashScope.',
+        estimatedCostNote: hasAlibaba
+          ? `Sẵn sàng (${alibabaStatus?.keySource === 'ui_saved' ? 'Key lưu trên App' : 'ENV Key'})`
+          : 'Tùy chọn · Cần DASHSCOPE_API_KEY trả phí',
+      },
+      {
+        id: 'gemini_veo',
+        label: 'Gemini + Veo Video API (Google Cloud Billing)',
+        ready: hasGemini,
+        nativeVideoConditioning: false,
+        detail: 'Dựng keyframe thay nhân vật bằng Gemini Image + dựng video bằng Veo API.',
+        estimatedCostNote: hasGemini ? 'Dùng Gemini Pool hiện tại' : 'Tùy chọn · Cần Gemini API trả phí Veo',
       },
     ],
     missingRequirements,

@@ -26,10 +26,12 @@ import {
   UserCheck,
   Video,
   Wrench,
+  X,
 } from 'lucide-react';
 import type {
   CharacterReplacementConfig,
   ExternalV2VPresetId,
+  FlowBridgeStatusSnapshot,
   MotionCvInstallState,
   MotionMapDocument,
   MotionPreservationTier,
@@ -48,6 +50,17 @@ import {
   uploadMediaFileToStudio,
 } from './studioConfig';
 
+const HF_ZEROGPU_SPACE_PRESETS = [
+  {
+    id: 'alexnasa/Wan2.2-Animate-ZEROGPU',
+    label: 'alexnasa/Wan2.2-Animate-ZEROGPU (Khuyên dùng · Character Swap)',
+  },
+  {
+    id: 'IA7Cast/Wan2.2-Animate',
+    label: 'IA7Cast/Wan2.2-Animate (ZeroGPU dự phòng)',
+  },
+];
+
 const EXTERNAL_V2V_PRESETS: {
   id: ExternalV2VPresetId;
   label: string;
@@ -56,8 +69,8 @@ const EXTERNAL_V2V_PRESETS: {
 }[] = [
   {
     id: 'comfyui_local',
-    label: 'ComfyUI Cục bộ (127.0.0.1:8188)',
-    sampleUrl: 'http://127.0.0.1:8188/v2v',
+    label: 'ComfyUI Cục bộ (127.0.0.1:8188 · Wan2.2-Animate)',
+    sampleUrl: 'http://127.0.0.1:8188',
     authHeader: 'Authorization',
   },
   {
@@ -135,8 +148,15 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
 
   const [capabilities, setCapabilities] = useState<MotionTransferCapabilities | null>(null);
   const [showTechDetails, setShowTechDetails] = useState(true);
+  const [configSubTab, setConfigSubTab] = useState<'hf_zerogpu' | 'google_flow' | 'comfyui_external'>('hf_zerogpu');
   const [motionConfig, setMotionConfig] = useState<MotionTransferConfigPublic | null>(null);
+  const [flowBridgeStatus, setFlowBridgeStatus] = useState<FlowBridgeStatusSnapshot | null>(null);
   const [cvInstallState, setCvInstallState] = useState<MotionCvInstallState | null>(null);
+
+  const [hfSpaceDraft, setHfSpaceDraft] = useState('alexnasa/Wan2.2-Animate-ZEROGPU');
+  const [hfResolutionDraft, setHfResolutionDraft] = useState<'Low Res' | 'High Res'>('Low Res');
+  const [hfTokensInput, setHfTokensInput] = useState('');
+  const [testingHf, setTestingHf] = useState(false);
 
   const [extPresetDraft, setExtPresetDraft] = useState<ExternalV2VPresetId>('comfyui_local');
   const [extUrlDraft, setExtUrlDraft] = useState('');
@@ -162,7 +182,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
 
   const [replacements, setReplacements] = useState<CharacterReplacementConfig[]>([]);
   const [preservationTier, setPreservationTier] = useState<MotionPreservationTier>(99);
-  const [adapterId, setAdapterId] = useState<MotionTransferAdapterId>('muse2api');
+  const [adapterId, setAdapterId] = useState<MotionTransferAdapterId>('wan_hf_zerogpu');
   const [customExternalEndpoint, setCustomExternalEndpoint] = useState('');
   const [keepSourceAudio, setKeepSourceAudio] = useState(true);
 
@@ -179,9 +199,10 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
 
   const fetchCapabilitiesAndMaps = async () => {
     try {
-      const [capRes, cfgRes, cvRes, mapsRes, jobsRes] = await Promise.all([
+      const [capRes, cfgRes, flowRes, cvRes, mapsRes, jobsRes] = await Promise.all([
         fetch('/api/studio/motion-transfer/capabilities'),
         fetch('/api/studio/motion-transfer/config'),
+        fetch('/api/flow-bridge/status'),
         fetch('/api/studio/motion-transfer/install-cv/status'),
         fetch('/api/studio/motion-transfer/maps'),
         fetch('/api/studio/motion-transfer/jobs'),
@@ -194,6 +215,10 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         const cfgData = await parseJsonSafe<{ config?: MotionTransferConfigPublic }>(cfgRes);
         if (cfgData?.config) {
           setMotionConfig(cfgData.config);
+          if (cfgData.config.huggingFace) {
+            setHfSpaceDraft(cfgData.config.huggingFace.spaceId || 'alexnasa/Wan2.2-Animate-ZEROGPU');
+            setHfResolutionDraft(cfgData.config.huggingFace.resolutionChoice || 'Low Res');
+          }
           setExtPresetDraft(cfgData.config.externalV2V.preset);
           setExtUrlDraft(cfgData.config.externalV2V.endpointUrl);
           setExtHeaderDraft(cfgData.config.externalV2V.authHeaderName || 'Authorization');
@@ -201,6 +226,10 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
             setCustomExternalEndpoint(cfgData.config.externalV2V.endpointUrl);
           }
         }
+      }
+      if (flowRes.ok) {
+        const flowData = await parseJsonSafe<FlowBridgeStatusSnapshot>(flowRes);
+        if (flowData) setFlowBridgeStatus(flowData);
       }
       if (cvRes.ok) {
         const cvData = await parseJsonSafe<{ state?: MotionCvInstallState }>(cvRes);
@@ -266,18 +295,29 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
     }
   };
 
-  const handleSaveExternalAndDashscopeConfig = async (opts?: {
+  const handleSaveMotionSetupConfig = async (opts?: {
     clearExternalApiKey?: boolean;
     clearDashscopeApiKey?: boolean;
+    clearHfTokens?: boolean;
+    removeHfTokenIndex?: number;
   }) => {
     setSavingConfig(true);
     setConfigError('');
     setConfigNotice('');
     try {
+      const parsedTokens = hfTokensInput
+        .split(/[\r\n,;]+/)
+        .map((t) => t.trim())
+        .filter(Boolean);
       const res = await fetch('/api/studio/motion-transfer/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          hfSpaceId: hfSpaceDraft.trim() || 'alexnasa/Wan2.2-Animate-ZEROGPU',
+          hfResolutionChoice: hfResolutionDraft,
+          hfTokensAdd: parsedTokens.length > 0 ? parsedTokens : undefined,
+          clearHfTokens: Boolean(opts?.clearHfTokens),
+          removeHfTokenIndex: typeof opts?.removeHfTokenIndex === 'number' ? opts.removeHfTokenIndex : undefined,
           externalPreset: extPresetDraft,
           externalEndpointUrl: extUrlDraft.trim(),
           externalAuthHeaderName: extHeaderDraft.trim() || 'Authorization',
@@ -292,17 +332,43 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
       setMotionConfig(data.config);
+      setHfTokensInput('');
       setExtApiKeyDraft('');
       setDashscopeKeyDraft('');
       if (data.config.externalV2V.endpointUrl) {
         setCustomExternalEndpoint(data.config.externalV2V.endpointUrl);
       }
-      setConfigNotice('Đã lưu cấu hình API & Key trên máy chủ (mã hóa hiển thị).');
+      setConfigNotice('Đã lưu cấu hình Motion Transfer trên máy chủ (token hiển thị ẩn).');
       void fetchCapabilitiesAndMaps();
     } catch (err: any) {
-      setConfigError(String(err?.message || 'Không lưu được cấu hình API.'));
+      setConfigError(String(err?.message || 'Không lưu được cấu hình.'));
     } finally {
       setSavingConfig(false);
+    }
+  };
+
+  const handleTestHfSpace = async (saveBeforeTest = true) => {
+    setTestingHf(true);
+    setConfigError('');
+    setConfigNotice('');
+    try {
+      if (saveBeforeTest) {
+        await handleSaveMotionSetupConfig();
+      }
+      const res = await fetch('/api/studio/motion-transfer/config/test-hf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spaceId: hfSpaceDraft.trim() || undefined }),
+      });
+      const data = await parseJsonSafe<{ ok?: boolean; message?: string; spaceId?: string }>(res);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.message || `HTTP ${res.status}`);
+      }
+      setConfigNotice(data.message || 'HuggingFace ZeroGPU Space sẵn sàng!');
+    } catch (err: any) {
+      setConfigError(String(err?.message || 'Không kiểm tra được HuggingFace ZeroGPU Space.'));
+    } finally {
+      setTestingHf(false);
     }
   };
 
@@ -320,9 +386,9 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
       if (!res.ok || !data?.ok) {
         throw new Error(data?.message || `HTTP ${res.status}`);
       }
-      setConfigNotice(data.message || 'Kết nối tới External V2V API thành công!');
+      setConfigNotice(data.message || 'Kết nối tới External V2V / ComfyUI thành công!');
     } catch (err: any) {
-      setConfigError(String(err?.message || 'Không kết nối được tới External V2V API.'));
+      setConfigError(String(err?.message || 'Không kết nối được tới External V2V / ComfyUI.'));
     } finally {
       setTestingExternal(false);
     }
@@ -638,6 +704,49 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] tabular-nums">
           <div
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+              motionConfig?.huggingFace?.spaceId
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            <span>
+              #1 Wan2.2 ZeroGPU (HF Free):{' '}
+              {motionConfig?.huggingFace?.tokenCount
+                ? `${motionConfig.huggingFace.tokenCount} HF Token`
+                : 'Công cộng miễn phí'}
+            </span>
+          </div>
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+              flowBridgeStatus?.connected && flowBridgeStatus?.flowTabReady
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <span>
+              #2 Google Flow Bridge:{' '}
+              {flowBridgeStatus?.connected
+                ? flowBridgeStatus.flowTabReady
+                  ? 'Tab Flow sẵn sàng'
+                  : 'Cần mở tab flow.google'
+                : 'Chưa bật Extension'}
+            </span>
+          </div>
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+              motionConfig?.externalV2V.endpointUrl
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <span>
+              #3 ComfyUI / V2V:{' '}
+              {motionConfig?.externalV2V.endpointUrl ? 'Đã lưu URL' : 'Chờ nâng cấp GPU'}
+            </span>
+          </div>
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
               capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
                 : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
@@ -650,35 +759,8 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
             )}
             <span>
               OpenCV + MediaPipe:{' '}
-              {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe ? 'Đã cài trên máy' : 'Chưa cài'}
+              {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe ? 'Đã cài' : 'Chưa cài'}
             </span>
-          </div>
-          <div
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
-              capabilities?.pythonPackages.insightface
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            <span>InsightFace: {capabilities?.pythonPackages.insightface ? 'Đã cài' : 'Tùy chọn (chưa cài)'}</span>
-          </div>
-          <div
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
-              motionConfig?.dashscope.hasKey
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            <span>Alibaba DashScope: {motionConfig?.dashscope.hasKey ? motionConfig.dashscope.maskedKey : 'Chưa có key'}</span>
-          </div>
-          <div
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
-              motionConfig?.externalV2V.endpointUrl
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            <span>External V2V API: {motionConfig?.externalV2V.endpointUrl ? 'Đã lưu URL' : 'Chưa kết nối'}</span>
           </div>
         </div>
 
@@ -686,11 +768,11 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
           <div className="pt-3 border-t border-slate-200/80 dark:border-slate-400/15 space-y-3 text-xs">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
               {/* Column A: One-Click Local Python CV Packages Installer */}
-              <div className="lg:col-span-5 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
+              <div className="lg:col-span-4 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
                     <Cpu className="w-4 h-4 text-cyan-600 dark:text-cyan-300" />
-                    <span>1. Cài thư viện CV trên máy (.venv-vieneu)</span>
+                    <span>1. Cài CV trên máy (.venv-vieneu)</span>
                   </div>
                   <button
                     type="button"
@@ -704,10 +786,10 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
 
                 <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                   {[
-                    { name: 'opencv-python (cv2)', ok: Boolean(capabilities?.pythonPackages.cv2) },
-                    { name: 'mediapipe (Pose 33đ)', ok: Boolean(capabilities?.pythonPackages.mediapipe) },
+                    { name: 'opencv-python', ok: Boolean(capabilities?.pythonPackages.cv2) },
+                    { name: 'mediapipe Pose', ok: Boolean(capabilities?.pythonPackages.mediapipe) },
                     { name: 'numpy', ok: Boolean(capabilities?.pythonPackages.numpy) },
-                    { name: 'insightface (Face ID)', ok: Boolean(capabilities?.pythonPackages.insightface) },
+                    { name: 'insightface', ok: Boolean(capabilities?.pythonPackages.insightface) },
                   ].map((pkg) => (
                     <div
                       key={pkg.name}
@@ -719,18 +801,18 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                           pkg.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
                         }`}
                       >
-                        {pkg.ok ? 'Đã cài' : 'Thiếu'}
+                        {pkg.ok ? 'Có' : 'Thiếu'}
                       </span>
                     </div>
                   ))}
                 </div>
 
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
                     disabled={Boolean(cvInstallState?.running)}
                     onClick={() => void handleStartCvInstall('core_cv')}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-500 hover:brightness-110 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-500 hover:brightness-110 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
                   >
                     {cvInstallState?.running && cvInstallState.bundle === 'core_cv' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -739,7 +821,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                     )}
                     <span>
                       {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe
-                        ? 'Cài lại OpenCV + MediaPipe'
+                        ? 'Cài lại CV'
                         : 'Cài OpenCV + MediaPipe'}
                     </span>
                   </button>
@@ -748,14 +830,14 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                     type="button"
                     disabled={Boolean(cvInstallState?.running)}
                     onClick={() => void handleStartCvInstall('face_id')}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-slate-200/80 dark:bg-white/10 hover:bg-indigo-500/20 disabled:opacity-50 text-slate-800 dark:text-slate-100 text-[11px] font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-slate-200/80 dark:bg-white/10 hover:bg-indigo-500/20 disabled:opacity-50 text-slate-800 dark:text-slate-100 text-[11px] font-semibold cursor-pointer"
                   >
                     {cvInstallState?.running && cvInstallState.bundle === 'face_id' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <PackagePlus className="w-3.5 h-3.5" />
                     )}
-                    <span>Cài InsightFace (Face ID)</span>
+                    <span>Cài InsightFace</span>
                   </button>
                 </div>
 
@@ -786,12 +868,12 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                 )}
               </div>
 
-              {/* Column B: External Native V2V API & DashScope Key */}
-              <div className="lg:col-span-7 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
+              {/* Column B: 3 Free Motion Transfer Paths Configuration Tabs */}
+              <div className="lg:col-span-8 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
                     <Plug className="w-4 h-4 text-indigo-600 dark:text-indigo-300" />
-                    <span>2. Kết nối API Video-to-Video ngoài &amp; DashScope Key</span>
+                    <span>2. 3 Phương án Tạo Video Chuyển Động Miễn Phí &amp; Nâng cấp GPU</span>
                   </div>
                   <button
                     type="button"
@@ -802,144 +884,401 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                      Dịch vụ Video-to-Video (Preset)
-                    </span>
-                    <select
-                      value={extPresetDraft}
-                      onChange={(e) => {
-                        const nextId = e.target.value as ExternalV2VPresetId;
-                        setExtPresetDraft(nextId);
-                        const meta = EXTERNAL_V2V_PRESETS.find((p) => p.id === nextId);
-                        if (meta?.sampleUrl) setExtUrlDraft(meta.sampleUrl);
-                        if (meta?.authHeader) setExtHeaderDraft(meta.authHeader);
-                      }}
-                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                {/* Crisp Sub-Tab Switcher for the 3 Approaches */}
+                <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20">
+                  {[
+                    { id: 'hf_zerogpu' as const, label: '1. Wan2.2 ZeroGPU (HF Free)' },
+                    { id: 'google_flow' as const, label: '2. Google Flow Bridge (Free)' },
+                    { id: 'comfyui_external' as const, label: '3. ComfyUI Local GPU & API ngoài' },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setConfigSubTab(tab.id)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                        configSubTab === tab.id
+                          ? 'bg-indigo-600 text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5'
+                      }`}
                     >
-                      {EXTERNAL_V2V_PRESETS.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="space-y-1">
-                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                      Header xác thực (mặc định Authorization)
-                    </span>
-                    <input
-                      type="text"
-                      value={extHeaderDraft}
-                      onChange={(e) => setExtHeaderDraft(e.target.value)}
-                      placeholder="Authorization"
-                      className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
-                    />
-                  </label>
+                      {tab.label}
+                    </button>
+                  ))}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                      URL External V2V Endpoint
-                    </span>
-                    <input
-                      type="url"
-                      value={extUrlDraft}
-                      onChange={(e) => setExtUrlDraft(e.target.value)}
-                      placeholder="http://127.0.0.1:8188/v2v hoặc https://..."
-                      className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
-                    />
-                  </label>
+                {/* Sub-Tab 1: HuggingFace ZeroGPU */}
+                {configSubTab === 'hf_zerogpu' && (
+                  <div className="space-y-2.5">
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                      Chạy trực tiếp <strong>Wan2.2-Animate</strong> (Character Swap Video-to-Video thật) miễn phí trên GPU đám mây Hugging Face A10G/H200 — không cần card đồ họa mạnh. Nên dán thêm 1–3 <code className="font-mono">HF_TOKEN</code> miễn phí để tự xoay vòng nếu hết quota lượt chạy.
+                    </p>
 
-                  <label className="space-y-1">
-                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 flex items-center justify-between">
-                      <span>API Key External V2V</span>
-                      {motionConfig?.externalV2V.hasApiKey && (
-                        <span className="font-mono text-emerald-600 dark:text-emerald-400">
-                          {motionConfig.externalV2V.maskedApiKey}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <label className="sm:col-span-5 space-y-1">
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                          Chọn Space mẫu
                         </span>
-                      )}
-                    </span>
-                    <input
-                      type="password"
-                      value={extApiKeyDraft}
-                      onChange={(e) => setExtApiKeyDraft(e.target.value)}
-                      placeholder={
-                        motionConfig?.externalV2V.hasApiKey
-                          ? 'Để trống nếu giữ nguyên key cũ...'
-                          : 'Nhập Bearer Token / API Key...'
-                      }
-                      className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
-                    />
-                  </label>
-                </div>
+                        <select
+                          value={
+                            HF_ZEROGPU_SPACE_PRESETS.some((p) => p.id === hfSpaceDraft)
+                              ? hfSpaceDraft
+                              : '__custom__'
+                          }
+                          onChange={(e) => {
+                            if (e.target.value !== '__custom__') {
+                              setHfSpaceDraft(e.target.value);
+                            }
+                          }}
+                          className="w-full h-8 px-2 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                        >
+                          {HF_ZEROGPU_SPACE_PRESETS.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.label}
+                            </option>
+                          ))}
+                          <option value="__custom__">Space tùy chỉnh (owner/space)</option>
+                        </select>
+                      </label>
 
-                {/* Inline Alibaba DashScope Key Override */}
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end pt-1 border-t border-slate-200/70 dark:border-slate-700/60">
-                  <label className="sm:col-span-7 space-y-1">
-                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 flex items-center justify-between">
-                      <span className="inline-flex items-center gap-1">
-                        <KeyRound className="w-3 h-3 text-amber-500" />
-                        <span>Alibaba DASHSCOPE_API_KEY (cho Wan Animate)</span>
-                      </span>
-                      {motionConfig?.dashscope.hasKey && (
-                        <span className="font-mono text-emerald-600 dark:text-emerald-400">
-                          {motionConfig.dashscope.maskedKey}
+                      <label className="sm:col-span-4 space-y-1">
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                          Space ID Hugging Face
                         </span>
-                      )}
-                    </span>
-                    <input
-                      type="password"
-                      value={dashscopeKeyDraft}
-                      onChange={(e) => setDashscopeKeyDraft(e.target.value)}
-                      placeholder={
-                        motionConfig?.dashscope.hasKey
-                          ? 'Đã có key — nhập mới để thay thế...'
-                          : 'Dán khóa sk-... từ Alibaba Model Studio...'
-                      }
-                      className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
-                    />
-                  </label>
+                        <input
+                          type="text"
+                          value={hfSpaceDraft}
+                          onChange={(e) => setHfSpaceDraft(e.target.value)}
+                          placeholder="alexnasa/Wan2.2-Animate-ZEROGPU"
+                          className="w-full h-8 px-2.5 text-xs font-mono bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                        />
+                      </label>
 
-                  <div className="sm:col-span-5 flex flex-wrap gap-1.5 justify-end">
-                    <button
-                      type="button"
-                      disabled={savingConfig}
-                      onClick={() => void handleSaveExternalAndDashscopeConfig()}
-                      className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
-                    >
-                      {savingConfig ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
-                      <span>Lưu cấu hình</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={testingExternal || !extUrlDraft.trim()}
-                      onClick={() => void handleTestExternalConnection()}
-                      className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold cursor-pointer disabled:opacity-45"
-                    >
-                      {testingExternal ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plug className="w-3 h-3" />}
-                      <span>Test</span>
-                    </button>
-                    {(motionConfig?.externalV2V.hasApiKey || motionConfig?.dashscope.source === 'ui_saved') && (
+                      <label className="sm:col-span-3 space-y-1">
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                          Độ phân giải GPU
+                        </span>
+                        <select
+                          value={hfResolutionDraft}
+                          onChange={(e) => setHfResolutionDraft(e.target.value as 'Low Res' | 'High Res')}
+                          className="w-full h-8 px-2 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                        >
+                          <option value="Low Res">Low Res (Nhanh · ít quota)</option>
+                          <option value="High Res">High Res (Nét hơn)</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="font-semibold text-slate-500 dark:text-slate-400">
+                          Thêm HF_TOKEN miễn phí (tạo tại huggingface.co/settings/tokens · mỗi dòng 1 token để tự xoay vòng)
+                        </span>
+                        {motionConfig?.huggingFace?.tokenCount ? (
+                          <span className="font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                            Đã lưu {motionConfig.huggingFace.tokenCount} token
+                          </span>
+                        ) : null}
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={hfTokensInput}
+                        onChange={(e) => setHfTokensInput(e.target.value)}
+                        placeholder="hf_... (tùy chọn — dán 1 hoặc nhiều token mỗi dòng để tránh giới hạn ZeroGPU công cộng)"
+                        className="w-full p-2 text-xs font-mono bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                      />
+                    </div>
+
+                    {motionConfig?.huggingFace?.maskedTokens && motionConfig.huggingFace.maskedTokens.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {motionConfig.huggingFace.maskedTokens.map((tk, idx) => (
+                          <span
+                            key={`${tk}_${idx}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 font-mono text-[10px] text-slate-700 dark:text-slate-200"
+                          >
+                            <span>#{idx + 1} {tk}</span>
+                            <button
+                              type="button"
+                              title="Xóa token này"
+                              onClick={() => void handleSaveMotionSetupConfig({ removeHfTokenIndex: idx })}
+                              className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveMotionSetupConfig({ clearHfTokens: true })}
+                          className="text-[10px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer ml-1"
+                        >
+                          Xóa hết HF Token
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        title="Xóa Key đã lưu trên App"
-                        onClick={() =>
-                          void handleSaveExternalAndDashscopeConfig({
-                            clearExternalApiKey: Boolean(motionConfig?.externalV2V.hasApiKey),
-                            clearDashscopeApiKey: motionConfig?.dashscope.source === 'ui_saved',
-                          })
-                        }
-                        className="inline-flex items-center justify-center h-8 w-8 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-600 dark:text-rose-300 cursor-pointer"
+                        disabled={savingConfig || testingHf}
+                        onClick={() => void handleTestHfSpace(true)}
+                        className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {savingConfig || testingHf ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Save className="w-3.5 h-3.5" />
+                        )}
+                        <span>Lưu &amp; Test HuggingFace Space</span>
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        disabled={testingHf}
+                        onClick={() => void handleTestHfSpace(false)}
+                        className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <Plug className="w-3.5 h-3.5" />
+                        <span>Kiểm tra Space</span>
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )}
+
+                {/* Sub-Tab 2: Google Flow Bridge */}
+                {configSubTab === 'google_flow' && (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] tabular-nums">
+                      <div className="p-2 rounded-lg bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20">
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">Chrome Extension</div>
+                        <div
+                          className={`font-bold ${
+                            flowBridgeStatus?.connected
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {flowBridgeStatus?.connected
+                            ? `Đã kết nối (v${flowBridgeStatus.extensionVersion || '?'})`
+                            : 'Chưa kết nối'}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded-lg bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20">
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">Tab Google Flow</div>
+                        <div
+                          className={`font-bold ${
+                            flowBridgeStatus?.flowTabReady
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {flowBridgeStatus?.flowTabReady ? 'Sẵn sàng nhận lệnh' : 'Chưa mở tab flow.google'}
+                        </div>
+                      </div>
+                      <div className="p-2 rounded-lg bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20">
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">Hàng đợi Flow</div>
+                        <div className="font-bold text-slate-900 dark:text-white">
+                          {flowBridgeStatus?.pendingJobsCount ?? 0} tác vụ chờ
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
+                      <div>
+                        <strong>Cách dùng miễn phí Google Flow (Veo):</strong>
+                      </div>
+                      <div>1. Tải gói <strong>Chrome Extension</strong> bên dưới → giải nén → mở <code className="font-mono">chrome://extensions</code> → bật Developer mode → Load unpacked.</div>
+                      <div>2. Mở sẵn 1 tab <strong>labs.google/fx/tools/flow</strong> (hoặc flow.google) đã đăng nhập Google.</div>
+                      <div>3. Chọn Adapter <strong>2. Google Flow Bridge</strong> ở Bước 4 — từng phân đoạn sẽ tự render theo ảnh Keyframe đã thay nhân vật &amp; nối ghép khớp nhịp.</div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href="/api/flow-bridge/extension.zip"
+                        download="google-flow-auto-bridge-extension.zip"
+                        className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Tải Extension (.zip)</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void fetchCapabilitiesAndMaps()}
+                        className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-slate-200/80 dark:bg-white/10 hover:bg-indigo-500/20 text-slate-800 dark:text-slate-100 text-[11px] font-semibold cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Kiểm tra lại Extension</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAdapterId('google_flow')}
+                        className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Chọn làm Adapter Bước 4</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Sub-Tab 3: ComfyUI Local GPU (Upgrade Path) & Paid External/DashScope */}
+                {configSubTab === 'comfyui_external' && (
+                  <div className="space-y-2.5">
+                    <div className="p-2.5 rounded-lg bg-cyan-500/8 border border-cyan-500/25 text-[11px] text-slate-700 dark:text-slate-200 flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-0.5 max-w-xl">
+                        <div className="font-bold">ComfyUI Local GPU — Wan2.2-Animate-14B (Khi nâng cấp RTX &ge; 12GB VRAM)</div>
+                        <div className="text-[10px] text-slate-600 dark:text-slate-300">
+                          Để Endpoint là <code className="font-mono">http://127.0.0.1:8188</code> (cổng gốc ComfyUI). Hệ thống tự kiểm tra <code className="font-mono">/system_stats</code> nhận GPU và gửi thẳng ảnh + video vào ComfyUI.
+                        </div>
+                      </div>
+                      <a
+                        href="/api/studio/motion-transfer/config/comfyui-workflow.json"
+                        download="wan2.2-animate-comfyui-workflow.json"
+                        className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Tải Workflow Wan2.2 (.json)</span>
+                      </a>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                          Dịch vụ V2V / ComfyUI (Preset)
+                        </span>
+                        <select
+                          value={extPresetDraft}
+                          onChange={(e) => {
+                            const nextId = e.target.value as ExternalV2VPresetId;
+                            setExtPresetDraft(nextId);
+                            const meta = EXTERNAL_V2V_PRESETS.find((p) => p.id === nextId);
+                            if (meta?.sampleUrl) setExtUrlDraft(meta.sampleUrl);
+                            if (meta?.authHeader) setExtHeaderDraft(meta.authHeader);
+                          }}
+                          className="w-full h-8 px-2 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                        >
+                          {EXTERNAL_V2V_PRESETS.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                          Header xác thực (mặc định Authorization)
+                        </span>
+                        <input
+                          type="text"
+                          value={extHeaderDraft}
+                          onChange={(e) => setExtHeaderDraft(e.target.value)}
+                          placeholder="Authorization"
+                          className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                          URL ComfyUI / External V2V Endpoint
+                        </span>
+                        <input
+                          type="url"
+                          value={extUrlDraft}
+                          onChange={(e) => setExtUrlDraft(e.target.value)}
+                          placeholder="http://127.0.0.1:8188 hoặc https://..."
+                          className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                        />
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                          <span>API Key External V2V (nếu dùng Cloud)</span>
+                          {motionConfig?.externalV2V.hasApiKey && (
+                            <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                              {motionConfig.externalV2V.maskedApiKey}
+                            </span>
+                          )}
+                        </span>
+                        <input
+                          type="password"
+                          value={extApiKeyDraft}
+                          onChange={(e) => setExtApiKeyDraft(e.target.value)}
+                          placeholder={
+                            motionConfig?.externalV2V.hasApiKey
+                              ? 'Để trống nếu giữ nguyên key cũ...'
+                              : 'ComfyUI local để trống — chỉ điền nếu dùng Webhook Cloud'
+                          }
+                          className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    {/* Inline Alibaba DashScope Key Override */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end pt-1 border-t border-slate-200/70 dark:border-slate-700/60">
+                      <label className="sm:col-span-7 space-y-1">
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                          <span className="inline-flex items-center gap-1">
+                            <KeyRound className="w-3 h-3 text-amber-500" />
+                            <span>Alibaba DASHSCOPE_API_KEY (Tùy chọn · Trả phí)</span>
+                          </span>
+                          {motionConfig?.dashscope.hasKey && (
+                            <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                              {motionConfig.dashscope.maskedKey}
+                            </span>
+                          )}
+                        </span>
+                        <input
+                          type="password"
+                          value={dashscopeKeyDraft}
+                          onChange={(e) => setDashscopeKeyDraft(e.target.value)}
+                          placeholder={
+                            motionConfig?.dashscope.hasKey
+                              ? 'Đã có key — nhập mới để thay thế...'
+                              : 'Dán khóa sk-... từ Alibaba Model Studio...'
+                          }
+                          className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                        />
+                      </label>
+
+                      <div className="sm:col-span-5 flex flex-wrap gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          disabled={savingConfig}
+                          onClick={() => void handleSaveMotionSetupConfig()}
+                          className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          {savingConfig ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                          <span>Lưu cấu hình</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={testingExternal || !extUrlDraft.trim()}
+                          onClick={() => void handleTestExternalConnection()}
+                          className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold cursor-pointer disabled:opacity-45"
+                        >
+                          {testingExternal ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plug className="w-3 h-3" />}
+                          <span>Test / Check GPU</span>
+                        </button>
+                        {(motionConfig?.externalV2V.hasApiKey || motionConfig?.dashscope.source === 'ui_saved') && (
+                          <button
+                            type="button"
+                            title="Xóa Key đã lưu trên App"
+                            onClick={() =>
+                              void handleSaveMotionSetupConfig({
+                                clearExternalApiKey: Boolean(motionConfig?.externalV2V.hasApiKey),
+                                clearDashscopeApiKey: motionConfig?.dashscope.source === 'ui_saved',
+                              })
+                            }
+                            className="inline-flex items-center justify-center h-8 w-8 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-600 dark:text-rose-300 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {configNotice && (
                   <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">{configNotice}</p>
@@ -1373,17 +1712,31 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
             <div className="space-y-2 text-xs">
               <label className="block space-y-1">
                 <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                  Chọn Video Model Adapter
+                  Chọn Video Model Adapter (Ưu tiên Miễn Phí #1 &amp; #2)
                 </span>
                 <select
                   value={adapterId}
                   onChange={(e) => setAdapterId(e.target.value as MotionTransferAdapterId)}
                   className="w-full h-9 px-3 text-xs font-medium bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/25 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-indigo-400"
                 >
-                  <option value="muse2api">Muse2API (Mặc định · Pose Keyframe Chain + Retiming)</option>
-                  <option value="alibaba_wan_animate">Alibaba Wan Animate / Wan I2V (DashScope)</option>
-                  <option value="gemini_veo">Gemini + Veo Video Engine</option>
-                  <option value="external_v2v">External V2V API (Kling / Runway / ComfyUI Webhook)</option>
+                  <option value="wan_hf_zerogpu">
+                    1. Wan2.2-Animate · HuggingFace ZeroGPU (MIỄN PHÍ 100% · Video-to-Video thật)
+                  </option>
+                  <option value="google_flow">
+                    2. Google Flow Bridge · Veo (MIỄN PHÍ credit hàng ngày qua Chrome)
+                  </option>
+                  <option value="muse2api">
+                    3. Muse2API (MIỄN PHÍ qua tài khoản Muse · Pose Keyframe Chain)
+                  </option>
+                  <option value="external_v2v">
+                    4. ComfyUI Local GPU (Wan2.2-Animate) / External V2V API
+                  </option>
+                  <option value="alibaba_wan_animate">
+                    Alibaba Wan Animate / Wan I2V (DashScope — Trả phí)
+                  </option>
+                  <option value="gemini_veo">
+                    Gemini + Veo Video Engine (Google Cloud — Trả phí)
+                  </option>
                 </select>
               </label>
 
@@ -1403,14 +1756,46 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                 </div>
               )}
 
+              {adapterId === 'google_flow' && (!flowBridgeStatus?.connected || !flowBridgeStatus?.flowTabReady) && (
+                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {!flowBridgeStatus?.connected
+                      ? 'Extension Google Flow Auto-Bridge chưa kết nối với server.'
+                      : 'Cần mở sẵn 1 tab flow.google / labs.google trên Chrome.'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowTechDetails(true);
+                      setConfigSubTab('google_flow');
+                    }}
+                    className="px-2 py-1 rounded-lg bg-amber-600 text-white text-[10px] font-bold cursor-pointer"
+                  >
+                    Xem hướng dẫn cài Extension
+                  </button>
+                </div>
+              )}
+
               {adapterId === 'external_v2v' && (
-                <input
-                  type="url"
-                  value={customExternalEndpoint}
-                  onChange={(e) => setCustomExternalEndpoint(e.target.value)}
-                  placeholder="https://your-v2v-worker.example.com/render hoặc http://127.0.0.1:8188/v2v"
-                  className="w-full h-9 px-3 text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/25 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-indigo-400"
-                />
+                <div className="space-y-1.5">
+                  <input
+                    type="url"
+                    value={customExternalEndpoint}
+                    onChange={(e) => setCustomExternalEndpoint(e.target.value)}
+                    placeholder="http://127.0.0.1:8188 (ComfyUI local) hoặc https://your-v2v-worker.example.com/v2v"
+                    className="w-full h-9 px-3 text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/25 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-indigo-400"
+                  />
+                  <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
+                    <span>Dành cho ComfyUI Local GPU RTX &ge; 12GB VRAM hoặc Webhook V2V ngoài.</span>
+                    <a
+                      href="/api/studio/motion-transfer/config/comfyui-workflow.json"
+                      download="wan2.2-animate-comfyui-workflow.json"
+                      className="font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+                    >
+                      Tải Workflow ComfyUI (.json)
+                    </a>
+                  </div>
+                </div>
               )}
 
               <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer pt-0.5">

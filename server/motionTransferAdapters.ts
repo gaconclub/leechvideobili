@@ -24,7 +24,13 @@ import {
 import { generateVideoBufferViaMuse2Api, getMuse2ApiStatus } from './muse2api';
 import { generateVideoBufferViaAlibabaQwen, getAlibabaModelStudioStatus } from './alibabaModelStudio';
 import { buildMotionControlDirectiveForSegment } from './motionTransferAnalyzer';
-import { getExternalV2VRuntimeSettings } from './motionTransferConfig';
+import {
+  buildComfyUiWanAnimateWorkflowTemplate,
+  DEFAULT_HF_ZEROGPU_SPACE,
+  getExternalV2VRuntimeSettings,
+  getHuggingFaceRuntimeSettings,
+} from './motionTransferConfig';
+import { enqueueDirectFlowVideoJob, getFlowBridgeStatus } from './flowBridge';
 
 function spawnAsync(
   bin: string,
@@ -320,6 +326,387 @@ export async function normalizeAndRetimeSegmentClip(params: {
   return { durationSec: actual || targetDur };
 }
 
+function parseSseGradioEvent(sseText: string): { status: 'complete' | 'error' | 'unknown'; data?: any; errorMessage?: string } {
+  const lines = sseText.split(/\r?\n/);
+  let currentEvent = '';
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      const payloadStr = line.slice(5).trim();
+      if (currentEvent === 'error') {
+        return { status: 'error', errorMessage: payloadStr || 'Gradio ZeroGPU trả về lỗi.' };
+      }
+      if (currentEvent === 'complete') {
+        try {
+          return { status: 'complete', data: JSON.parse(payloadStr) };
+        } catch {
+          return { status: 'error', errorMessage: 'Không giải mã được kết quả JSON từ Gradio.' };
+        }
+      }
+    }
+  }
+  return { status: 'unknown' };
+}
+
+function assertSafeHfDownloadUrl(rawUrl: string): URL {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Chỉ chấp nhận tải video HuggingFace qua HTTPS.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host.endsWith('.hf.space') && !host.endsWith('.huggingface.co') && host !== 'huggingface.co') {
+    throw new Error(`Miền tải không hợp lệ (${host}).`);
+  }
+  return parsed;
+}
+
+async function uploadFileToGradioHost(
+  hostOrigin: string,
+  filePath: string,
+  mimeType: string,
+  hfToken?: string
+): Promise<string> {
+  const buf = fs.readFileSync(filePath);
+  const form = new FormData();
+  const fileName = path.basename(filePath);
+  form.append('files', new Blob([buf], { type: mimeType }), fileName);
+  const headers: Record<string, string> = {};
+  if (hfToken) headers.Authorization = `Bearer ${hfToken}`;
+  const res = await fetch(`${hostOrigin}/gradio_api/upload`, {
+    method: 'POST',
+    headers,
+    body: form,
+    signal: AbortSignal.timeout(90_000),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Upload tệp lên HuggingFace Space thất bại HTTP ${res.status}: ${txt.slice(0, 140)}`);
+  }
+  const arr = (await res.json()) as unknown;
+  if (!Array.isArray(arr) || typeof arr[0] !== 'string') {
+    throw new Error('HuggingFace Space không trả về đường dẫn tệp sau khi upload.');
+  }
+  return arr[0];
+}
+
+async function runWanHfZeroGpuSegment(params: {
+  sourceSegmentPath: string;
+  replacedKeyframePath: string;
+  segment: MotionTimelineSegment;
+  directive: string;
+  outRawPath: string;
+}): Promise<{ spaceUsed: string; tokenMode: string }> {
+  const hfSettings = getHuggingFaceRuntimeSettings();
+  const candidateSpaces = Array.from(
+    new Set([hfSettings.spaceId, DEFAULT_HF_ZEROGPU_SPACE, 'IA7Cast/Wan2.2-Animate'])
+  );
+  const tokenCandidates: string[] =
+    hfSettings.tokens.length > 0 ? [...hfSettings.tokens, ''] : [''];
+
+  let lastError = 'Không kết nối được tới HuggingFace ZeroGPU Space nào.';
+
+  for (const spaceId of candidateSpaces) {
+    let spaceHost = '';
+    let namedEndpoints: Record<string, any> = {};
+    try {
+      const metaRes = await fetch(`https://huggingface.co/api/spaces/${spaceId}`, {
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!metaRes.ok) {
+        lastError = `Space ${spaceId} trả về HTTP ${metaRes.status}.`;
+        continue;
+      }
+      const meta = (await metaRes.json()) as any;
+      if (meta?.runtime?.stage !== 'RUNNING' || !meta?.host) {
+        lastError = `Space ${spaceId} hiện không RUNNING (trạng thái: ${meta?.runtime?.stage || 'unknown'}).`;
+        continue;
+      }
+      spaceHost = String(meta.host).replace(/\/+$/, '');
+      const infoRes = await fetch(`${spaceHost}/gradio_api/info`, {
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (infoRes.ok) {
+        const infoJson = (await infoRes.json().catch(() => ({}))) as any;
+        namedEndpoints = infoJson?.named_endpoints || {};
+      }
+    } catch (err: any) {
+      lastError = `Lỗi thăm dò ${spaceId}: ${String(err?.message || err).slice(0, 120)}`;
+      continue;
+    }
+
+    for (let tokIdx = 0; tokIdx < tokenCandidates.length; tokIdx += 1) {
+      const hfToken = tokenCandidates[tokIdx];
+      const headersJson: Record<string, string> = { 'Content-Type': 'application/json' };
+      const headersAuth: Record<string, string> = {};
+      if (hfToken) {
+        headersJson.Authorization = `Bearer ${hfToken}`;
+        headersAuth.Authorization = `Bearer ${hfToken}`;
+      }
+
+      try {
+        const uploadedVideoPath = await uploadFileToGradioHost(
+          spaceHost,
+          params.sourceSegmentPath,
+          'video/mp4',
+          hfToken
+        );
+        const uploadedFramePath = await uploadFileToGradioHost(
+          spaceHost,
+          params.replacedKeyframePath,
+          'image/png',
+          hfToken
+        );
+
+        let fnSlug = 'animate_scene';
+        let dataArgs: any[] = [];
+        const maxDur = Math.max(2, Math.min(8, Math.round(params.segment.durationSec || 4)));
+
+        if (namedEndpoints['/animate_scene']) {
+          fnSlug = 'animate_scene';
+          dataArgs = [
+            { path: uploadedVideoPath, meta: { _type: 'gradio.FileData' } },
+            maxDur,
+            { path: uploadedFramePath, meta: { _type: 'gradio.FileData' } },
+            'Character Swap',
+            hfSettings.resolutionChoice || 'Low Res',
+          ];
+        } else {
+          const epKeys = Object.keys(namedEndpoints);
+          const chosenKey = epKeys.find((k) => k.includes('predict') || k.includes('animate')) || epKeys[0] || '/predict';
+          fnSlug = chosenKey.replace(/^\/+/, '');
+          const schemaParams = Array.isArray(namedEndpoints[chosenKey]?.parameters)
+            ? namedEndpoints[chosenKey].parameters
+            : [];
+          dataArgs = schemaParams.map((p: any) => {
+            const pName = String(p?.parameter_name || '').toLowerCase();
+            const comp = String(p?.component || '').toLowerCase();
+            if (comp === 'video' || pName.includes('video')) {
+              return { path: uploadedVideoPath, meta: { _type: 'gradio.FileData' } };
+            }
+            if (comp === 'image' || pName.includes('img') || pName.includes('frame') || pName.includes('ref')) {
+              return { path: uploadedFramePath, meta: { _type: 'gradio.FileData' } };
+            }
+            if (pName.includes('prompt') || pName.includes('text')) {
+              return params.directive.slice(0, 350);
+            }
+            if (pName.includes('mode')) {
+              return p?.parameter_default || 'Character Swap';
+            }
+            if (pName.includes('res')) {
+              return hfSettings.resolutionChoice || p?.parameter_default || 'Low Res';
+            }
+            return p?.parameter_default ?? null;
+          });
+        }
+
+        const callRes = await fetch(`${spaceHost}/gradio_api/call/${fnSlug}`, {
+          method: 'POST',
+          headers: headersJson,
+          body: JSON.stringify({ data: dataArgs }),
+          signal: AbortSignal.timeout(45_000),
+        });
+        if (!callRes.ok) {
+          const errBody = await callRes.text().catch(() => '');
+          lastError = `ZeroGPU ${spaceId} từ chối HTTP ${callRes.status}: ${errBody.slice(0, 150)}`;
+          continue;
+        }
+        const callJson = (await callRes.json()) as { event_id?: string };
+        if (!callJson?.event_id) {
+          lastError = `Space ${spaceId} không trả về event_id.`;
+          continue;
+        }
+
+        // Wait via Gradio SSE stream up to 7.5 minutes for ZeroGPU shared queue
+        const sseRes = await fetch(`${spaceHost}/gradio_api/call/${fnSlug}/${encodeURIComponent(callJson.event_id)}`, {
+          method: 'GET',
+          headers: headersAuth,
+          signal: AbortSignal.timeout(450_000),
+        });
+        if (!sseRes.ok) {
+          lastError = `ZeroGPU stream lỗi HTTP ${sseRes.status} (${spaceId}).`;
+          continue;
+        }
+        const sseText = await sseRes.text();
+        const parsedSse = parseSseGradioEvent(sseText);
+        if (parsedSse.status !== 'complete' || !Array.isArray(parsedSse.data)) {
+          lastError = `ZeroGPU ${spaceId} báo lỗi: ${parsedSse.errorMessage || sseText.slice(-180)}`;
+          continue;
+        }
+
+        // Extract first video FileData from outputs
+        let videoUrl = '';
+        for (const item of parsedSse.data) {
+          const candidate = typeof item === 'object' && item !== null ? item.video || item : item;
+          if (typeof candidate === 'string' && candidate.startsWith('https://')) {
+            videoUrl = candidate;
+            break;
+          }
+          if (candidate && typeof candidate === 'object') {
+            if (typeof candidate.url === 'string' && candidate.url.startsWith('https://')) {
+              videoUrl = candidate.url;
+              break;
+            }
+            if (typeof candidate.path === 'string' && candidate.path) {
+              videoUrl = `${spaceHost}/gradio_api/file=${encodeURI(candidate.path)}`;
+              break;
+            }
+          }
+        }
+        if (!videoUrl) {
+          lastError = `Space ${spaceId} chạy xong nhưng không thấy tệp video kết quả.`;
+          continue;
+        }
+
+        const safeDlUrl = assertSafeHfDownloadUrl(videoUrl);
+        const dlRes = await fetch(safeDlUrl.toString(), {
+          method: 'GET',
+          headers: headersAuth,
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (!dlRes.ok) {
+          lastError = `Không tải được video từ ${safeDlUrl.hostname} (HTTP ${dlRes.status}).`;
+          continue;
+        }
+        const buf = Buffer.from(await dlRes.arrayBuffer());
+        if (buf.byteLength < 2048) {
+          lastError = `Tệp video ZeroGPU tải về bị rỗng (${buf.byteLength} bytes).`;
+          continue;
+        }
+        fs.writeFileSync(params.outRawPath, buf);
+        return {
+          spaceUsed: spaceId,
+          tokenMode: hfToken ? `hf_token_#${tokIdx + 1}` : 'anonymous_free',
+        };
+      } catch (err: any) {
+        lastError = `Space ${spaceId} (${hfToken ? `HF Token #${tokIdx + 1}` : 'Khách'}): ${String(err?.message || err).slice(0, 180)}`;
+      }
+    }
+  }
+
+  throw new Error(
+    `Wan2.2-Animate HuggingFace ZeroGPU hiện đang quá tải hoặc hết hạn mức miễn phí tạm thời (${lastError}). Hãy thêm HF_TOKEN miễn phí vào bảng cấu hình hoặc chuyển sang Google Flow / Muse2API.`
+  );
+}
+
+async function runComfyUiLocalWorkflowSegment(params: {
+  originUrl: string;
+  headersAuth: Record<string, string>;
+  sourceSegmentPath: string;
+  replacedKeyframePath: string;
+  segment: MotionTimelineSegment;
+  fps: number;
+  width: number;
+  height: number;
+  outRawPath: string;
+}): Promise<void> {
+  const uploadAsset = async (filePath: string, mime: string) => {
+    const form = new FormData();
+    form.append('image', new Blob([fs.readFileSync(filePath)], { type: mime }), path.basename(filePath));
+    form.append('type', 'input');
+    form.append('overwrite', 'true');
+    const r = await fetch(`${params.originUrl}/upload/image`, {
+      method: 'POST',
+      headers: params.headersAuth,
+      body: form,
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!r.ok) {
+      throw new Error(`ComfyUI /upload/image trả về HTTP ${r.status}`);
+    }
+    const j = (await r.json()) as { name?: string };
+    return j?.name || path.basename(filePath);
+  };
+
+  const uploadedVideoName = await uploadAsset(params.sourceSegmentPath, 'video/mp4');
+  const uploadedKeyframeName = await uploadAsset(params.replacedKeyframePath, 'image/png');
+
+  const wf = buildComfyUiWanAnimateWorkflowTemplate();
+  delete wf._comment;
+  const targetFps = Math.max(12, Math.min(30, Math.round(params.fps || 24)));
+  const numFrames = Math.max(17, Math.min(121, Math.round(params.segment.durationSec * targetFps)));
+
+  if (wf['1']?.inputs) {
+    wf['1'].inputs.video = uploadedVideoName;
+    wf['1'].inputs.force_rate = targetFps;
+    wf['1'].inputs.frame_load_cap = numFrames + 8;
+  }
+  if (wf['2']?.inputs) {
+    wf['2'].inputs.image = uploadedKeyframeName;
+  }
+  if (wf['4']?.inputs) {
+    wf['4'].inputs.width = Math.max(480, Math.min(1280, Math.round(params.width / 16) * 16));
+    wf['4'].inputs.height = Math.max(480, Math.min(1280, Math.round(params.height / 16) * 16));
+    wf['4'].inputs.num_frames = numFrames;
+  }
+  if (wf['8']?.inputs) {
+    wf['8'].inputs.frame_rate = targetFps;
+  }
+
+  const promptRes = await fetch(`${params.originUrl}/prompt`, {
+    method: 'POST',
+    headers: { ...params.headersAuth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: wf }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!promptRes.ok) {
+    const t = await promptRes.text().catch(() => '');
+    throw new Error(`ComfyUI /prompt trả về HTTP ${promptRes.status}: ${t.slice(0, 180)}`);
+  }
+  const promptJson = (await promptRes.json()) as { prompt_id?: string };
+  const promptId = promptJson?.prompt_id;
+  if (!promptId) {
+    throw new Error('ComfyUI không trả về prompt_id.');
+  }
+
+  // Poll /history/{prompt_id} up to 8 minutes
+  const deadline = Date.now() + 480_000;
+  let outputFileMeta: { filename: string; subfolder?: string; type?: string } | null = null;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2500));
+    const hRes = await fetch(`${params.originUrl}/history/${encodeURIComponent(promptId)}`, {
+      headers: params.headersAuth,
+      signal: AbortSignal.timeout(15_000),
+    }).catch(() => null);
+    if (!hRes?.ok) continue;
+    const hJson = (await hRes.json().catch(() => ({}))) as any;
+    const rec = hJson?.[promptId];
+    if (!rec) continue;
+    if (rec.status?.status_str === 'error') {
+      throw new Error(`ComfyUI xử lý lỗi: ${JSON.stringify(rec.status?.messages || '').slice(0, 180)}`);
+    }
+    const outputs = rec.outputs || {};
+    for (const nodeOut of Object.values(outputs) as any[]) {
+      const list = [...(nodeOut?.gifs || []), ...(nodeOut?.videos || [])];
+      if (list.length > 0 && list[0]?.filename) {
+        outputFileMeta = list[0];
+        break;
+      }
+    }
+    if (outputFileMeta) break;
+  }
+
+  if (!outputFileMeta) {
+    throw new Error('ComfyUI quá thời gian chờ hoàn tất Wan2.2-Animate.');
+  }
+
+  const qs = new URLSearchParams({
+    filename: outputFileMeta.filename,
+    subfolder: outputFileMeta.subfolder || '',
+    type: outputFileMeta.type || 'output',
+  });
+  const viewRes = await fetch(`${params.originUrl}/view?${qs.toString()}`, {
+    headers: params.headersAuth,
+    signal: AbortSignal.timeout(90_000),
+  });
+  if (!viewRes.ok) {
+    throw new Error(`ComfyUI /view lỗi HTTP ${viewRes.status}.`);
+  }
+  const buf = Buffer.from(await viewRes.arrayBuffer());
+  fs.writeFileSync(params.outRawPath, buf);
+}
+
 export async function renderMotionSegmentWithAdapter(params: {
   adapterId: MotionTransferAdapterId;
   motionMap: MotionMapDocument;
@@ -349,65 +736,139 @@ export async function renderMotionSegmentWithAdapter(params: {
   const aspectRatio = params.motionMap.source.aspectRatio;
   let executionMode = '';
 
-  if (params.adapterId === 'external_v2v') {
+  if (params.adapterId === 'wan_hf_zerogpu') {
+    const hfRes = await runWanHfZeroGpuSegment({
+      sourceSegmentPath: params.sourceSegmentPath,
+      replacedKeyframePath: params.replacedKeyframePath,
+      segment: params.segment,
+      directive,
+      outRawPath: rawOutPath,
+    });
+    executionMode = `wan2.2_animate_zerogpu (${hfRes.spaceUsed} · ${hfRes.tokenMode})`;
+  } else if (params.adapterId === 'google_flow') {
+    const flowSt = getFlowBridgeStatus();
+    if (!flowSt.connected || !flowSt.flowTabReady) {
+      throw new Error(
+        'Google Flow Auto-Bridge chưa sẵn sàng. Hãy bật Chrome Extension Flow Bridge và mở tab flow.google / labs.google rồi thử lại.'
+      );
+    }
+    const refs: {
+      name: string;
+      role: 'keyframe' | 'character';
+      mimeType: string;
+      dataUrl: string;
+    }[] = [
+      {
+        name: `mt_keyframe_seg_${params.segment.segmentIndex}.png`,
+        role: 'keyframe',
+        mimeType: 'image/png',
+        dataUrl: params.replacedKeyframeDataUrl,
+      },
+    ];
+    for (const r of params.replacements.filter((x) => x.enabled)) {
+      const charImg = r.faceImageDataUrl || r.fullBodyImageDataUrl || r.outfitImageDataUrl;
+      if (charImg && refs.length < 4) {
+        refs.push({
+          name: `${r.targetCharId}_ref.png`,
+          role: 'character',
+          mimeType: 'image/png',
+          dataUrl: charImg,
+        });
+      }
+    }
+    const buf = await enqueueDirectFlowVideoJob({
+      prompt: directive,
+      durationSec: Math.max(4, Math.min(8, Math.round(params.segment.durationSec))),
+      aspectRatio,
+      sceneIndex: params.segment.segmentIndex,
+      referenceImages: refs,
+    });
+    fs.writeFileSync(rawOutPath, buf);
+    executionMode = 'google_flow_free_bridge_veo';
+    warnings.push(
+      'Google Flow thực thi qua Pose Keyframe + Veo Credits miễn phí hàng ngày và FFmpeg đồng bộ FPS/thời lượng.'
+    );
+  } else if (params.adapterId === 'external_v2v') {
     const savedExt = getExternalV2VRuntimeSettings();
     const targetUrl = (params.customExternalEndpoint || savedExt.endpointUrl || '').trim();
     const endpointUrl = assertSafeExternalV2VEndpoint(targetUrl);
-    const payload = {
-      segmentIndex: params.segment.segmentIndex,
-      preservationTier: params.preservationTier,
-      fps: params.motionMap.source.fps,
-      durationSec: params.segment.durationSec,
-      sourceSegmentBase64: fs.existsSync(params.sourceSegmentPath)
-        ? fs.readFileSync(params.sourceSegmentPath).toString('base64')
-        : undefined,
-      controlPoseVideoBase64:
-        params.controlSegmentPath && fs.existsSync(params.controlSegmentPath)
-          ? fs.readFileSync(params.controlSegmentPath).toString('base64')
-          : undefined,
-      replacedKeyframeDataUrl: params.replacedKeyframeDataUrl,
-      motionSegment: params.segment,
-      replacements: params.replacements.map((r) => ({
-        targetCharId: r.targetCharId,
-        displayName: r.displayName,
-        outfitDescription: r.outfitDescription,
-        faceImageDataUrl: r.faceImageDataUrl,
-        fullBodyImageDataUrl: r.fullBodyImageDataUrl,
-        outfitImageDataUrl: r.outfitImageDataUrl,
-      })),
-    };
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+
+    const headersAuth: Record<string, string> = {};
     const apiKey = savedExt.apiKey.trim();
     const headerName = (savedExt.authHeaderName || 'Authorization').trim();
     if (apiKey && headerName) {
-      headers[headerName] =
+      headersAuth[headerName] =
         headerName.toLowerCase() === 'authorization' && !/^bearer\s+/i.test(apiKey)
           ? `Bearer ${apiKey}`
           : apiKey;
     }
-    const resp = await fetch(endpointUrl.toString(), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(300_000),
-    });
-    if (!resp.ok) {
-      const errTxt = await resp.text().catch(() => '');
-      throw new Error(`External V2V API trả về HTTP ${resp.status}: ${errTxt.slice(0, 180)}`);
-    }
-    const contentType = resp.headers.get('content-type') || '';
-    if (contentType.includes('video/')) {
-      const buf = Buffer.from(await resp.arrayBuffer());
-      fs.writeFileSync(rawOutPath, buf);
+
+    const isComfyNativeRoot =
+      (savedExt.preset === 'comfyui_local' && !endpointUrl.pathname.toLowerCase().includes('/v2v')) ||
+      endpointUrl.pathname === '/' ||
+      endpointUrl.pathname === '/prompt';
+
+    if (isComfyNativeRoot) {
+      await runComfyUiLocalWorkflowSegment({
+        originUrl: endpointUrl.origin,
+        headersAuth,
+        sourceSegmentPath: params.sourceSegmentPath,
+        replacedKeyframePath: params.replacedKeyframePath,
+        segment: params.segment,
+        fps: params.motionMap.source.fps,
+        width: params.motionMap.source.width,
+        height: params.motionMap.source.height,
+        outRawPath: rawOutPath,
+      });
+      executionMode = 'comfyui_local_wan22_animate';
     } else {
-      const json = (await resp.json().catch(() => ({}))) as any;
-      if (typeof json?.videoBase64 === 'string') {
-        fs.writeFileSync(rawOutPath, Buffer.from(json.videoBase64, 'base64'));
-      } else {
-        throw new Error('External V2V API không trả về video/mp4 hoặc videoBase64.');
+      const payload = {
+        segmentIndex: params.segment.segmentIndex,
+        preservationTier: params.preservationTier,
+        fps: params.motionMap.source.fps,
+        durationSec: params.segment.durationSec,
+        sourceSegmentBase64: fs.existsSync(params.sourceSegmentPath)
+          ? fs.readFileSync(params.sourceSegmentPath).toString('base64')
+          : undefined,
+        controlPoseVideoBase64:
+          params.controlSegmentPath && fs.existsSync(params.controlSegmentPath)
+            ? fs.readFileSync(params.controlSegmentPath).toString('base64')
+            : undefined,
+        replacedKeyframeDataUrl: params.replacedKeyframeDataUrl,
+        motionSegment: params.segment,
+        replacements: params.replacements.map((r) => ({
+          targetCharId: r.targetCharId,
+          displayName: r.displayName,
+          outfitDescription: r.outfitDescription,
+          faceImageDataUrl: r.faceImageDataUrl,
+          fullBodyImageDataUrl: r.fullBodyImageDataUrl,
+          outfitImageDataUrl: r.outfitImageDataUrl,
+        })),
+      };
+      const resp = await fetch(endpointUrl.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headersAuth },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(300_000),
+      });
+      if (!resp.ok) {
+        const errTxt = await resp.text().catch(() => '');
+        throw new Error(`External V2V API trả về HTTP ${resp.status}: ${errTxt.slice(0, 180)}`);
       }
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('video/')) {
+        const buf = Buffer.from(await resp.arrayBuffer());
+        fs.writeFileSync(rawOutPath, buf);
+      } else {
+        const json = (await resp.json().catch(() => ({}))) as any;
+        if (typeof json?.videoBase64 === 'string') {
+          fs.writeFileSync(rawOutPath, Buffer.from(json.videoBase64, 'base64'));
+        } else {
+          throw new Error('External V2V API không trả về video/mp4 hoặc videoBase64.');
+        }
+      }
+      executionMode = 'external_native_v2v_webhook';
     }
-    executionMode = 'external_native_v2v_webhook';
   } else if (params.adapterId === 'alibaba_wan_animate') {
     const st = getAlibabaModelStudioStatus();
     if (!st.configured) {

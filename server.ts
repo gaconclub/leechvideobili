@@ -114,10 +114,12 @@ import {
   resolveMotionMapArtifactPath,
 } from './server/motionTransferAnalyzer';
 import {
+  buildComfyUiWanAnimateWorkflowTemplate,
   getMotionCvInstallState,
   getMotionTransferPublicConfig,
   startMotionCvInstall,
   testExternalV2VEndpoint,
+  testHuggingFaceSpaceConnection,
   updateMotionTransferConfig,
 } from './server/motionTransferConfig';
 import {
@@ -265,7 +267,10 @@ import {
 import {
   buildFlowBridgeExtensionFiles,
   getFlowBridgeStatus,
+  MOTION_FLOW_DIRECT_SESSION_ID,
   recordFlowBridgeHeartbeat,
+  rejectDirectFlowJob,
+  resolveDirectFlowJob,
   rotateFlowBridgeToken,
   verifyFlowBridgeToken,
   writeFlowBridgeExtensionToWorkspace,
@@ -7670,6 +7675,11 @@ async function startServer() {
   app.post('/api/studio/motion-transfer/config', (req, res) => {
     try {
       const body = (req.body || {}) as {
+        hfSpaceId?: string;
+        hfResolutionChoice?: 'Low Res' | 'High Res';
+        hfTokensAdd?: string | string[];
+        clearHfTokens?: boolean;
+        removeHfTokenIndex?: number;
         externalPreset?: 'comfyui_local' | 'fal_wan_v2v' | 'kling_motion' | 'runway_gen4' | 'custom';
         externalEndpointUrl?: string;
         externalAuthHeaderName?: string;
@@ -7683,6 +7693,23 @@ async function startServer() {
     } catch (err: any) {
       res.status(400).json({ error: String(err?.message || 'Không lưu được cấu hình Motion Transfer.') });
     }
+  });
+
+  app.post('/api/studio/motion-transfer/config/test-hf', async (req, res) => {
+    try {
+      const spaceId = typeof req.body?.spaceId === 'string' ? req.body.spaceId : undefined;
+      const result = await testHuggingFaceSpaceConnection(spaceId);
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err: any) {
+      res.status(400).json({ ok: false, latencyMs: 0, message: String(err?.message || 'Kiểm tra Hugging Face Space thất bại.') });
+    }
+  });
+
+  app.get('/api/studio/motion-transfer/config/comfyui-workflow.json', (_req, res) => {
+    const wf = buildComfyUiWanAnimateWorkflowTemplate();
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="wan2.2-animate-comfyui-workflow.json"');
+    res.send(JSON.stringify(wf, null, 2));
   });
 
   app.post('/api/studio/motion-transfer/config/test-external', async (req, res) => {
@@ -10025,6 +10052,14 @@ async function startServer() {
         return res.status(400).json({ error: 'Tệp kết quả từ Google Flow quá nhỏ hoặc rỗng.' });
       }
 
+      if (sessionId === MOTION_FLOW_DIRECT_SESSION_ID) {
+        const matched = resolveDirectFlowJob(taskCode, finalBuffer);
+        if (!matched) {
+          return res.status(404).json({ error: `Không tìm thấy tác vụ Motion Transfer [${taskCode}] đang chờ.` });
+        }
+        return res.json({ ok: true, directMotionJob: true });
+      }
+
       const task = await uploadFlowClipForTask({
         sessionId,
         taskCode,
@@ -10099,6 +10134,14 @@ async function startServer() {
         return res.status(400).json({ error: `Tệp media tải về quá nhỏ (${buffer.byteLength} bytes).` });
       }
 
+      if (sessionId === MOTION_FLOW_DIRECT_SESSION_ID) {
+        const matched = resolveDirectFlowJob(taskCode, buffer);
+        if (!matched) {
+          return res.status(404).json({ error: `Không tìm thấy tác vụ Motion Transfer [${taskCode}] đang chờ.` });
+        }
+        return res.json({ ok: true, directMotionJob: true, byteLength: buffer.byteLength });
+      }
+
       const task = await uploadFlowClipForTask({
         sessionId,
         taskCode,
@@ -10124,6 +10167,10 @@ async function startServer() {
     const error = String(req.body?.error || 'Google Flow gặp lỗi.').trim();
     if (!sessionId || !taskCode) {
       return res.status(400).json({ error: 'Thiếu sessionId hoặc taskCode.' });
+    }
+    if (sessionId === MOTION_FLOW_DIRECT_SESSION_ID) {
+      const matched = rejectDirectFlowJob(taskCode, error);
+      return res.json({ ok: true, directMotionJob: matched });
     }
     const task = failFlowBridgeTask({ sessionId, taskCode, error });
     res.json({ ok: true, task });

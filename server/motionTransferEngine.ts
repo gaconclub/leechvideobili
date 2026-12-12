@@ -558,11 +558,14 @@ export function startMotionTransferJob(params: {
       ? params.preservationTier
       : 99;
   const adapterId: MotionTransferAdapterId =
+    params.adapterId === 'wan_hf_zerogpu' ||
+    params.adapterId === 'google_flow' ||
+    params.adapterId === 'muse2api' ||
     params.adapterId === 'alibaba_wan_animate' ||
     params.adapterId === 'gemini_veo' ||
     params.adapterId === 'external_v2v'
       ? params.adapterId
-      : 'muse2api';
+      : 'wan_hf_zerogpu';
 
   const cleanReplacements: CharacterReplacementConfig[] = (Array.isArray(params.replacements) ? params.replacements : [])
     .slice(0, 6)

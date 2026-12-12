@@ -1,6 +1,8 @@
 export type MotionPreservationTier = 95 | 97 | 99;
 
 export type MotionTransferAdapterId =
+  | 'wan_hf_zerogpu'
+  | 'google_flow'
   | 'muse2api'
   | 'alibaba_wan_animate'
   | 'gemini_veo'
@@ -317,6 +319,13 @@ export type ExternalV2VPresetId =
   | 'custom';
 
 export interface MotionTransferConfigPublic {
+  huggingFace: {
+    spaceId: string;
+    resolutionChoice: 'Low Res' | 'High Res';
+    hasTokens: boolean;
+    tokenCount: number;
+    maskedTokens: string[];
+  };
   externalV2V: {
     preset: ExternalV2VPresetId;
     endpointUrl: string;
@@ -340,5 +349,21 @@ export interface MotionCvInstallState {
   logs: string[];
   lastError?: string;
   completedAt?: number;
+}
+
+export interface FlowBridgeStatusSnapshot {
+  connected: boolean;
+  status: 'online' | 'busy' | 'offline';
+  token: string;
+  maskedToken: string;
+  lastHeartbeatAt: number | null;
+  extensionVersion: string;
+  latestVersion?: string;
+  activeTabUrl: string;
+  flowTabReady: boolean;
+  activeLease: { taskCode: string; sessionId: string; kind: 'image' | 'video' } | null;
+  pendingJobsCount: number;
+  stats: { completedImages: number; completedVideos: number; failedJobs: number };
+  recentLogs: Array<{ id: string; at: number; level: string; message: string }>;
 }
 
