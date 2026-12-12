@@ -6,6 +6,7 @@ import type {
   CharacterReplacementConfig,
   MotionMapDocument,
   MotionPreservationTier,
+  MotionSceneBackgroundConfig,
   MotionSegmentJobState,
   MotionTransferAdapterId,
   MotionTransferJob,
@@ -32,6 +33,7 @@ export const MOTION_JOBS_DIR = path.join(process.cwd(), 'data', 'motion_transfer
 interface InternalMotionTransferJobRecord {
   publicJob: MotionTransferJob;
   replacementsFull: CharacterReplacementConfig[];
+  sceneBackgroundFull?: MotionSceneBackgroundConfig;
   workDir: string;
 }
 
@@ -354,6 +356,20 @@ async function processJobSegments(
     }
 
     let previousTailFrameDataUrl: string | undefined;
+    let establishedSceneAnchorDataUrl: string | undefined;
+    const seg1KeyframePath = resolveConfinedPath(jobArtifactsDir, 'keyframe_replaced_1.png');
+    if (
+      rec.sceneBackgroundFull?.enabled &&
+      rec.sceneBackgroundFull.lockConsistency !== false &&
+      fs.existsSync(seg1KeyframePath)
+    ) {
+      try {
+        establishedSceneAnchorDataUrl = `data:image/png;base64,${fs.readFileSync(seg1KeyframePath).toString('base64')}`;
+      } catch {
+        // ignore
+      }
+    }
+
     const totalCount = motionMap.segments.length;
     let processedCount = 0;
 
@@ -366,6 +382,13 @@ async function processJobSegments(
         segmentClipPaths.set(seg.segmentIndex, outSegPath);
         const tailJpg = resolveConfinedPath(jobArtifactsDir, `tail_${seg.segmentIndex}.jpg`);
         previousTailFrameDataUrl = await extractLastFrameDataUrl(outSegPath, tailJpg);
+        if (seg.segmentIndex === 1 && !establishedSceneAnchorDataUrl && fs.existsSync(seg1KeyframePath)) {
+          try {
+            establishedSceneAnchorDataUrl = `data:image/png;base64,${fs.readFileSync(seg1KeyframePath).toString('base64')}`;
+          } catch {
+            // ignore
+          }
+        }
         continue;
       }
 
@@ -394,10 +417,15 @@ async function processJobSegments(
           outKeyframePath: replacedKeyframePath,
           segment: seg,
           replacements: rec.replacementsFull,
+          sceneBackground: rec.sceneBackgroundFull,
           preservationTier: job.preservationTier,
           previousTailFrameDataUrl,
+          establishedSceneAnchorDataUrl: seg.segmentIndex > 1 ? establishedSceneAnchorDataUrl : undefined,
           aspectRatio: motionMap.source.aspectRatio,
         });
+        if (seg.segmentIndex === 1 && kfResult.dataUrl) {
+          establishedSceneAnchorDataUrl = kfResult.dataUrl;
+        }
         if (kfResult.warning) {
           job.warnings = Array.from(new Set([...job.warnings, kfResult.warning]));
         }
@@ -424,6 +452,7 @@ async function processJobSegments(
           motionMap,
           segment: seg,
           replacements: rec.replacementsFull,
+          sceneBackground: rec.sceneBackgroundFull,
           preservationTier: job.preservationTier,
           replacedKeyframePath,
           replacedKeyframeDataUrl: kfResult.dataUrl,
@@ -538,6 +567,7 @@ async function processJobSegments(
 export function startMotionTransferJob(params: {
   mapId: string;
   replacements: CharacterReplacementConfig[];
+  sceneBackground?: MotionSceneBackgroundConfig;
   preservationTier?: MotionPreservationTier;
   adapterId?: MotionTransferAdapterId;
   keepSourceAudio?: boolean;
@@ -551,7 +581,9 @@ export function startMotionTransferJob(params: {
   ensureDir(MOTION_JOBS_DIR);
   const jobId = `mtjob_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const workDir = resolveConfinedPath(MOTION_JOBS_DIR, jobId);
+  const jobArtifactsDir = resolveConfinedPath(workDir, 'artifacts');
   ensureDir(workDir);
+  ensureDir(jobArtifactsDir);
 
   const preservationTier: MotionPreservationTier =
     params.preservationTier === 95 || params.preservationTier === 97 || params.preservationTier === 99
@@ -589,6 +621,37 @@ export function startMotionTransferJob(params: {
       },
     }));
 
+  const rawBg = params.sceneBackground;
+  let cleanSceneBackground: MotionSceneBackgroundConfig | undefined;
+  let bgPreviewUrl: string | undefined;
+  let hasBackgroundImage = false;
+  if (rawBg && rawBg.enabled) {
+    const rawImg = typeof rawBg.imageDataUrl === 'string' ? rawBg.imageDataUrl.trim() : '';
+    const bgMatch = rawImg.match(/^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/);
+    if (bgMatch) {
+      try {
+        const masterBgPath = resolveConfinedPath(jobArtifactsDir, 'background_master.png');
+        fs.writeFileSync(masterBgPath, Buffer.from(bgMatch[1], 'base64'));
+        hasBackgroundImage = true;
+        bgPreviewUrl = `/api/studio/motion-transfer/jobs/${jobId}/artifacts/background_master.png`;
+      } catch {
+        hasBackgroundImage = false;
+      }
+    }
+    const cleanDesc = String(rawBg.description || '').trim();
+    if (hasBackgroundImage || cleanDesc) {
+      const sourceMode =
+        rawBg.sourceMode === 'uploaded' || rawBg.sourceMode === 'ai_generated' ? rawBg.sourceMode : 'original';
+      cleanSceneBackground = {
+        enabled: true,
+        imageDataUrl: hasBackgroundImage ? rawImg : undefined,
+        description: cleanDesc,
+        lockConsistency: rawBg.lockConsistency !== false,
+        sourceMode,
+      };
+    }
+  }
+
   const segments: MotionSegmentJobState[] = motionMap.segments.map((seg) => ({
     segmentIndex: seg.segmentIndex,
     startSec: seg.startSec,
@@ -613,6 +676,16 @@ export function startMotionTransferJob(params: {
     sourceDurationSec: motionMap.source.durationSec,
     sourceFps: motionMap.source.fps,
     motionControlVideoUrl: motionMap.motionControlVideoUrl,
+    sceneBackground: cleanSceneBackground
+      ? {
+          enabled: true,
+          description: cleanSceneBackground.description,
+          lockConsistency: cleanSceneBackground.lockConsistency,
+          sourceMode: cleanSceneBackground.sourceMode,
+          hasBackgroundImage,
+          backgroundPreviewUrl: bgPreviewUrl,
+        }
+      : undefined,
     replacements: cleanReplacements.map((r) => ({
       targetCharId: r.targetCharId,
       enabled: r.enabled,
@@ -631,6 +704,7 @@ export function startMotionTransferJob(params: {
   const rec: InternalMotionTransferJobRecord = {
     publicJob,
     replacementsFull: cleanReplacements,
+    sceneBackgroundFull: cleanSceneBackground,
     workDir,
   };
   activeTransferJobs.set(jobId, rec);

@@ -9,6 +9,7 @@ import type {
   MotionFramePoseSample,
   MotionJointPoint,
   MotionMapDocument,
+  MotionSceneBackgroundConfig,
   MotionSegmentCharacterTrack,
   MotionTimelineSegment,
   MotionTrackCharacter,
@@ -1235,7 +1236,8 @@ export function resolveMotionMapArtifactPath(mapId: string, relArtifactPath: str
 export function buildMotionControlDirectiveForSegment(
   segment: MotionTimelineSegment,
   replacements: CharacterReplacementConfig[],
-  preservationTier: 95 | 97 | 99
+  preservationTier: 95 | 97 | 99,
+  sceneBackground?: MotionSceneBackgroundConfig
 ): string {
   const activeRepMap = new Map(replacements.filter((r) => r.enabled).map((r) => [r.targetCharId, r]));
   const trackLines = segment.characterTracks.map((tr) => {
@@ -1246,11 +1248,22 @@ export function buildMotionControlDirectiveForSegment(
     return `${tr.charId}: ${idInstruction}. Start pose: ${tr.startPose}. Peak pose: ${tr.peakPose}. End pose: ${tr.endPose}. Limbs: ${tr.limbSummary}. Gaze/Expression: ${tr.gazeAndExpression}.`;
   });
 
+  const hasUnifiedBg = Boolean(
+    sceneBackground?.enabled && (sceneBackground.imageDataUrl || sceneBackground.description?.trim())
+  );
+  const settingLine = hasUnifiedBg
+    ? `UNIFIED LOCKED ENVIRONMENT ACROSS ALL SCENES: "${sceneBackground?.description?.trim() || 'Exact scene setting shown in the Unified Master Background Plate'}". ${
+        sceneBackground?.lockConsistency !== false
+          ? 'Keep background architecture, walls, floor, props, sky, color palette, and lighting 100% IDENTICAL across every segment with ZERO environmental drift.'
+          : ''
+      }`
+    : `Setting & Props: ${segment.settingAndProps}. Lighting: ${segment.lightingNote}.`;
+
   return [
     `VIDEO-TO-VIDEO MOTION LOCK (Target Fidelity Tier ${preservationTier}%):`,
     `Duration: ${segment.durationSec.toFixed(2)}s (${segment.startSec.toFixed(2)}s–${segment.endSec.toFixed(2)}s).`,
     `Camera: ${segment.cameraAngle}, ${segment.cameraMovement}. Do NOT change framing or camera path.`,
-    `Setting & Props: ${segment.settingAndProps}. Lighting: ${segment.lightingNote}.`,
+    settingLine,
     `Action Sequence (DO NOT add, skip, or reorder actions): ${segment.actionSequence.join(' -> ')}.`,
     `Interactions: ${segment.interactionSummary}.`,
     ...trackLines,
