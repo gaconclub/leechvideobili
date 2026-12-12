@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.71",
+    "date": "12/12/2026",
+    "title": "feat(motion): add video-to-video motion transfer engine and analyzer",
+    "changes": [
+      "feat(motion): add video-to-video motion transfer engine and analyzer"
+    ]
+  },
+  {
     "version": "1.0.70",
     "date": "11/12/2026",
     "title": "feat(ai): upgrade Gemini models and add local motion analysis",

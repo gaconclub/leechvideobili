@@ -1012,3 +1012,6 @@ export interface DerivativeJobState {
   error?: string;
   warnings?: string[];
 }
+
+export * from './motionTransfer';
+
