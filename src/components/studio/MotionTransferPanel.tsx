@@ -9,15 +9,19 @@ import {
   Download,
   Eye,
   Film,
+  KeyRound,
   Layers,
-  Library,
   Loader2,
   Lock,
+  PackagePlus,
   Play,
+  Plug,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Upload,
   UserCheck,
   Video,
@@ -25,10 +29,13 @@ import {
 } from 'lucide-react';
 import type {
   CharacterReplacementConfig,
+  ExternalV2VPresetId,
+  MotionCvInstallState,
   MotionMapDocument,
   MotionPreservationTier,
   MotionTransferAdapterId,
   MotionTransferCapabilities,
+  MotionTransferConfigPublic,
   MotionTransferJob,
   StudioLibraryVideoItem,
   StudioSavedCharacter,
@@ -40,6 +47,44 @@ import {
   parseJsonSafe,
   uploadMediaFileToStudio,
 } from './studioConfig';
+
+const EXTERNAL_V2V_PRESETS: {
+  id: ExternalV2VPresetId;
+  label: string;
+  sampleUrl: string;
+  authHeader: string;
+}[] = [
+  {
+    id: 'comfyui_local',
+    label: 'ComfyUI Cục bộ (127.0.0.1:8188)',
+    sampleUrl: 'http://127.0.0.1:8188/v2v',
+    authHeader: 'Authorization',
+  },
+  {
+    id: 'fal_wan_v2v',
+    label: 'Fal.ai Wan / ControlNet V2V',
+    sampleUrl: 'https://queue.fal.run/fal-ai/wan-v2.2-v2v',
+    authHeader: 'Authorization',
+  },
+  {
+    id: 'kling_motion',
+    label: 'Kling Motion Control Webhook',
+    sampleUrl: 'https://api.klingai.com/v1/videos/motion-control',
+    authHeader: 'Authorization',
+  },
+  {
+    id: 'runway_gen4',
+    label: 'Runway Gen-3 / Gen-4 Video-to-Video',
+    sampleUrl: 'https://api.dev.runwayml.com/v1/video_to_video',
+    authHeader: 'Authorization',
+  },
+  {
+    id: 'custom',
+    label: 'Custom Webhook URL khác',
+    sampleUrl: '',
+    authHeader: 'Authorization',
+  },
+];
 
 interface SourceVideoCandidate {
   assetId: string;
@@ -89,7 +134,19 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
   const videoUploadRef = useRef<HTMLInputElement | null>(null);
 
   const [capabilities, setCapabilities] = useState<MotionTransferCapabilities | null>(null);
-  const [showTechDetails, setShowTechDetails] = useState(false);
+  const [showTechDetails, setShowTechDetails] = useState(true);
+  const [motionConfig, setMotionConfig] = useState<MotionTransferConfigPublic | null>(null);
+  const [cvInstallState, setCvInstallState] = useState<MotionCvInstallState | null>(null);
+
+  const [extPresetDraft, setExtPresetDraft] = useState<ExternalV2VPresetId>('comfyui_local');
+  const [extUrlDraft, setExtUrlDraft] = useState('');
+  const [extHeaderDraft, setExtHeaderDraft] = useState('Authorization');
+  const [extApiKeyDraft, setExtApiKeyDraft] = useState('');
+  const [dashscopeKeyDraft, setDashscopeKeyDraft] = useState('');
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [testingExternal, setTestingExternal] = useState(false);
+  const [configNotice, setConfigNotice] = useState('');
+  const [configError, setConfigError] = useState('');
 
   const [sourceVideo, setSourceVideo] = useState<SourceVideoCandidate | null>(preselectedSource || null);
   const [isUploadingVideo, setIsUploadingVideo] = useState(false);
@@ -122,14 +179,32 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
 
   const fetchCapabilitiesAndMaps = async () => {
     try {
-      const [capRes, mapsRes, jobsRes] = await Promise.all([
+      const [capRes, cfgRes, cvRes, mapsRes, jobsRes] = await Promise.all([
         fetch('/api/studio/motion-transfer/capabilities'),
+        fetch('/api/studio/motion-transfer/config'),
+        fetch('/api/studio/motion-transfer/install-cv/status'),
         fetch('/api/studio/motion-transfer/maps'),
         fetch('/api/studio/motion-transfer/jobs'),
       ]);
       if (capRes.ok) {
         const capData = await parseJsonSafe<MotionTransferCapabilities>(capRes);
         if (capData) setCapabilities(capData);
+      }
+      if (cfgRes.ok) {
+        const cfgData = await parseJsonSafe<{ config?: MotionTransferConfigPublic }>(cfgRes);
+        if (cfgData?.config) {
+          setMotionConfig(cfgData.config);
+          setExtPresetDraft(cfgData.config.externalV2V.preset);
+          setExtUrlDraft(cfgData.config.externalV2V.endpointUrl);
+          setExtHeaderDraft(cfgData.config.externalV2V.authHeaderName || 'Authorization');
+          if (cfgData.config.externalV2V.endpointUrl && !customExternalEndpoint) {
+            setCustomExternalEndpoint(cfgData.config.externalV2V.endpointUrl);
+          }
+        }
+      }
+      if (cvRes.ok) {
+        const cvData = await parseJsonSafe<{ state?: MotionCvInstallState }>(cvRes);
+        if (cvData?.state) setCvInstallState(cvData.state);
       }
       if (mapsRes.ok) {
         const mData = await parseJsonSafe<{ maps?: MotionMapDocument[] }>(mapsRes);
@@ -150,6 +225,108 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
   useEffect(() => {
     void fetchCapabilitiesAndMaps();
   }, []);
+
+  // Poll CV installer status while running
+  useEffect(() => {
+    if (!cvInstallState?.running) return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch('/api/studio/motion-transfer/install-cv/status');
+        if (!res.ok) return;
+        const data = await parseJsonSafe<{ state?: MotionCvInstallState }>(res);
+        if (data?.state) {
+          setCvInstallState(data.state);
+          if (!data.state.running) {
+            void fetchCapabilitiesAndMaps();
+          }
+        }
+      } catch {
+        // ignore transient error
+      }
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [cvInstallState?.running]);
+
+  const handleStartCvInstall = async (bundle: 'core_cv' | 'face_id') => {
+    setConfigError('');
+    setConfigNotice('');
+    try {
+      const res = await fetch('/api/studio/motion-transfer/install-cv', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle }),
+      });
+      const data = await parseJsonSafe<{ state?: MotionCvInstallState; error?: string }>(res);
+      if (!res.ok || !data?.state) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setCvInstallState(data.state);
+    } catch (err: any) {
+      setConfigError(String(err?.message || 'Không khởi chạy được cài đặt Python CV.'));
+    }
+  };
+
+  const handleSaveExternalAndDashscopeConfig = async (opts?: {
+    clearExternalApiKey?: boolean;
+    clearDashscopeApiKey?: boolean;
+  }) => {
+    setSavingConfig(true);
+    setConfigError('');
+    setConfigNotice('');
+    try {
+      const res = await fetch('/api/studio/motion-transfer/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          externalPreset: extPresetDraft,
+          externalEndpointUrl: extUrlDraft.trim(),
+          externalAuthHeaderName: extHeaderDraft.trim() || 'Authorization',
+          externalApiKey: extApiKeyDraft.trim() || undefined,
+          clearExternalApiKey: Boolean(opts?.clearExternalApiKey),
+          dashscopeApiKey: dashscopeKeyDraft.trim() || undefined,
+          clearDashscopeApiKey: Boolean(opts?.clearDashscopeApiKey),
+        }),
+      });
+      const data = await parseJsonSafe<{ config?: MotionTransferConfigPublic; error?: string }>(res);
+      if (!res.ok || !data?.config) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setMotionConfig(data.config);
+      setExtApiKeyDraft('');
+      setDashscopeKeyDraft('');
+      if (data.config.externalV2V.endpointUrl) {
+        setCustomExternalEndpoint(data.config.externalV2V.endpointUrl);
+      }
+      setConfigNotice('Đã lưu cấu hình API & Key trên máy chủ (mã hóa hiển thị).');
+      void fetchCapabilitiesAndMaps();
+    } catch (err: any) {
+      setConfigError(String(err?.message || 'Không lưu được cấu hình API.'));
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleTestExternalConnection = async () => {
+    setTestingExternal(true);
+    setConfigError('');
+    setConfigNotice('');
+    try {
+      const res = await fetch('/api/studio/motion-transfer/config/test-external', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpointUrl: extUrlDraft.trim() }),
+      });
+      const data = await parseJsonSafe<{ ok?: boolean; message?: string }>(res);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.message || `HTTP ${res.status}`);
+      }
+      setConfigNotice(data.message || 'Kết nối tới External V2V API thành công!');
+    } catch (err: any) {
+      setConfigError(String(err?.message || 'Không kết nối được tới External V2V API.'));
+    } finally {
+      setTestingExternal(false);
+    }
+  };
 
   // Initialize replacement config entries when Motion Map changes
   useEffect(() => {
@@ -325,8 +502,9 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
       setErrorMsg('Vui lòng chọn ít nhất 1 nhân vật nguồn và nạp ảnh khuôn mặt / toàn thân / trang phục thay thế.');
       return;
     }
-    if (adapterId === 'external_v2v' && !customExternalEndpoint.trim()) {
-      setErrorMsg('Vui lòng nhập URL Endpoint External V2V API.');
+    const resolvedExtUrl = (customExternalEndpoint || motionConfig?.externalV2V.endpointUrl || '').trim();
+    if (adapterId === 'external_v2v' && !resolvedExtUrl) {
+      setErrorMsg('Vui lòng nhập URL Endpoint External V2V API hoặc lưu trước trong bảng Cài đặt thư viện & API.');
       return;
     }
 
@@ -457,50 +635,320 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
           </div>
         </div>
 
-        {showTechDetails && capabilities && (
-          <div className="pt-3 border-t border-slate-200/80 dark:border-slate-400/15 space-y-2.5 text-xs">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 space-y-1">
-                <div className="font-bold text-slate-800 dark:text-slate-100">FFmpeg Motion &amp; Verify Engine</div>
-                <div className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                  {capabilities.ffmpegAvailable
-                    ? `Sẵn sàng (scdet: ${capabilities.ffmpegFilters.scdet ? 'Có' : 'Không'} · mestimate: ${capabilities.ffmpegFilters.mestimate ? 'Có' : 'Không'} · ssim: ${capabilities.ffmpegFilters.ssim ? 'Có' : 'Không'})`
-                    : 'Chưa phát hiện FFmpeg'}
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] tabular-nums">
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+              capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe ? (
+              <CheckCircle2 className="w-3.5 h-3.5" />
+            ) : (
+              <PackagePlus className="w-3.5 h-3.5" />
+            )}
+            <span>
+              OpenCV + MediaPipe:{' '}
+              {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe ? 'Đã cài trên máy' : 'Chưa cài'}
+            </span>
+          </div>
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+              capabilities?.pythonPackages.insightface
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <span>InsightFace: {capabilities?.pythonPackages.insightface ? 'Đã cài' : 'Tùy chọn (chưa cài)'}</span>
+          </div>
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+              motionConfig?.dashscope.hasKey
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <span>Alibaba DashScope: {motionConfig?.dashscope.hasKey ? motionConfig.dashscope.maskedKey : 'Chưa có key'}</span>
+          </div>
+          <div
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+              motionConfig?.externalV2V.endpointUrl
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <span>External V2V API: {motionConfig?.externalV2V.endpointUrl ? 'Đã lưu URL' : 'Chưa kết nối'}</span>
+          </div>
+        </div>
+
+        {showTechDetails && (
+          <div className="pt-3 border-t border-slate-200/80 dark:border-slate-400/15 space-y-3 text-xs">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+              {/* Column A: One-Click Local Python CV Packages Installer */}
+              <div className="lg:col-span-5 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
+                    <Cpu className="w-4 h-4 text-cyan-600 dark:text-cyan-300" />
+                    <span>1. Cài thư viện CV trên máy (.venv-vieneu)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void fetchCapabilitiesAndMaps()}
+                    title="Kiểm tra lại thư viện trên máy"
+                    className="p-1 text-slate-400 hover:text-cyan-500 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
                 </div>
+
+                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  {[
+                    { name: 'opencv-python (cv2)', ok: Boolean(capabilities?.pythonPackages.cv2) },
+                    { name: 'mediapipe (Pose 33đ)', ok: Boolean(capabilities?.pythonPackages.mediapipe) },
+                    { name: 'numpy', ok: Boolean(capabilities?.pythonPackages.numpy) },
+                    { name: 'insightface (Face ID)', ok: Boolean(capabilities?.pythonPackages.insightface) },
+                  ].map((pkg) => (
+                    <div
+                      key={pkg.name}
+                      className="flex items-center justify-between px-2 py-1 rounded-lg bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20"
+                    >
+                      <span className="font-mono text-[10px] text-slate-700 dark:text-slate-200 truncate">{pkg.name}</span>
+                      <span
+                        className={`font-semibold text-[10px] shrink-0 ${
+                          pkg.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {pkg.ok ? 'Đã cài' : 'Thiếu'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(cvInstallState?.running)}
+                    onClick={() => void handleStartCvInstall('core_cv')}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-500 hover:brightness-110 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    {cvInstallState?.running && cvInstallState.bundle === 'core_cv' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <PackagePlus className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe
+                        ? 'Cài lại OpenCV + MediaPipe'
+                        : 'Cài OpenCV + MediaPipe'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={Boolean(cvInstallState?.running)}
+                    onClick={() => void handleStartCvInstall('face_id')}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-slate-200/80 dark:bg-white/10 hover:bg-indigo-500/20 disabled:opacity-50 text-slate-800 dark:text-slate-100 text-[11px] font-semibold cursor-pointer"
+                  >
+                    {cvInstallState?.running && cvInstallState.bundle === 'face_id' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <PackagePlus className="w-3.5 h-3.5" />
+                    )}
+                    <span>Cài InsightFace (Face ID)</span>
+                  </button>
+                </div>
+
+                {cvInstallState && (cvInstallState.running || cvInstallState.logs.length > 0) && (
+                  <div className="p-2 rounded-lg bg-slate-900 text-slate-100 text-[10px] space-y-1">
+                    <div className="flex items-center justify-between font-semibold">
+                      <span className="truncate">{cvInstallState.message}</span>
+                      <span className="font-mono tabular-nums">{cvInstallState.progress}%</span>
+                    </div>
+                    {cvInstallState.running && (
+                      <div className="h-1 w-full rounded-full bg-slate-700 overflow-hidden">
+                        <div
+                          className="h-full bg-cyan-400 transition-all"
+                          style={{ width: `${Math.max(5, cvInstallState.progress)}%` }}
+                        />
+                      </div>
+                    )}
+                    {cvInstallState.logs.length > 0 && (
+                      <div className="max-h-20 overflow-y-auto font-mono text-[9px] text-slate-300 space-y-0.5 pt-1 border-t border-slate-700/70">
+                        {cvInstallState.logs.slice(-6).map((line, i) => (
+                          <div key={i} className="truncate">
+                            {line}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 space-y-1">
-                <div className="font-bold text-slate-800 dark:text-slate-100">Python OpenCV / MediaPipe</div>
-                <div className="text-[11px] text-slate-600 dark:text-slate-300">
-                  {capabilities.pythonPackages.cv2 && capabilities.pythonPackages.mediapipe
-                    ? 'Đã cài OpenCV + MediaPipe Pose 33 điểm'
-                    : `Đang chạy FFmpeg Hybrid + Vision AI (cv2: ${capabilities.pythonPackages.cv2 ? 'Có' : 'Thiếu'}, mediapipe: ${capabilities.pythonPackages.mediapipe ? 'Có' : 'Thiếu'})`}
+
+              {/* Column B: External Native V2V API & DashScope Key */}
+              <div className="lg:col-span-7 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
+                    <Plug className="w-4 h-4 text-indigo-600 dark:text-indigo-300" />
+                    <span>2. Kết nối API Video-to-Video ngoài &amp; DashScope Key</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
+                  >
+                    Mở Gemini / Muse2API Pool
+                  </button>
                 </div>
-              </div>
-              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 space-y-1">
-                <div className="font-bold text-slate-800 dark:text-slate-100">Model Adapter khả dụng</div>
-                <div className="text-[11px] text-slate-600 dark:text-slate-300">
-                  {capabilities.adapters
-                    .filter((a) => a.ready)
-                    .map((a) => a.id)
-                    .join(' · ') || 'Cần cấu hình ít nhất 1 AI'}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                      Dịch vụ Video-to-Video (Preset)
+                    </span>
+                    <select
+                      value={extPresetDraft}
+                      onChange={(e) => {
+                        const nextId = e.target.value as ExternalV2VPresetId;
+                        setExtPresetDraft(nextId);
+                        const meta = EXTERNAL_V2V_PRESETS.find((p) => p.id === nextId);
+                        if (meta?.sampleUrl) setExtUrlDraft(meta.sampleUrl);
+                        if (meta?.authHeader) setExtHeaderDraft(meta.authHeader);
+                      }}
+                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                    >
+                      {EXTERNAL_V2V_PRESETS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                      Header xác thực (mặc định Authorization)
+                    </span>
+                    <input
+                      type="text"
+                      value={extHeaderDraft}
+                      onChange={(e) => setExtHeaderDraft(e.target.value)}
+                      placeholder="Authorization"
+                      className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                    />
+                  </label>
                 </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                      URL External V2V Endpoint
+                    </span>
+                    <input
+                      type="url"
+                      value={extUrlDraft}
+                      onChange={(e) => setExtUrlDraft(e.target.value)}
+                      placeholder="http://127.0.0.1:8188/v2v hoặc https://..."
+                      className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                      <span>API Key External V2V</span>
+                      {motionConfig?.externalV2V.hasApiKey && (
+                        <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                          {motionConfig.externalV2V.maskedApiKey}
+                        </span>
+                      )}
+                    </span>
+                    <input
+                      type="password"
+                      value={extApiKeyDraft}
+                      onChange={(e) => setExtApiKeyDraft(e.target.value)}
+                      placeholder={
+                        motionConfig?.externalV2V.hasApiKey
+                          ? 'Để trống nếu giữ nguyên key cũ...'
+                          : 'Nhập Bearer Token / API Key...'
+                      }
+                      className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                {/* Inline Alibaba DashScope Key Override */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end pt-1 border-t border-slate-200/70 dark:border-slate-700/60">
+                  <label className="sm:col-span-7 space-y-1">
+                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1">
+                        <KeyRound className="w-3 h-3 text-amber-500" />
+                        <span>Alibaba DASHSCOPE_API_KEY (cho Wan Animate)</span>
+                      </span>
+                      {motionConfig?.dashscope.hasKey && (
+                        <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                          {motionConfig.dashscope.maskedKey}
+                        </span>
+                      )}
+                    </span>
+                    <input
+                      type="password"
+                      value={dashscopeKeyDraft}
+                      onChange={(e) => setDashscopeKeyDraft(e.target.value)}
+                      placeholder={
+                        motionConfig?.dashscope.hasKey
+                          ? 'Đã có key — nhập mới để thay thế...'
+                          : 'Dán khóa sk-... từ Alibaba Model Studio...'
+                      }
+                      className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none"
+                    />
+                  </label>
+
+                  <div className="sm:col-span-5 flex flex-wrap gap-1.5 justify-end">
+                    <button
+                      type="button"
+                      disabled={savingConfig}
+                      onClick={() => void handleSaveExternalAndDashscopeConfig()}
+                      className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      {savingConfig ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                      <span>Lưu cấu hình</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={testingExternal || !extUrlDraft.trim()}
+                      onClick={() => void handleTestExternalConnection()}
+                      className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold cursor-pointer disabled:opacity-45"
+                    >
+                      {testingExternal ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plug className="w-3 h-3" />}
+                      <span>Test</span>
+                    </button>
+                    {(motionConfig?.externalV2V.hasApiKey || motionConfig?.dashscope.source === 'ui_saved') && (
+                      <button
+                        type="button"
+                        title="Xóa Key đã lưu trên App"
+                        onClick={() =>
+                          void handleSaveExternalAndDashscopeConfig({
+                            clearExternalApiKey: Boolean(motionConfig?.externalV2V.hasApiKey),
+                            clearDashscopeApiKey: motionConfig?.dashscope.source === 'ui_saved',
+                          })
+                        }
+                        className="inline-flex items-center justify-center h-8 w-8 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-600 dark:text-rose-300 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {configNotice && (
+                  <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">{configNotice}</p>
+                )}
+                {configError && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">{configError}</p>
+                )}
               </div>
             </div>
-
-            {capabilities.missingRequirements.length > 0 && (
-              <div className="p-2.5 rounded-xl bg-amber-500/8 border border-amber-500/30 space-y-1.5">
-                <div className="text-[11px] font-bold text-amber-800 dark:text-amber-200">
-                  Thông tin minh bạch về thư viện / API nâng cao đang thiếu hoặc tùy chọn:
-                </div>
-                <ul className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300 list-disc pl-4">
-                  {capabilities.missingRequirements.map((req, i) => (
-                    <li key={i}>
-                      <strong>{req.component}:</strong> {req.recommendation}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
           </div>
         )}
       </div>

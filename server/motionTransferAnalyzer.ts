@@ -26,6 +26,7 @@ import {
 } from './geminiPool';
 import { getMuse2ApiStatus } from './muse2api';
 import { getAlibabaModelStudioStatus } from './alibabaModelStudio';
+import { getExternalV2VRuntimeSettings } from './motionTransferConfig';
 
 export const MOTION_MAPS_DIR = path.join(process.cwd(), 'data', 'motion_maps');
 
@@ -96,6 +97,11 @@ function spawnAsync(
 }
 
 let cachedPythonBin: string | null | undefined;
+export function resetMotionTransferPythonCache(): void {
+  cachedPythonBin = undefined;
+  cachedPythonPkgInfo = null;
+}
+
 async function resolvePythonBin(): Promise<string | null> {
   if (cachedPythonBin !== undefined) return cachedPythonBin;
   const candidates = [
@@ -203,6 +209,8 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
   const hasGemini = hasAnyEnabledGeminiAccount();
   const hasAlibaba = Boolean(alibabaStatus?.configured);
   const hasMuse = Boolean(museStatus?.ready);
+  const extSettings = getExternalV2VRuntimeSettings();
+  const hasExternalV2V = Boolean(extSettings.endpointUrl.trim());
 
   const missingRequirements: MotionTransferCapabilities['missingRequirements'] = [];
   if (!pythonPackages.cv2 || !pythonPackages.mediapipe) {
@@ -211,7 +219,7 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
       type: 'python_package',
       requiredFor: 'Trích xuất khớp xương 33 điểm (Pose Landmarks) & Dense Optical Flow từng frame tốc độ cao ngay trên máy.',
       recommendation:
-        'Hệ thống đang chạy chế độ lai FFmpeg (mestimate/edgedetect/scdet + tblend) + Vision AI. Nếu muốn mở khóa MediaPipe Pose 33 điểm cục bộ, cài: pip install opencv-python mediapipe numpy',
+        'Bấm nút "Cài OpenCV + MediaPipe" ngay trên app để tự động cài vào môi trường máy chủ (.venv-vieneu).',
     });
   }
   if (!pythonPackages.insightface) {
@@ -219,7 +227,7 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
       component: 'insightface (tùy chọn nhận diện khuôn mặt chuyên sâu)',
       type: 'python_package',
       requiredFor: 'Đo độ giống Face Embedding chuyên sâu ở bước kiểm định tự động.',
-      recommendation: 'Không bắt buộc; mặc định dùng FFmpeg SSIM + Edge Silhouette + Gemini Vision Audit.',
+      recommendation: 'Không bắt buộc; có thể bấm "Cài InsightFace" trong bảng Cài đặt CV nếu cần.',
     });
   }
   if (!hasAlibaba) {
@@ -228,16 +236,18 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
       type: 'paid_v2v_api',
       requiredFor: 'Điều khiển video-to-video trực tiếp qua Alibaba Wan 2.2 Animate / Wan I2V.',
       recommendation:
-        'Cấu hình DASHSCOPE_API_KEY trong Settings > Secrets (khoảng ~$0.05–$0.15/clip 5s tùy model) nếu muốn dùng Adapter Alibaba.',
+        'Nhập trực tiếp DASHSCOPE_API_KEY ngay trong bảng "Cài đặt thư viện & API ngoài" bên trên.',
     });
   }
-  missingRequirements.push({
-    component: 'API Video-to-Video Native (Kling Motion Control / Runway Gen-3/4 / ComfyUI VACE/AnimateDiff)',
-    type: 'paid_v2v_api',
-    requiredFor: 'Nhận thẳng video gốc + skeleton video làm điều kiện pixel-to-pixel để giữ chuyển động tới ~95-99%.',
-    recommendation:
-      'Muse2API mặc định chỉ nhận ảnh tham chiếu + prompt (Image-to-Video chaining). Muốn nhận trực tiếp video điều khiển thô, chọn Adapter "External V2V API" và nối webhook Kling/Runway/Fal.ai/ComfyUI của bạn.',
-  });
+  if (!hasExternalV2V) {
+    missingRequirements.push({
+      component: 'API Video-to-Video Native (ComfyUI Local / Kling Motion / Runway / Fal.ai)',
+      type: 'paid_v2v_api',
+      requiredFor: 'Nhận thẳng video gốc + skeleton video làm điều kiện pixel-to-pixel để giữ chuyển động tới ~95-99%.',
+      recommendation:
+        'Dán URL ComfyUI cục bộ (http://127.0.0.1:8188/...) hoặc webhook V2V + API Key ngay trong phần Cấu hình External V2V.',
+    });
+  }
 
   return {
     pythonBin,
@@ -261,7 +271,9 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
         nativeVideoConditioning: true,
         detail:
           'Ưu tiên Wan Animate Character Swap / Wan I2V với khung hình khóa tư thế + mô tả chuyển động chuẩn xác.',
-        estimatedCostNote: hasAlibaba ? 'Tính phí theo token/giây DashScope' : 'Thiếu DASHSCOPE_API_KEY',
+        estimatedCostNote: hasAlibaba
+          ? `Sẵn sàng (${alibabaStatus?.keySource === 'ui_saved' ? 'Key lưu trên App' : 'ENV Key'})`
+          : 'Thiếu DASHSCOPE_API_KEY',
       },
       {
         id: 'gemini_veo',
@@ -274,11 +286,13 @@ export async function getMotionTransferCapabilities(): Promise<MotionTransferCap
       {
         id: 'external_v2v',
         label: 'External V2V Webhook / ComfyUI / Kling / Runway',
-        ready: true,
+        ready: hasExternalV2V,
         nativeVideoConditioning: true,
         detail:
           'Gửi trực tiếp clip gốc + control pose video + ảnh nhân vật + Motion Map JSON tới endpoint Video-to-Video chuyên dụng bên ngoài.',
-        estimatedCostNote: 'Phụ thuộc dịch vụ V2V bạn cấu hình',
+        estimatedCostNote: hasExternalV2V
+          ? `Đã lưu: ${extSettings.endpointUrl}`
+          : 'Chưa lưu URL External V2V',
       },
     ],
     missingRequirements,

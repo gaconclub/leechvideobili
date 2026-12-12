@@ -24,6 +24,7 @@ import {
 import { generateVideoBufferViaMuse2Api, getMuse2ApiStatus } from './muse2api';
 import { generateVideoBufferViaAlibabaQwen, getAlibabaModelStudioStatus } from './alibabaModelStudio';
 import { buildMotionControlDirectiveForSegment } from './motionTransferAnalyzer';
+import { getExternalV2VRuntimeSettings } from './motionTransferConfig';
 
 function spawnAsync(
   bin: string,
@@ -349,7 +350,9 @@ export async function renderMotionSegmentWithAdapter(params: {
   let executionMode = '';
 
   if (params.adapterId === 'external_v2v') {
-    const endpointUrl = assertSafeExternalV2VEndpoint(params.customExternalEndpoint || '');
+    const savedExt = getExternalV2VRuntimeSettings();
+    const targetUrl = (params.customExternalEndpoint || savedExt.endpointUrl || '').trim();
+    const endpointUrl = assertSafeExternalV2VEndpoint(targetUrl);
     const payload = {
       segmentIndex: params.segment.segmentIndex,
       preservationTier: params.preservationTier,
@@ -373,9 +376,18 @@ export async function renderMotionSegmentWithAdapter(params: {
         outfitImageDataUrl: r.outfitImageDataUrl,
       })),
     };
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const apiKey = savedExt.apiKey.trim();
+    const headerName = (savedExt.authHeaderName || 'Authorization').trim();
+    if (apiKey && headerName) {
+      headers[headerName] =
+        headerName.toLowerCase() === 'authorization' && !/^bearer\s+/i.test(apiKey)
+          ? `Bearer ${apiKey}`
+          : apiKey;
+    }
     const resp = await fetch(endpointUrl.toString(), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(300_000),
     });

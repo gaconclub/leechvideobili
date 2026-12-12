@@ -3974,22 +3974,41 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
             <h1 className="font-display text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
               Studio AI
             </h1>
-            <div className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 text-xs">
+            <div className="inline-flex flex-wrap p-1 rounded-xl bg-slate-100 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 text-xs gap-0.5">
               <button
                 type="button"
                 onClick={() => {
                   setStudioMode('derivative');
+                  setDerivativeSubMode('script_remix');
                   setLearnError('');
                   setLearnSuccess('');
                 }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer whitespace-nowrap ${
-                  studioMode === 'derivative'
+                  studioMode === 'derivative' && derivativeSubMode === 'script_remix'
                     ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <Layers className="w-3.5 h-3.5" />
                 <span>Phái sinh từ video</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStudioMode('derivative');
+                  setDerivativeSubMode('video_motion_transfer');
+                  setLearnError('');
+                  setLearnSuccess('');
+                  void fetchLibraryVideos();
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer whitespace-nowrap ${
+                  studioMode === 'derivative' && derivativeSubMode === 'video_motion_transfer'
+                    ? 'bg-gradient-to-r from-indigo-600 to-cyan-500 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5" />
+                <span>Sao chép chuyển động V2V</span>
               </button>
               <button
                 type="button"
@@ -4588,7 +4607,7 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 items-stretch">
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 items-stretch">
                     <button
                       type="button"
                       onClick={() => {
@@ -4653,6 +4672,26 @@ export const StudioPanel: React.FC<StudioPanelProps> = ({
                       </div>
                       <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
                         Giữ cấu trúc hành động, góc máy và bối cảnh theo từng mốc thời gian.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDerivativeSubMode('video_motion_transfer');
+                        setWatchVideoError('');
+                        void fetchLibraryVideos();
+                      }}
+                      className="min-w-0 text-left p-3 rounded-xl border border-cyan-500/40 bg-cyan-500/8 hover:bg-cyan-500/15 transition cursor-pointer flex flex-col justify-between gap-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-cyan-800 dark:text-cyan-200 truncate">
+                          3. Video-to-Video (Thay nhân vật)
+                        </span>
+                        <Activity className="w-4 h-4 text-cyan-600 dark:text-cyan-300 shrink-0" />
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                        Khóa khớp xương &amp; Motion Map để thay khuôn mặt, trang phục giữ ~99% chuyển động gốc.
                       </p>
                     </button>
                   </div>
