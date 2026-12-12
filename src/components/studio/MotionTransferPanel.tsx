@@ -57,11 +57,15 @@ import {
 const HF_ZEROGPU_SPACE_PRESETS = [
   {
     id: 'alexnasa/Wan2.2-Animate-ZEROGPU',
-    label: 'alexnasa/Wan2.2-Animate-ZEROGPU (Khuyên dùng · Character Swap)',
+    label: 'alexnasa/Wan2.2-Animate-ZEROGPU (Khuyên dùng · ZeroGPU A10G)',
+  },
+  {
+    id: 'Cesimbingol54/wan-animate-demo',
+    label: 'Cesimbingol54/wan-animate-demo (ZeroGPU A10G dự phòng)',
   },
   {
     id: 'IA7Cast/Wan2.2-Animate',
-    label: 'IA7Cast/Wan2.2-Animate (ZeroGPU dự phòng)',
+    label: 'IA7Cast/Wan2.2-Animate (Wan2.2-Animate dự phòng #2)',
   },
 ];
 
@@ -1079,14 +1083,60 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                       <div>3. Chọn Adapter <strong>2. Google Flow Bridge</strong> ở Bước 4 — từng phân đoạn sẽ tự render theo ảnh Keyframe đã thay nhân vật &amp; nối ghép khớp nhịp.</div>
                     </div>
 
+                    {flowBridgeStatus?.token && (
+                      <div className="p-2.5 rounded-lg bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 text-[11px] space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            App URL:{' '}
+                            <code className="font-mono text-slate-900 dark:text-slate-100 select-all">
+                              {typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3000'}
+                            </code>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const u = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3000';
+                              navigator.clipboard?.writeText(u).catch(() => {});
+                              setConfigNotice('Đã copy App URL — dán vào ô App URL trong popup Extension.');
+                            }}
+                            className="px-2 py-0.5 rounded bg-slate-100 dark:bg-white/10 hover:bg-indigo-500/20 text-[10px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            Copy URL
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            Bridge Token:{' '}
+                            <code className="font-mono text-slate-900 dark:text-slate-100 select-all">
+                              {flowBridgeStatus.token}
+                            </code>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(flowBridgeStatus.token).catch(() => {});
+                              setConfigNotice('Đã copy Bridge Token — dán vào ô Bridge Token trong popup Extension.');
+                            }}
+                            className="px-2 py-0.5 rounded bg-slate-100 dark:bg-white/10 hover:bg-indigo-500/20 text-[10px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            Copy Token
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2">
                       <a
-                        href="/api/flow-bridge/extension.zip"
-                        download="google-flow-auto-bridge-extension.zip"
+                        href={
+                          typeof window !== 'undefined'
+                            ? `/api/flow-bridge/extension.zip?appUrl=${encodeURIComponent(window.location.origin)}`
+                            : '/api/flow-bridge/extension.zip'
+                        }
+                        download={`google-flow-auto-bridge-extension-v${flowBridgeStatus?.latestVersion || '2.2.4'}.zip`}
                         className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        <span>Tải Extension (.zip)</span>
+                        <span>Tải Extension v{flowBridgeStatus?.latestVersion || '2.2.4'} (.zip)</span>
                       </a>
                       <button
                         type="button"

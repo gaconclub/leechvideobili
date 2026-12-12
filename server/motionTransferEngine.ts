@@ -461,6 +461,11 @@ async function processJobSegments(
           outNormalizedClipPath: outSegPath,
           workDir: jobArtifactsDir,
           customExternalEndpoint: job.customExternalEndpoint,
+          onProgress: (detail) => {
+            job.stepLabel = `Phân đoạn ${seg.segmentIndex}/${totalCount}: ${detail}`;
+            job.updatedAt = Date.now();
+            saveJobRecord(rec);
+          },
         });
 
         state.adapterUsed = renderRes.adapterUsed;

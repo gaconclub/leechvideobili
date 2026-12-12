@@ -218,7 +218,7 @@ Score STRICTLY and HONESTLY from 0 to 100 (do NOT inflate scores):
   };
 
   try {
-    const models = prioritizeGeminiCandidateModels(['gemini-3.5-flash', 'gemini-2.5-flash']);
+    const models = prioritizeGeminiCandidateModels(['gemini-3.5-flash-lite', 'gemini-3.5-flash']);
     const failover = await Promise.race([
       executeWithGeminiKeyFailover(
         async ({ ai }) => {

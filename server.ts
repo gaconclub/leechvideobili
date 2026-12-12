@@ -9952,7 +9952,13 @@ async function startServer() {
   // GOOGLE FLOW AUTO-BRIDGE API (CHROME EXTENSION BRIDGE)
   // ========================================================
   app.use('/api/flow-bridge', (req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const reqOrigin = typeof req.headers.origin === 'string' && req.headers.origin.trim() ? req.headers.origin.trim() : '*';
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+    if (reqOrigin !== '*') {
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
@@ -9973,9 +9979,16 @@ async function startServer() {
     }
   });
 
-  app.post('/api/flow-bridge/rotate-token', async (_req, res) => {
+  app.post('/api/flow-bridge/rotate-token', async (req, res) => {
     try {
       rotateFlowBridgeToken();
+      try {
+        const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+        const host = String(req.headers['x-forwarded-host'] || req.get('host') || `127.0.0.1:${PORT}`).split(',')[0].trim();
+        writeFlowBridgeExtensionToWorkspace(process.env.APP_URL?.trim() || `${proto}://${host}`);
+      } catch {
+        // workspace mirror is optional
+      }
       const state = await getCoordinationCenterState(false);
       res.json(getFlowBridgeStatus(state));
     } catch (err: any) {
@@ -11825,6 +11838,12 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`BiliBatch server running at http://localhost:${PORT}`);
+    try {
+      const bootAppUrl = (process.env.APP_URL || '').trim() || `http://127.0.0.1:${PORT}`;
+      writeFlowBridgeExtensionToWorkspace(bootAppUrl);
+    } catch {
+      // non-fatal workspace extension sync
+    }
     initCommandCenter();
     void autoStartLocalMuse2ApiOnServerBoot();
     // Pre-warm yt-dlp asynchronously so first Facebook/YouTube/TikTok link parses immediately without cold-download delay

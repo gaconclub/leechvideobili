@@ -32,7 +32,7 @@ export interface FlowBridgeActiveLease {
   workerId: string;
 }
 
-export const FLOW_BRIDGE_LATEST_VERSION = '2.2.3';
+export const FLOW_BRIDGE_LATEST_VERSION = '2.2.4';
 
 export interface FlowBridgeStatusSnapshot {
   connected: boolean;
@@ -73,7 +73,7 @@ export interface FlowBridgeClaimedJob {
   }>;
 }
 
-const HEARTBEAT_TTL_MS = 28_000;
+const HEARTBEAT_TTL_MS = 75_000;
 const JOB_LEASE_TTL_MS = 8 * 60_000;
 
 let bridgeConfigCache: FlowBridgeConfig | null = null;
@@ -626,6 +626,7 @@ export function buildFlowBridgeExtensionFiles(appUrl: string): Record<string, st
         'https://*.gstatic.com/*',
         'http://localhost/*',
         'http://127.0.0.1/*',
+        'http://*/*',
         'https://*.run.app/*',
       ],
       background: {
@@ -674,7 +675,7 @@ const STORAGE_KEY = 'flow_bridge_settings_v1';
 const STATE_KEY = 'flow_bridge_runtime_v1';
 const PINNED_TAB_KEY = 'flow_bridge_pinned_tab_v1';
 const ACTIVE_JOB_KEY = 'flow_bridge_active_job_v2';
-const WORKER_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '2.2.3';
+const WORKER_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '2.2.4';
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4MB chunks — never hits Cloud Run 32MB limit
 
 let isClaimingLock = false;
@@ -764,7 +765,7 @@ function flowMainWorldSniffer() {
 
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
-    window.fetch = function (...args) {
+    const wrappedFetch = function (...args) {
       const reqUrl = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
       const p = origFetch.apply(this, args);
       if (shouldInspectApiUrl(reqUrl)) {
@@ -796,29 +797,47 @@ function flowMainWorldSniffer() {
       }
       return p;
     };
+    try {
+      const desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+      if (!desc || desc.writable || desc.set) {
+        window.fetch = wrappedFetch;
+      } else if (desc.configurable) {
+        Object.defineProperty(window, 'fetch', {
+          value: wrappedFetch,
+          writable: true,
+          configurable: true,
+        });
+      }
+    } catch {
+      // ignore getter-only window.fetch descriptors from browser/other extensions
+    }
   }
 
-  const origOpen = XMLHttpRequest.prototype.open;
-  const origSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    this.__flowBridgeUrl = String(url || '');
-    return origOpen.call(this, method, url, ...rest);
-  };
-  XMLHttpRequest.prototype.send = function (...args) {
-    if (shouldInspectApiUrl(this.__flowBridgeUrl)) {
-      this.addEventListener('load', () => {
-        try {
-          if (typeof this.responseText !== 'string' || !this.responseText.includes('https://')) return;
-          const cleaned = this.responseText.replace(/^\\)\\]\\}'\\s*/, '');
-          const parsed = JSON.parse(cleaned);
-          scanObj(parsed, '', 0);
-        } catch {
-          // ignore
-        }
-      });
-    }
-    return origSend.apply(this, args);
-  };
+  try {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      this.__flowBridgeUrl = String(url || '');
+      return origOpen.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function (...args) {
+      if (shouldInspectApiUrl(this.__flowBridgeUrl)) {
+        this.addEventListener('load', () => {
+          try {
+            if (typeof this.responseText !== 'string' || !this.responseText.includes('https://')) return;
+            const cleaned = this.responseText.replace(/^\\)\\]\\}'\\s*/, '');
+            const parsed = JSON.parse(cleaned);
+            scanObj(parsed, '', 0);
+          } catch {
+            // ignore
+          }
+        });
+      }
+      return origSend.apply(this, args);
+    };
+  } catch {
+    // ignore locked XHR prototypes
+  }
 }
 
 function recordNetMedia(tabId, entry) {
@@ -974,15 +993,55 @@ async function restorePreviousTabIfNeeded() {
   }
 }
 
+function getDefaultsSig() {
+  const d = self.DEFAULT_FLOW_BRIDGE_CONFIG || {};
+  const u = String(d.appUrl || '').trim().replace(/\\/+$/, '');
+  const t = String(d.token || '').trim();
+  return u && t ? u + '|' + t : '';
+}
+
 async function getSettings() {
   const res = await chrome.storage.local.get(STORAGE_KEY);
   const saved = res[STORAGE_KEY] || {};
+  const d = self.DEFAULT_FLOW_BRIDGE_CONFIG || {};
+  const defUrl = String(d.appUrl || '').trim().replace(/\\/+$/, '');
+  const defToken = String(d.token || '').trim();
+  const defaultsSig = getDefaultsSig();
+
+  // If user installed/updated a fresh package with a new baked-in App URL or Token,
+  // auto-adopt the new config.js defaults instead of staying stuck on stale storage.
+  if (defaultsSig && saved.appliedDefaultsSig !== defaultsSig) {
+    const next = {
+      appUrl: defUrl,
+      token: defToken,
+      autoRun: saved.autoRun !== undefined ? Boolean(saved.autoRun) : true,
+      silentMode: saved.silentMode !== undefined ? Boolean(saved.silentMode) : true,
+      appliedDefaultsSig: defaultsSig,
+    };
+    await chrome.storage.local.set({ [STORAGE_KEY]: next }).catch(() => {});
+    return next;
+  }
+
   return {
-    appUrl: (saved.appUrl || self.DEFAULT_FLOW_BRIDGE_CONFIG.appUrl || '').replace(/\\/+$/, ''),
-    token: (saved.token || self.DEFAULT_FLOW_BRIDGE_CONFIG.token || '').trim(),
+    appUrl: (saved.appUrl || defUrl || '').trim().replace(/\\/+$/, ''),
+    token: (saved.token || defToken || '').trim(),
     autoRun: saved.autoRun !== undefined ? Boolean(saved.autoRun) : true,
     silentMode: saved.silentMode !== undefined ? Boolean(saved.silentMode) : true,
   };
+}
+
+async function bridgeFetch(url, options) {
+  const baseOpts = options || {};
+  try {
+    return await fetch(url, { ...baseOpts, credentials: 'include' });
+  } catch (err) {
+    // Fallback without credentials if an intermediate proxy rejects credentialed CORS
+    try {
+      return await fetch(url, { ...baseOpts, credentials: 'omit' });
+    } catch {
+      throw err;
+    }
+  }
 }
 
 async function saveRuntime(patch) {
@@ -1150,7 +1209,7 @@ async function reportJobFailure(job, reason) {
   const cfg = await getSettings();
   if (!cfg.appUrl || !cfg.token) return;
   try {
-    await fetch(cfg.appUrl + '/api/flow-bridge/fail', {
+    await bridgeFetch(cfg.appUrl + '/api/flow-bridge/fail', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1170,7 +1229,7 @@ async function reportJobFailure(job, reason) {
 async function claimJobFromApp(workerId, options) {
   const cfg = await getSettings();
   if (!cfg.appUrl || !cfg.token) return null;
-  const res = await fetch(cfg.appUrl + '/api/flow-bridge/claim', {
+  const res = await bridgeFetch(cfg.appUrl + '/api/flow-bridge/claim', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1219,58 +1278,148 @@ async function checkActiveJobHealth() {
   return active;
 }
 
+async function probeHeartbeatCandidate(appUrl, token, payload) {
+  const cleanUrl = String(appUrl || '').trim().replace(/\\/+$/, '');
+  const cleanToken = String(token || '').trim();
+  if (!cleanUrl || !cleanToken) {
+    return { ok: false, status: 0, error: 'Thiếu App URL hoặc Bridge Token.' };
+  }
+  try {
+    const res = await bridgeFetch(cleanUrl + '/api/flow-bridge/heartbeat', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Flow-Bridge-Token': cleanToken,
+      },
+      body: JSON.stringify(payload),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.status === 401) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'HTTP 401 — Sai Bridge Token. Hãy copy Token mới từ App hoặc tải lại gói Extension.',
+      };
+    }
+    if (res.status === 403 || res.redirected || ct.includes('text/html')) {
+      return {
+        ok: false,
+        status: res.status || 403,
+        error:
+          'App đang yêu cầu xác thực phiên đăng nhập (Cloud Run / Proxy). Hãy mở tab App trên trình duyệt Chrome này rồi bấm "Lưu & Kết nối".',
+      };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: 'HTTP ' + res.status + ' khi gọi ' + cleanUrl + ' (Kiểm tra App URL hoặc trạng thái server).',
+      };
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.ok !== true) {
+      return {
+        ok: false,
+        status: res.status,
+        error: 'Phản hồi từ ' + cleanUrl + ' không đúng định dạng Flow Bridge.',
+      };
+    }
+    return { ok: true, status: res.status, data, appUrl: cleanUrl, token: cleanToken };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      error:
+        'Không kết nối được ' +
+        cleanUrl +
+        ' (' +
+        String(err?.message || 'Failed to fetch') +
+        '). Kiểm tra App đang chạy & đúng cổng.',
+    };
+  }
+}
+
 async function sendHeartbeat() {
   const cfg = await getSettings();
-  if (!cfg.appUrl || !cfg.token) return false;
   const active = await checkActiveJobHealth();
   const tab = await findFlowTab(false);
   const detectedUrl = tab ? (tab.url || tab.pendingUrl || '') : '';
   const tabReady = Boolean(tab && tab.id);
-  try {
-    const res = await fetch(cfg.appUrl + '/api/flow-bridge/heartbeat', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Flow-Bridge-Token': cfg.token,
-      },
-      body: JSON.stringify({
-        extensionVersion: WORKER_VERSION,
-        activeTabUrl: detectedUrl,
-        flowTabReady: tabReady,
-        busyJobId: active?.job?.jobId || '',
-      }),
-    });
-    const ok = res.ok;
-    const data = ok ? await res.json().catch(() => ({})) : {};
-    await saveRuntime({
-      connected: ok,
-      flowTabReady: tabReady,
-      flowTabUrl: detectedUrl,
-      pendingJobsCount: data.pendingJobsCount ?? 0,
-      activeJob: active
-        ? {
-            jobId: active.job.jobId,
-            sessionId: active.job.sessionId,
-            taskCode: active.job.taskCode,
-            kind: active.job.kind,
-            sceneIndex: active.job.sceneIndex,
-            phase: active.phase || 'Đang chạy trên Flow',
-            startedAt: active.startedAt,
-          }
-        : null,
-      lastHeartbeatAt: ok ? Date.now() : null,
-      lastError: ok ? '' : 'HTTP ' + res.status + ' (Kiểm tra App URL hoặc Bridge Token)',
-    });
-    return ok;
-  } catch (err) {
-    await saveRuntime({
-      connected: false,
-      flowTabReady: tabReady,
-      flowTabUrl: detectedUrl,
-      lastError: String(err?.message || 'Không kết nối được App'),
-    });
-    return false;
+  const payload = {
+    extensionVersion: WORKER_VERSION,
+    activeTabUrl: detectedUrl,
+    flowTabReady: tabReady,
+    busyJobId: active?.job?.jobId || '',
+  };
+
+  // Build ordered candidates: current saved config -> localhost<->127.0.0.1 swap -> baked-in config.js defaults
+  const candidates = [];
+  const pushCand = (u, t) => {
+    const cu = String(u || '').trim().replace(/\\/+$/, '');
+    const ct = String(t || '').trim();
+    if (!cu || !ct) return;
+    if (!candidates.some((c) => c.appUrl === cu && c.token === ct)) {
+      candidates.push({ appUrl: cu, token: ct });
+    }
+  };
+  pushCand(cfg.appUrl, cfg.token);
+  if (/^http:\\/\\/127\\.0\\.0\\.1(:\\d+)?$/i.test(cfg.appUrl)) {
+    pushCand(cfg.appUrl.replace('127.0.0.1', 'localhost'), cfg.token);
+  } else if (/^http:\\/\\/localhost(:\\d+)?$/i.test(cfg.appUrl)) {
+    pushCand(cfg.appUrl.replace('localhost', '127.0.0.1'), cfg.token);
   }
+  const d = self.DEFAULT_FLOW_BRIDGE_CONFIG || {};
+  pushCand(d.appUrl, d.token);
+
+  let finalAttempt = { ok: false, error: 'Thiếu App URL hoặc Bridge Token.' };
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
+    const attempt = await probeHeartbeatCandidate(cand.appUrl, cand.token, payload);
+    if (i === 0) finalAttempt = attempt;
+    if (attempt.ok) {
+      finalAttempt = attempt;
+      // Auto-heal chrome.storage.local if fallback candidate succeeded!
+      if (cand.appUrl !== cfg.appUrl || cand.token !== cfg.token) {
+        const prevSaved = (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] || {};
+        await chrome.storage.local
+          .set({
+            [STORAGE_KEY]: {
+              ...prevSaved,
+              appUrl: cand.appUrl,
+              token: cand.token,
+              autoRun: cfg.autoRun,
+              silentMode: cfg.silentMode,
+              appliedDefaultsSig: getDefaultsSig(),
+            },
+          })
+          .catch(() => {});
+      }
+      break;
+    }
+  }
+
+  const ok = Boolean(finalAttempt.ok);
+  const data = finalAttempt.data || {};
+  await saveRuntime({
+    connected: ok,
+    flowTabReady: tabReady,
+    flowTabUrl: detectedUrl,
+    pendingJobsCount: data.pendingJobsCount ?? 0,
+    activeJob: active
+      ? {
+          jobId: active.job.jobId,
+          sessionId: active.job.sessionId,
+          taskCode: active.job.taskCode,
+          kind: active.job.kind,
+          sceneIndex: active.job.sceneIndex,
+          phase: active.phase || 'Đang chạy trên Flow',
+          startedAt: active.startedAt,
+        }
+      : null,
+    lastHeartbeatAt: ok ? Date.now() : null,
+    lastError: ok ? '' : finalAttempt.error || 'Không kết nối được App.',
+  });
+  return ok;
 }
 
 function dataUrlToBlob(dataUrl, fallbackMime) {
@@ -1327,7 +1476,7 @@ async function uploadResultToApp(job, blob, fileName, mimeType) {
 
   // Single-request upload for <= 6MB files
   if (arrayBuffer.byteLength <= 6 * 1024 * 1024) {
-    const res = await fetch(cfg.appUrl + '/api/flow-bridge/complete', {
+    const res = await bridgeFetch(cfg.appUrl + '/api/flow-bridge/complete', {
       method: 'POST',
       headers: {
         'Content-Type': resolvedMime,
@@ -1366,7 +1515,7 @@ async function uploadResultToApp(job, blob, fileName, mimeType) {
         totalChunks +
         ' phần)...',
     });
-    const res = await fetch(cfg.appUrl + '/api/flow-bridge/complete', {
+    const res = await bridgeFetch(cfg.appUrl + '/api/flow-bridge/complete', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',
@@ -1392,7 +1541,7 @@ async function uploadResultToApp(job, blob, fileName, mimeType) {
 
 async function uploadViaServerUrlFallback(job, mediaUrl, fileName, mimeType) {
   const cfg = await getSettings();
-  const res = await fetch(cfg.appUrl + '/api/flow-bridge/complete-url', {
+  const res = await bridgeFetch(cfg.appUrl + '/api/flow-bridge/complete-url', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -4728,15 +4877,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const popupJs = `const STORAGE_KEY = 'flow_bridge_settings_v1';
 const STATE_KEY = 'flow_bridge_runtime_v1';
 const PINNED_TAB_KEY = 'flow_bridge_pinned_tab_v1';
-const EXPECTED_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '2.2.3';
+const EXPECTED_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '2.2.4';
+
+function getDefaultsSig() {
+  const d = self.DEFAULT_FLOW_BRIDGE_CONFIG || {};
+  const u = String(d.appUrl || '').trim().replace(/\\/+$/, '');
+  const t = String(d.token || '').trim();
+  return u && t ? u + '|' + t : '';
+}
 
 async function loadPopup() {
   const saved = (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] || {};
   const defaults = self.DEFAULT_FLOW_BRIDGE_CONFIG || {};
-  document.getElementById('appUrl').value = saved.appUrl || defaults.appUrl || '';
-  document.getElementById('token').value = saved.token || defaults.token || '';
-  document.getElementById('autoRun').checked = saved.autoRun !== undefined ? Boolean(saved.autoRun) : true;
-  document.getElementById('silentMode').checked = saved.silentMode !== undefined ? Boolean(saved.silentMode) : true;
+  const defaultsSig = getDefaultsSig();
+  const shouldAdoptDefaults = Boolean(defaultsSig && saved.appliedDefaultsSig !== defaultsSig);
+  const activeUrl = shouldAdoptDefaults ? (defaults.appUrl || '') : (saved.appUrl || defaults.appUrl || '');
+  const activeToken = shouldAdoptDefaults ? (defaults.token || '') : (saved.token || defaults.token || '');
+  const autoRun = saved.autoRun !== undefined ? Boolean(saved.autoRun) : true;
+  const silentMode = saved.silentMode !== undefined ? Boolean(saved.silentMode) : true;
+  if (shouldAdoptDefaults) {
+    await chrome.storage.local.set({
+      [STORAGE_KEY]: {
+        appUrl: String(activeUrl).trim().replace(/\\/+$/, ''),
+        token: String(activeToken).trim(),
+        autoRun,
+        silentMode,
+        appliedDefaultsSig: defaultsSig,
+      },
+    }).catch(() => {});
+  }
+  document.getElementById('appUrl').value = activeUrl;
+  document.getElementById('token').value = activeToken;
+  document.getElementById('autoRun').checked = autoRun;
+  document.getElementById('silentMode').checked = silentMode;
   refreshStatus();
 }
 
@@ -4745,7 +4918,8 @@ async function persistSettingsFromUi() {
   const token = document.getElementById('token').value.trim();
   const autoRun = document.getElementById('autoRun').checked;
   const silentMode = document.getElementById('silentMode').checked;
-  await chrome.storage.local.set({ [STORAGE_KEY]: { appUrl, token, autoRun, silentMode } });
+  const appliedDefaultsSig = getDefaultsSig();
+  await chrome.storage.local.set({ [STORAGE_KEY]: { appUrl, token, autoRun, silentMode, appliedDefaultsSig } });
 }
 
 function shortUrl(u) {

@@ -133,8 +133,9 @@ Strict rules: full-bleed single landscape photograph, no split screens, no text,
       throw new Error('Chưa có Gemini API Key hoạt động.');
     }
     const imageModels = prioritizeGeminiCandidateModels([
+      'gemini-3.1-flash-lite-image',
+      'gemini-nano-banana-2.1',
       'gemini-2.5-flash-image',
-      'gemini-3.1-flash-image-preview',
     ]);
     for (const modelName of imageModels) {
       try {
@@ -368,7 +369,11 @@ ${replacementRulesText}`;
 
       parts.push({ text: prompt });
 
-      const imageModels = prioritizeGeminiCandidateModels(['gemini-2.5-flash-image', 'gemini-3.1-flash-image-preview']);
+      const imageModels = prioritizeGeminiCandidateModels([
+        'gemini-3.1-flash-lite-image',
+        'gemini-nano-banana-2.1',
+        'gemini-2.5-flash-image',
+      ]);
       for (const modelName of imageModels) {
         try {
           const failover = await executeWithGeminiKeyFailover<{ mimeType: string; data: string }>(
@@ -481,6 +486,23 @@ ${replacementRulesText}`;
       };
     }
   } catch (err: any) {
+    // If single-character replacement without custom background failed AI keyframing,
+    // prefer the uploaded replacement character image so Wan2.2-Animate still swaps identity cleanly.
+    const directCharRef =
+      !hasUnifiedBg && enabledReplacements.length === 1
+        ? enabledReplacements[0].fullBodyImageDataUrl ||
+          enabledReplacements[0].outfitImageDataUrl ||
+          enabledReplacements[0].faceImageDataUrl
+        : undefined;
+    const directMatch = directCharRef?.match(/^data:(image\/[^;]+);base64,(.+)$/);
+    if (directMatch && directCharRef) {
+      fs.writeFileSync(params.outKeyframePath, Buffer.from(directMatch[2], 'base64'));
+      return {
+        dataUrl: directCharRef,
+        method: 'direct_character_ref_fallback',
+        warning: `Dùng trực tiếp ảnh nhân vật thay thế cho Wan2.2-Animate (${String(err?.message || '').slice(0, 100)}).`,
+      };
+    }
     const fallbackDataUrl = fileToDataUrl(params.sourceFramePath, 'image/jpeg');
     fs.copyFileSync(params.sourceFramePath, params.outKeyframePath);
     return {
@@ -540,6 +562,209 @@ export async function normalizeAndRetimeSegmentClip(params: {
   }
   const actual = await probeDurationSeconds(params.outClipPath, path.dirname(params.outClipPath));
   return { durationSec: actual || targetDur };
+}
+
+const hfTokenCooldownUntil = new Map<string, number>();
+const hfSpaceCooldownUntil = new Map<string, number>();
+let hfTokenRoundRobinCursor = 0;
+
+function parseHfQuotaCooldownMs(rawError: string): number {
+  const lower = String(rawError || '').toLowerCase();
+  const hmsMatch = rawError.match(/(\d{1,2}):(\d{2}):(\d{2})/);
+  if (hmsMatch) {
+    const h = Number(hmsMatch[1]) || 0;
+    const m = Number(hmsMatch[2]) || 0;
+    const s = Number(hmsMatch[3]) || 0;
+    const totalMs = (h * 3600 + m * 60 + s) * 1000;
+    if (totalMs > 0) return Math.min(60 * 60_000, Math.max(60_000, totalMs));
+  }
+  const minMatch = rawError.match(/(\d+)\s*(?:minute|min)/i);
+  if (minMatch) {
+    const mins = Number(minMatch[1]) || 0;
+    if (mins > 0) return Math.min(60 * 60_000, Math.max(60_000, mins * 60_000));
+  }
+  if (lower.includes('quota') || lower.includes('429') || lower.includes('gpu duration')) {
+    return 20 * 60_000;
+  }
+  return 0;
+}
+
+function isHfQuotaError(msg: string): boolean {
+  const l = String(msg || '').toLowerCase();
+  return (
+    l.includes('quota') ||
+    l.includes('zerogpu') && l.includes('limit') ||
+    l.includes('429') ||
+    l.includes('too many requests') ||
+    l.includes('exceeded your gpu') ||
+    l.includes('sign in to') ||
+    l.includes('pro subscription')
+  );
+}
+
+function isHfSpaceBrokenError(msg: string): boolean {
+  const l = String(msg || '').toLowerCase();
+  return (
+    l.includes('invalidapikey') ||
+    l.includes('arrearage') ||
+    l.includes('dashscope') ||
+    l.includes('runtime_error') ||
+    l.includes('paused') ||
+    l.includes('sleeping') ||
+    l.includes('no_gpu') ||
+    l.includes('http 500') ||
+    l.includes('http 502') ||
+    l.includes('http 503')
+  );
+}
+
+function buildGradioFileData(uploadedPath: string, localFilePath: string, mimeType: string) {
+  let size = 0;
+  try {
+    size = fs.statSync(localFilePath).size;
+  } catch {
+    size = 0;
+  }
+  return {
+    path: uploadedPath,
+    orig_name: path.basename(localFilePath),
+    size,
+    mime_type: mimeType,
+    is_stream: false,
+    meta: { _type: 'gradio.FileData' },
+  };
+}
+
+async function prepareCompactHfDrivingVideo(params: {
+  sourceSegmentPath: string;
+  outCompactPath: string;
+  maxDurationSec: number;
+  isHighRes: boolean;
+}): Promise<string> {
+  const maxEdge = params.isHighRes ? 960 : 720;
+  const vf = `scale='if(gte(iw,ih),min(${maxEdge},iw),-2)':'if(gte(iw,ih),-2,min(${maxEdge},ih))',fps=24,format=yuv420p`;
+  try {
+    const res = await spawnAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-hide_banner',
+        '-i',
+        params.sourceSegmentPath,
+        '-t',
+        Math.max(1.5, Math.min(20, params.maxDurationSec)).toFixed(2),
+        '-vf',
+        vf,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '24',
+        '-movflags',
+        '+faststart',
+        '-an',
+        params.outCompactPath,
+      ],
+      45_000
+    );
+    if (res.code === 0 && fs.existsSync(params.outCompactPath) && fs.statSync(params.outCompactPath).size > 2048) {
+      return params.outCompactPath;
+    }
+  } catch {
+    // fall back to original sliced clip
+  }
+  return params.sourceSegmentPath;
+}
+
+async function readGradioSseStream(
+  res: Response,
+  onProgress?: (detail: string) => void
+): Promise<{ status: 'complete' | 'error' | 'unknown'; data?: any; errorMessage?: string }> {
+  const startedAt = Date.now();
+  const body = res.body;
+  if (!body) {
+    const txt = await res.text();
+    return parseSseGradioEvent(txt);
+  }
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let currentEvent = '';
+  let lastProgressReportAt = 0;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim();
+          const now = Date.now();
+          if (onProgress && now - lastProgressReportAt >= 5000) {
+            const elapsed = Math.round((now - startedAt) / 1000);
+            if (currentEvent === 'heartbeat') {
+              onProgress(`đang chờ/xử lý trên GPU ZeroGPU (${elapsed}s)...`);
+              lastProgressReportAt = now;
+            } else if (currentEvent === 'generating') {
+              onProgress(`đang render chuyển động trên GPU (${elapsed}s)...`);
+              lastProgressReportAt = now;
+            }
+          }
+        } else if (line.startsWith('data:')) {
+          const payloadStr = line.slice(5).trim();
+          if (currentEvent === 'error') {
+            let errDetail = payloadStr || 'Gradio ZeroGPU trả về lỗi.';
+            try {
+              const parsedErr = JSON.parse(payloadStr);
+              if (typeof parsedErr === 'string') errDetail = parsedErr;
+              else if (parsedErr?.message) errDetail = String(parsedErr.message);
+              else if (parsedErr?.error) errDetail = String(parsedErr.error);
+            } catch {
+              // keep raw string
+            }
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            return { status: 'error', errorMessage: errDetail };
+          }
+          if (currentEvent === 'complete') {
+            try {
+              const parsedData = JSON.parse(payloadStr);
+              try {
+                await reader.cancel();
+              } catch {
+                // ignore
+              }
+              return { status: 'complete', data: parsedData };
+            } catch {
+              return { status: 'error', errorMessage: 'Không giải mã được kết quả JSON từ Gradio.' };
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+
+  if (buffer.trim()) {
+    return parseSseGradioEvent(buffer);
+  }
+  return { status: 'unknown' };
 }
 
 function parseSseGradioEvent(sseText: string): { status: 'complete' | 'error' | 'unknown'; data?: any; errorMessage?: string } {
@@ -607,205 +832,369 @@ async function uploadFileToGradioHost(
   return arr[0];
 }
 
+function buildOrderedHfTokenEntries(configuredTokens: string[]): Array<{ token: string; label: string; key: string }> {
+  const now = Date.now();
+  const allEntries: Array<{ token: string; label: string; key: string }> = configuredTokens.map((t, idx) => ({
+    token: t,
+    label: `HF Token #${idx + 1}`,
+    key: `tok:${t.slice(0, 12)}:${t.slice(-6)}`,
+  }));
+  // Always keep anonymous free slot as tail fallback
+  allEntries.push({ token: '', label: 'Khách miễn phí', key: 'anonymous' });
+
+  // Rotate starting offset across user tokens so multi-segment jobs spread ZeroGPU quota evenly
+  const userCount = configuredTokens.length;
+  let rotated = allEntries;
+  if (userCount > 1) {
+    const offset = hfTokenRoundRobinCursor % userCount;
+    hfTokenRoundRobinCursor = (hfTokenRoundRobinCursor + 1) % userCount;
+    const userSlice = allEntries.slice(0, userCount);
+    rotated = [...userSlice.slice(offset), ...userSlice.slice(0, offset), allEntries[userCount]];
+  }
+
+  // Filter out tokens currently in ZeroGPU quota cooldown (unless ALL are cooling down)
+  const fresh = rotated.filter((e) => (hfTokenCooldownUntil.get(e.key) || 0) <= now);
+  return fresh.length > 0 ? fresh : rotated;
+}
+
+function buildHfGradioPayload(params: {
+  namedEndpoints: Record<string, any>;
+  videoFileData: Record<string, any>;
+  imageFileData: Record<string, any>;
+  maxDurationSec: number;
+  hasCustomBackground: boolean;
+  resolutionChoice: 'Low Res' | 'High Res';
+  aspectRatio: '16:9' | '9:16' | '1:1';
+  directive: string;
+}): { fnSlug: string; dataArgs: any[] } {
+  const { namedEndpoints, videoFileData, imageFileData, maxDurationSec, hasCustomBackground, resolutionChoice, aspectRatio, directive } =
+    params;
+
+  // 1. Primary ZeroGPU Space: alexnasa/Wan2.2-Animate-ZEROGPU (/animate_scene)
+  if (namedEndpoints['/animate_scene']) {
+    const hfMode = hasCustomBackground ? 'Pose Retarget' : 'Character Swap';
+    const resChoice = resolutionChoice === 'High Res' ? 'Medium Res' : 'Low Res';
+    return {
+      fnSlug: 'animate_scene',
+      dataArgs: [videoFileData, maxDurationSec, imageFileData, hfMode, resChoice],
+    };
+  }
+
+  // 2. Secondary ZeroGPU Space: Cesimbingol54/wan-animate-demo (/character_animate)
+  if (namedEndpoints['/character_animate']) {
+    const isPortrait = aspectRatio === '9:16';
+    const width = isPortrait ? (resolutionChoice === 'High Res' ? 640 : 480) : resolutionChoice === 'High Res' ? 832 : 640;
+    const height = isPortrait ? (resolutionChoice === 'High Res' ? 832 : 640) : resolutionChoice === 'High Res' ? 480 : 384;
+    const steps = resolutionChoice === 'High Res' ? 16 : 12;
+    const safePrompt =
+      directive.slice(0, 280) ||
+      "Preserve the character's identity exactly. Replicate the person's movements, gestures, facial expressions and lip sync from the driving clip.";
+    return {
+      fnSlug: 'character_animate',
+      dataArgs: [videoFileData, imageFileData, safePrompt, steps, height, width],
+    };
+  }
+
+  // 3. Generic / DashScope-backed Spaces (e.g. IA7Cast/Wan2.2-Animate /predict)
+  const epKeys = Object.keys(namedEndpoints);
+  const chosenKey =
+    epKeys.find((k) => k.includes('animate') || k.includes('predict') || k.includes('submit')) ||
+    epKeys[0] ||
+    '/predict';
+  const fnSlug = chosenKey.replace(/^\/+/, '');
+  const schemaParams = Array.isArray(namedEndpoints[chosenKey]?.parameters)
+    ? namedEndpoints[chosenKey].parameters
+    : [];
+
+  const dataArgs = schemaParams.map((p: any) => {
+    const pName = String(p?.parameter_name || '').toLowerCase();
+    const comp = String(p?.component || '').toLowerCase();
+    const enumVals: string[] = Array.isArray(p?.type?.enum) ? p.type.enum.map(String) : [];
+
+    if (comp === 'video' || pName.includes('video')) {
+      return videoFileData;
+    }
+    if (comp === 'image' || pName.includes('img') || pName.includes('frame') || pName.includes('ref') || pName.includes('char')) {
+      return imageFileData;
+    }
+    // Exact enum matching first (fixes model_id / model bug where "model".includes("mode")!)
+    if (enumVals.length > 0) {
+      if (enumVals.includes('wan2.2-animate-mix') || enumVals.includes('wan2.2-animate-move')) {
+        const wanted = hasCustomBackground ? 'wan2.2-animate-move' : 'wan2.2-animate-mix';
+        return enumVals.includes(wanted) ? wanted : enumVals[0];
+      }
+      if (enumVals.includes('wan-pro') || enumVals.includes('wan-std')) {
+        const wanted = resolutionChoice === 'High Res' ? 'wan-pro' : 'wan-std';
+        return enumVals.includes(wanted) ? wanted : enumVals[0];
+      }
+      if (enumVals.includes('Character Swap') || enumVals.includes('Pose Retarget')) {
+        const wanted = hasCustomBackground ? 'Pose Retarget' : 'Character Swap';
+        return enumVals.includes(wanted) ? wanted : enumVals[0];
+      }
+      if (enumVals.includes('Low Res') || enumVals.includes('Medium Res')) {
+        const wanted = resolutionChoice === 'High Res' ? 'Medium Res' : 'Low Res';
+        return enumVals.includes(wanted) ? wanted : enumVals[0];
+      }
+      return p?.parameter_default ?? enumVals[0];
+    }
+    if (pName.includes('duration') || pName.includes('max_dur')) {
+      return maxDurationSec;
+    }
+    if (pName.includes('prompt') || pName.includes('text')) {
+      return directive.slice(0, 320);
+    }
+    if (pName === 'mode' || pName === 'rc_str') {
+      return hasCustomBackground ? 'Pose Retarget' : p?.parameter_default || 'Character Swap';
+    }
+    if (pName.includes('res')) {
+      return resolutionChoice === 'High Res' ? 'Medium Res' : p?.parameter_default || 'Low Res';
+    }
+    return p?.parameter_default ?? null;
+  });
+
+  return { fnSlug, dataArgs };
+}
+
 async function runWanHfZeroGpuSegment(params: {
   sourceSegmentPath: string;
   replacedKeyframePath: string;
   segment: MotionTimelineSegment;
+  aspectRatio: '16:9' | '9:16' | '1:1';
   directive: string;
   outRawPath: string;
   hasCustomBackground?: boolean;
+  onProgress?: (detail: string) => void;
 }): Promise<{ spaceUsed: string; tokenMode: string }> {
   const hfSettings = getHuggingFaceRuntimeSettings();
-  const candidateSpaces = Array.from(
-    new Set([hfSettings.spaceId, DEFAULT_HF_ZEROGPU_SPACE, 'IA7Cast/Wan2.2-Animate'])
+  const now = Date.now();
+  const allCandidateSpaces = Array.from(
+    new Set([
+      hfSettings.spaceId,
+      DEFAULT_HF_ZEROGPU_SPACE,
+      'Cesimbingol54/wan-animate-demo',
+      'IA7Cast/Wan2.2-Animate',
+    ])
   );
-  const tokenCandidates: string[] =
-    hfSettings.tokens.length > 0 ? [...hfSettings.tokens, ''] : [''];
+  const healthySpaces = allCandidateSpaces.filter((id) => (hfSpaceCooldownUntil.get(id) || 0) <= now);
+  const candidateSpaces = healthySpaces.length > 0 ? healthySpaces : allCandidateSpaces;
+  const tokenEntries = buildOrderedHfTokenEntries(hfSettings.tokens);
+
+  const maxDur = Math.max(2, Math.min(10, Math.ceil(params.segment.durationSec || 4)));
+  const compactVideoPath = `${params.outRawPath}.hf_in.mp4`;
+  params.onProgress?.('đang nén gọn clip điều khiển 24fps trước khi gửi ZeroGPU...');
+  const drivingVideoPath = await prepareCompactHfDrivingVideo({
+    sourceSegmentPath: params.sourceSegmentPath,
+    outCompactPath: compactVideoPath,
+    maxDurationSec: maxDur,
+    isHighRes: hfSettings.resolutionChoice === 'High Res',
+  });
 
   let lastError = 'Không kết nối được tới HuggingFace ZeroGPU Space nào.';
 
-  for (const spaceId of candidateSpaces) {
-    let spaceHost = '';
-    let namedEndpoints: Record<string, any> = {};
-    try {
-      const metaRes = await fetch(`https://huggingface.co/api/spaces/${spaceId}`, {
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!metaRes.ok) {
-        lastError = `Space ${spaceId} trả về HTTP ${metaRes.status}.`;
-        continue;
-      }
-      const meta = (await metaRes.json()) as any;
-      if (meta?.runtime?.stage !== 'RUNNING' || !meta?.host) {
-        lastError = `Space ${spaceId} hiện không RUNNING (trạng thái: ${meta?.runtime?.stage || 'unknown'}).`;
-        continue;
-      }
-      spaceHost = String(meta.host).replace(/\/+$/, '');
-      const infoRes = await fetch(`${spaceHost}/gradio_api/info`, {
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (infoRes.ok) {
-        const infoJson = (await infoRes.json().catch(() => ({}))) as any;
-        namedEndpoints = infoJson?.named_endpoints || {};
-      }
-    } catch (err: any) {
-      lastError = `Lỗi thăm dò ${spaceId}: ${String(err?.message || err).slice(0, 120)}`;
-      continue;
-    }
-
-    for (let tokIdx = 0; tokIdx < tokenCandidates.length; tokIdx += 1) {
-      const hfToken = tokenCandidates[tokIdx];
-      const headersJson: Record<string, string> = { 'Content-Type': 'application/json' };
-      const headersAuth: Record<string, string> = {};
-      if (hfToken) {
-        headersJson.Authorization = `Bearer ${hfToken}`;
-        headersAuth.Authorization = `Bearer ${hfToken}`;
-      }
-
+  try {
+    for (const spaceId of candidateSpaces) {
+      let spaceHost = '';
+      let namedEndpoints: Record<string, any> = {};
       try {
-        const uploadedVideoPath = await uploadFileToGradioHost(
-          spaceHost,
-          params.sourceSegmentPath,
-          'video/mp4',
-          hfToken
-        );
-        const uploadedFramePath = await uploadFileToGradioHost(
-          spaceHost,
-          params.replacedKeyframePath,
-          'image/png',
-          hfToken
-        );
-
-        let fnSlug = 'animate_scene';
-        let dataArgs: any[] = [];
-        const maxDur = Math.max(2, Math.min(8, Math.round(params.segment.durationSec || 4)));
-
-        if (namedEndpoints['/animate_scene']) {
-          fnSlug = 'animate_scene';
-          const hfMode = params.hasCustomBackground ? 'Pose Retarget' : 'Character Swap';
-          const resChoice = hfSettings.resolutionChoice === 'High Res' ? 'Medium Res' : 'Low Res';
-          dataArgs = [
-            { path: uploadedVideoPath, meta: { _type: 'gradio.FileData' } },
-            maxDur,
-            { path: uploadedFramePath, meta: { _type: 'gradio.FileData' } },
-            hfMode,
-            resChoice,
-          ];
-        } else {
-          const epKeys = Object.keys(namedEndpoints);
-          const chosenKey = epKeys.find((k) => k.includes('predict') || k.includes('animate')) || epKeys[0] || '/predict';
-          fnSlug = chosenKey.replace(/^\/+/, '');
-          const schemaParams = Array.isArray(namedEndpoints[chosenKey]?.parameters)
-            ? namedEndpoints[chosenKey].parameters
-            : [];
-          dataArgs = schemaParams.map((p: any) => {
-            const pName = String(p?.parameter_name || '').toLowerCase();
-            const comp = String(p?.component || '').toLowerCase();
-            if (comp === 'video' || pName.includes('video')) {
-              return { path: uploadedVideoPath, meta: { _type: 'gradio.FileData' } };
-            }
-            if (comp === 'image' || pName.includes('img') || pName.includes('frame') || pName.includes('ref')) {
-              return { path: uploadedFramePath, meta: { _type: 'gradio.FileData' } };
-            }
-            if (pName.includes('prompt') || pName.includes('text')) {
-              return params.directive.slice(0, 350);
-            }
-            if (pName.includes('mode')) {
-              return params.hasCustomBackground ? 'Pose Retarget' : p?.parameter_default || 'Character Swap';
-            }
-            if (pName.includes('res')) {
-              return hfSettings.resolutionChoice === 'High Res' ? 'Medium Res' : p?.parameter_default || 'Low Res';
-            }
-            return p?.parameter_default ?? null;
-          });
-        }
-
-        const callRes = await fetch(`${spaceHost}/gradio_api/call/${fnSlug}`, {
-          method: 'POST',
-          headers: headersJson,
-          body: JSON.stringify({ data: dataArgs }),
-          signal: AbortSignal.timeout(45_000),
+        const metaRes = await fetch(`https://huggingface.co/api/spaces/${spaceId}`, {
+          signal: AbortSignal.timeout(12_000),
         });
-        if (!callRes.ok) {
-          const errBody = await callRes.text().catch(() => '');
-          lastError = `ZeroGPU ${spaceId} từ chối HTTP ${callRes.status}: ${errBody.slice(0, 150)}`;
+        if (!metaRes.ok) {
+          lastError = `Space ${spaceId} trả về HTTP ${metaRes.status}.`;
+          hfSpaceCooldownUntil.set(spaceId, Date.now() + 5 * 60_000);
           continue;
         }
-        const callJson = (await callRes.json()) as { event_id?: string };
-        if (!callJson?.event_id) {
-          lastError = `Space ${spaceId} không trả về event_id.`;
+        const meta = (await metaRes.json()) as any;
+        if (meta?.runtime?.stage !== 'RUNNING' || !meta?.host) {
+          lastError = `Space ${spaceId} hiện không RUNNING (trạng thái: ${meta?.runtime?.stage || 'unknown'}).`;
+          hfSpaceCooldownUntil.set(spaceId, Date.now() + 10 * 60_000);
           continue;
         }
-
-        // Wait via Gradio SSE stream up to 7.5 minutes for ZeroGPU shared queue
-        const sseRes = await fetch(`${spaceHost}/gradio_api/call/${fnSlug}/${encodeURIComponent(callJson.event_id)}`, {
-          method: 'GET',
-          headers: headersAuth,
-          signal: AbortSignal.timeout(450_000),
+        spaceHost = String(meta.host).replace(/\/+$/, '');
+        const infoRes = await fetch(`${spaceHost}/gradio_api/info`, {
+          signal: AbortSignal.timeout(12_000),
         });
-        if (!sseRes.ok) {
-          lastError = `ZeroGPU stream lỗi HTTP ${sseRes.status} (${spaceId}).`;
+        if (infoRes.ok) {
+          const infoJson = (await infoRes.json().catch(() => ({}))) as any;
+          namedEndpoints = infoJson?.named_endpoints || {};
+        }
+        if (Object.keys(namedEndpoints).length === 0) {
+          lastError = `Space ${spaceId} không công khai Gradio API endpoint.`;
+          hfSpaceCooldownUntil.set(spaceId, Date.now() + 10 * 60_000);
           continue;
         }
-        const sseText = await sseRes.text();
-        const parsedSse = parseSseGradioEvent(sseText);
-        if (parsedSse.status !== 'complete' || !Array.isArray(parsedSse.data)) {
-          lastError = `ZeroGPU ${spaceId} báo lỗi: ${parsedSse.errorMessage || sseText.slice(-180)}`;
-          continue;
-        }
-
-        // Extract first video FileData from outputs
-        let videoUrl = '';
-        for (const item of parsedSse.data) {
-          const candidate = typeof item === 'object' && item !== null ? item.video || item : item;
-          if (typeof candidate === 'string' && candidate.startsWith('https://')) {
-            videoUrl = candidate;
-            break;
-          }
-          if (candidate && typeof candidate === 'object') {
-            if (typeof candidate.url === 'string' && candidate.url.startsWith('https://')) {
-              videoUrl = candidate.url;
-              break;
-            }
-            if (typeof candidate.path === 'string' && candidate.path) {
-              videoUrl = `${spaceHost}/gradio_api/file=${encodeURI(candidate.path)}`;
-              break;
-            }
-          }
-        }
-        if (!videoUrl) {
-          lastError = `Space ${spaceId} chạy xong nhưng không thấy tệp video kết quả.`;
-          continue;
-        }
-
-        const safeDlUrl = assertSafeHfDownloadUrl(videoUrl);
-        const dlRes = await fetch(safeDlUrl.toString(), {
-          method: 'GET',
-          headers: headersAuth,
-          signal: AbortSignal.timeout(120_000),
-        });
-        if (!dlRes.ok) {
-          lastError = `Không tải được video từ ${safeDlUrl.hostname} (HTTP ${dlRes.status}).`;
-          continue;
-        }
-        const buf = Buffer.from(await dlRes.arrayBuffer());
-        if (buf.byteLength < 2048) {
-          lastError = `Tệp video ZeroGPU tải về bị rỗng (${buf.byteLength} bytes).`;
-          continue;
-        }
-        fs.writeFileSync(params.outRawPath, buf);
-        return {
-          spaceUsed: spaceId,
-          tokenMode: hfToken ? `hf_token_#${tokIdx + 1}` : 'anonymous_free',
-        };
       } catch (err: any) {
-        lastError = `Space ${spaceId} (${hfToken ? `HF Token #${tokIdx + 1}` : 'Khách'}): ${String(err?.message || err).slice(0, 180)}`;
+        lastError = `Lỗi thăm dò ${spaceId}: ${String(err?.message || err).slice(0, 120)}`;
+        continue;
       }
+
+      // Cache uploaded Gradio paths per Space so switching HF tokens does not re-upload files
+      let cachedVideoUploadPath = '';
+      let cachedFrameUploadPath = '';
+
+      for (const tokEntry of tokenEntries) {
+        const hfToken = tokEntry.token;
+        const headersJson: Record<string, string> = { 'Content-Type': 'application/json' };
+        const headersAuth: Record<string, string> = {};
+        if (hfToken) {
+          headersJson.Authorization = `Bearer ${hfToken}`;
+          headersAuth.Authorization = `Bearer ${hfToken}`;
+        }
+
+        try {
+          if (!cachedVideoUploadPath || !cachedFrameUploadPath) {
+            params.onProgress?.(`đang tải clip & ảnh nhân vật lên ${spaceId} (${tokEntry.label})...`);
+            cachedVideoUploadPath = await uploadFileToGradioHost(
+              spaceHost,
+              drivingVideoPath,
+              'video/mp4',
+              hfToken
+            );
+            cachedFrameUploadPath = await uploadFileToGradioHost(
+              spaceHost,
+              params.replacedKeyframePath,
+              'image/png',
+              hfToken
+            );
+          }
+
+          const videoFileData = buildGradioFileData(cachedVideoUploadPath, drivingVideoPath, 'video/mp4');
+          const imageFileData = buildGradioFileData(cachedFrameUploadPath, params.replacedKeyframePath, 'image/png');
+
+          const { fnSlug, dataArgs } = buildHfGradioPayload({
+            namedEndpoints,
+            videoFileData,
+            imageFileData,
+            maxDurationSec: maxDur,
+            hasCustomBackground: Boolean(params.hasCustomBackground),
+            resolutionChoice: hfSettings.resolutionChoice,
+            aspectRatio: params.aspectRatio,
+            directive: params.directive,
+          });
+
+          params.onProgress?.(`đã gửi lệnh Wan2.2-Animate tới ${spaceId} (${tokEntry.label}) — chờ hàng đợi ZeroGPU...`);
+          const callRes = await fetch(`${spaceHost}/gradio_api/call/${fnSlug}`, {
+            method: 'POST',
+            headers: headersJson,
+            body: JSON.stringify({ data: dataArgs }),
+            signal: AbortSignal.timeout(45_000),
+          });
+          if (!callRes.ok) {
+            const errBody = await callRes.text().catch(() => '');
+            lastError = `ZeroGPU ${spaceId} (${tokEntry.label}) từ chối HTTP ${callRes.status}: ${errBody.slice(0, 150)}`;
+            if (callRes.status === 401 || callRes.status === 403) {
+              cachedVideoUploadPath = '';
+              cachedFrameUploadPath = '';
+            }
+            if (isHfQuotaError(lastError)) {
+              hfTokenCooldownUntil.set(tokEntry.key, Date.now() + (parseHfQuotaCooldownMs(lastError) || 20 * 60_000));
+            }
+            if (isHfSpaceBrokenError(lastError)) {
+              hfSpaceCooldownUntil.set(spaceId, Date.now() + 10 * 60_000);
+              break;
+            }
+            continue;
+          }
+          const callJson = (await callRes.json()) as { event_id?: string };
+          if (!callJson?.event_id) {
+            lastError = `Space ${spaceId} không trả về event_id.`;
+            continue;
+          }
+
+          // Stream Gradio SSE incrementally up to 7.5 minutes — aborts immediately on error/quota!
+          const sseRes = await fetch(`${spaceHost}/gradio_api/call/${fnSlug}/${encodeURIComponent(callJson.event_id)}`, {
+            method: 'GET',
+            headers: headersAuth,
+            signal: AbortSignal.timeout(450_000),
+          });
+          if (!sseRes.ok) {
+            lastError = `ZeroGPU stream lỗi HTTP ${sseRes.status} (${spaceId}).`;
+            continue;
+          }
+
+          const parsedSse = await readGradioSseStream(sseRes, (detail) => {
+            params.onProgress?.(`${spaceId} (${tokEntry.label}): ${detail}`);
+          });
+          if (parsedSse.status !== 'complete' || !Array.isArray(parsedSse.data)) {
+            const errDetail = parsedSse.errorMessage || 'ZeroGPU không trả về video hoàn chỉnh.';
+            lastError = `ZeroGPU ${spaceId} (${tokEntry.label}): ${errDetail.slice(0, 200)}`;
+            if (isHfQuotaError(errDetail)) {
+              hfTokenCooldownUntil.set(tokEntry.key, Date.now() + (parseHfQuotaCooldownMs(errDetail) || 20 * 60_000));
+              params.onProgress?.(`${tokEntry.label} chạm hạn mức ZeroGPU — đang chuyển sang token tiếp theo...`);
+              continue;
+            }
+            if (isHfSpaceBrokenError(errDetail)) {
+              hfSpaceCooldownUntil.set(spaceId, Date.now() + 10 * 60_000);
+              break;
+            }
+            continue;
+          }
+
+          // Extract first video FileData from outputs
+          let videoUrl = '';
+          for (const item of parsedSse.data) {
+            const candidate = typeof item === 'object' && item !== null ? item.video || item : item;
+            if (typeof candidate === 'string' && candidate.startsWith('https://')) {
+              videoUrl = candidate;
+              break;
+            }
+            if (candidate && typeof candidate === 'object') {
+              if (typeof candidate.url === 'string' && candidate.url.startsWith('https://')) {
+                videoUrl = candidate.url;
+                break;
+              }
+              if (typeof candidate.path === 'string' && candidate.path) {
+                videoUrl = `${spaceHost}/gradio_api/file=${encodeURI(candidate.path)}`;
+                break;
+              }
+            }
+          }
+          if (!videoUrl) {
+            lastError = `Space ${spaceId} chạy xong nhưng không thấy tệp video kết quả.`;
+            continue;
+          }
+
+          params.onProgress?.(`đang tải video kết quả từ ${spaceId}...`);
+          const safeDlUrl = assertSafeHfDownloadUrl(videoUrl);
+          const dlRes = await fetch(safeDlUrl.toString(), {
+            method: 'GET',
+            headers: headersAuth,
+            signal: AbortSignal.timeout(120_000),
+          });
+          if (!dlRes.ok) {
+            lastError = `Không tải được video từ ${safeDlUrl.hostname} (HTTP ${dlRes.status}).`;
+            continue;
+          }
+          const buf = Buffer.from(await dlRes.arrayBuffer());
+          if (buf.byteLength < 2048) {
+            lastError = `Tệp video ZeroGPU tải về bị rỗng (${buf.byteLength} bytes).`;
+            continue;
+          }
+          fs.writeFileSync(params.outRawPath, buf);
+          return {
+            spaceUsed: spaceId,
+            tokenMode: tokEntry.label,
+          };
+        } catch (err: any) {
+          lastError = `Space ${spaceId} (${tokEntry.label}): ${String(err?.message || err).slice(0, 180)}`;
+          if (isHfQuotaError(lastError)) {
+            hfTokenCooldownUntil.set(tokEntry.key, Date.now() + (parseHfQuotaCooldownMs(lastError) || 20 * 60_000));
+          }
+        }
+      }
+    }
+  } finally {
+    try {
+      if (drivingVideoPath === compactVideoPath && fs.existsSync(compactVideoPath)) {
+        fs.unlinkSync(compactVideoPath);
+      }
+    } catch {
+      // ignore cleanup
     }
   }
 
   throw new Error(
-    `Wan2.2-Animate HuggingFace ZeroGPU hiện đang quá tải hoặc hết hạn mức miễn phí tạm thời (${lastError}). Hãy thêm HF_TOKEN miễn phí vào bảng cấu hình hoặc chuyển sang Google Flow / Muse2API.`
+    `Wan2.2-Animate HuggingFace ZeroGPU hiện đang quá tải hoặc hết hạn mức miễn phí (${lastError}). Hãy thêm thêm HF_TOKEN miễn phí vào bảng cấu hình HF ZeroGPU, chọn Low Res, hoặc chờ vài phút rồi bấm Chạy tiếp phân đoạn lỗi.`
   );
 }
 
@@ -944,6 +1333,7 @@ export async function renderMotionSegmentWithAdapter(params: {
   outNormalizedClipPath: string;
   workDir: string;
   customExternalEndpoint?: string;
+  onProgress?: (detail: string) => void;
 }): Promise<{
   adapterUsed: MotionTransferAdapterId;
   executionMode: string;
@@ -970,9 +1360,11 @@ export async function renderMotionSegmentWithAdapter(params: {
       sourceSegmentPath: params.sourceSegmentPath,
       replacedKeyframePath: params.replacedKeyframePath,
       segment: params.segment,
+      aspectRatio,
       directive,
       outRawPath: rawOutPath,
       hasCustomBackground,
+      onProgress: params.onProgress,
     });
     executionMode = `wan2.2_animate_zerogpu (${hfRes.spaceUsed} · ${hfRes.tokenMode}${hasCustomBackground ? ' · PoseRetarget' : ''})`;
   } else if (params.adapterId === 'google_flow') {
