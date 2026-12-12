@@ -110,8 +110,16 @@ import {
   getMotionTransferCapabilities,
   getSavedMotionMap,
   listSavedMotionMaps,
+  resetMotionTransferPythonCache,
   resolveMotionMapArtifactPath,
 } from './server/motionTransferAnalyzer';
+import {
+  getMotionCvInstallState,
+  getMotionTransferPublicConfig,
+  startMotionCvInstall,
+  testExternalV2VEndpoint,
+  updateMotionTransferConfig,
+} from './server/motionTransferConfig';
 import {
   getMotionMapAnalysisJob,
   getMotionTransferJob,
@@ -7648,6 +7656,63 @@ async function startServer() {
       res.json(caps);
     } catch (err: any) {
       res.status(500).json({ error: String(err?.message || 'Không kiểm tra được năng lực Motion Transfer.') });
+    }
+  });
+
+  app.get('/api/studio/motion-transfer/config', (_req, res) => {
+    try {
+      res.json({ config: getMotionTransferPublicConfig() });
+    } catch (err: any) {
+      res.status(500).json({ error: String(err?.message || 'Không đọc được cấu hình Motion Transfer.') });
+    }
+  });
+
+  app.post('/api/studio/motion-transfer/config', (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        externalPreset?: 'comfyui_local' | 'fal_wan_v2v' | 'kling_motion' | 'runway_gen4' | 'custom';
+        externalEndpointUrl?: string;
+        externalAuthHeaderName?: string;
+        externalApiKey?: string;
+        clearExternalApiKey?: boolean;
+        dashscopeApiKey?: string;
+        clearDashscopeApiKey?: boolean;
+      };
+      const config = updateMotionTransferConfig(body);
+      res.json({ config });
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || 'Không lưu được cấu hình Motion Transfer.') });
+    }
+  });
+
+  app.post('/api/studio/motion-transfer/config/test-external', async (req, res) => {
+    try {
+      const endpointUrl = typeof req.body?.endpointUrl === 'string' ? req.body.endpointUrl : undefined;
+      const result = await testExternalV2VEndpoint(endpointUrl);
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err: any) {
+      res.status(400).json({ ok: false, latencyMs: 0, message: String(err?.message || 'Kiểm tra kết nối thất bại.') });
+    }
+  });
+
+  app.post('/api/studio/motion-transfer/install-cv', (req, res) => {
+    try {
+      const bundle = String(req.body?.bundle || '').trim();
+      if (bundle !== 'core_cv' && bundle !== 'face_id') {
+        return res.status(400).json({ error: 'Gói cài đặt không hợp lệ (chỉ chấp nhận core_cv hoặc face_id).' });
+      }
+      const state = startMotionCvInstall(bundle, resetMotionTransferPythonCache);
+      res.status(202).json({ state });
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || 'Không khởi chạy được cài đặt Python CV.') });
+    }
+  });
+
+  app.get('/api/studio/motion-transfer/install-cv/status', (_req, res) => {
+    try {
+      res.json({ state: getMotionCvInstallState() });
+    } catch (err: any) {
+      res.status(500).json({ error: String(err?.message || 'Không đọc được tiến trình cài đặt Python CV.') });
     }
   });
 

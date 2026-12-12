@@ -308,3 +308,37 @@ export interface MotionTransferCapabilities {
     recommendation: string;
   }[];
 }
+
+export type ExternalV2VPresetId =
+  | 'comfyui_local'
+  | 'fal_wan_v2v'
+  | 'kling_motion'
+  | 'runway_gen4'
+  | 'custom';
+
+export interface MotionTransferConfigPublic {
+  externalV2V: {
+    preset: ExternalV2VPresetId;
+    endpointUrl: string;
+    authHeaderName: string;
+    hasApiKey: boolean;
+    maskedApiKey: string;
+  };
+  dashscope: {
+    hasKey: boolean;
+    maskedKey: string;
+    source: 'env' | 'ui_saved' | 'none';
+  };
+  updatedAt?: number;
+}
+
+export interface MotionCvInstallState {
+  running: boolean;
+  bundle: 'core_cv' | 'face_id' | null;
+  progress: number;
+  message: string;
+  logs: string[];
+  lastError?: string;
+  completedAt?: number;
+}
+

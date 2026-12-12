@@ -770,7 +770,7 @@ export interface AlibabaModelStudioStatus {
   baseUrl: string;
   hasKey: boolean;
   maskedKey: string;
-  keySource: 'env' | 'none';
+  keySource: 'env' | 'ui_saved' | 'none';
   enabled: boolean;
   configured: boolean;
   selectedModel: string;

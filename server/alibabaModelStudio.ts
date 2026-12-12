@@ -6,6 +6,7 @@ import type {
   AlibabaModelStudioStatus,
   AlibabaRegionId,
 } from '../src/types/bilibili';
+import { getPersistedDashscopeKeyOverride } from './motionTransferConfig';
 
 const REGION_ENDPOINTS: Record<AlibabaRegionId, { label: string; baseUrl: string }> = {
   intl: {
@@ -66,11 +67,11 @@ export function isValidAlibabaModelSlug(slug: string): boolean {
 }
 
 export function hasAlibabaEnvKey(): boolean {
-  return Boolean(process.env.DASHSCOPE_API_KEY?.trim());
+  return Boolean(process.env.DASHSCOPE_API_KEY?.trim() || getPersistedDashscopeKeyOverride());
 }
 
 function getAlibabaApiKeySecret(): string {
-  return process.env.DASHSCOPE_API_KEY?.trim() || '';
+  return process.env.DASHSCOPE_API_KEY?.trim() || getPersistedDashscopeKeyOverride() || '';
 }
 
 export function maskAlibabaApiKey(key?: string): string {
@@ -234,7 +235,10 @@ function classifyAlibabaError(statusCode: number | undefined, rawText: string): 
 }
 
 export function getAlibabaModelStudioStatus(): AlibabaModelStudioStatus {
-  const hasKey = hasAlibabaEnvKey();
+  const envKey = String(process.env.DASHSCOPE_API_KEY || '').trim();
+  const uiKey = getPersistedDashscopeKeyOverride();
+  const hasKey = Boolean(envKey || uiKey);
+  const keySource: 'env' | 'ui_saved' | 'none' = envKey ? 'env' : uiKey ? 'ui_saved' : 'none';
   const effectiveStatus: AlibabaConnectionStatus = !hasKey
     ? 'unconfigured'
     : store.status === 'unconfigured'
@@ -247,7 +251,7 @@ export function getAlibabaModelStudioStatus(): AlibabaModelStudioStatus {
     baseUrl: resolveAlibabaBaseUrl(),
     hasKey,
     maskedKey: maskAlibabaApiKey(getAlibabaApiKeySecret()),
-    keySource: hasKey ? 'env' : 'none',
+    keySource,
     enabled: store.enabled,
     configured: hasKey && store.enabled,
     selectedModel: store.selectedModel,

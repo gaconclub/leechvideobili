@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.71",
+    "version": "1.0.72",
     "date": "12/12/2026",
-    "title": "feat(motion): add video-to-video motion transfer engine and analyzer",
+    "title": "feat: add motion transfer configuration and external V2V settings",
     "changes": [
-      "feat(motion): add video-to-video motion transfer engine and analyzer"
+      "feat: add motion transfer configuration and external V2V settings"
     ]
   },
   {
