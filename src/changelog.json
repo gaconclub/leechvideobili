@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.73",
+    "version": "1.0.74",
     "date": "12/12/2026",
-    "title": "feat(motion-transfer): add direct Google Flow video job queue and HuggingFace ZeroGPU supp",
+    "title": "feat(motion-transfer): add AI background plate generation and lock consistency",
     "changes": [
-      "feat(motion-transfer): add direct Google Flow video job queue and HuggingFace ZeroGPU support"
+      "feat(motion-transfer): add AI background plate generation and lock consistency"
     ]
   },
   {

@@ -6,6 +6,7 @@ import type {
   CharacterReplacementConfig,
   MotionMapDocument,
   MotionPreservationTier,
+  MotionSceneBackgroundConfig,
   MotionTimelineSegment,
   MotionTransferAdapterId,
 } from '../src/types/motionTransfer';
@@ -106,54 +107,220 @@ function assertSafeExternalV2VEndpoint(rawUrl: string): URL {
   return parsed;
 }
 
+export async function generateMotionBackgroundPlate(params: {
+  prompt: string;
+  aspectRatio?: '16:9' | '9:16' | '1:1';
+  engine?: 'auto' | 'gemini' | 'muse2api' | 'qwen' | 'xingchi';
+  styleHint?: string;
+}): Promise<{ dataUrl: string; model: string }> {
+  const cleanDesc = String(params.prompt || '').trim();
+  if (!cleanDesc) {
+    throw new Error('Vui lòng nhập mô tả bối cảnh muốn AI tạo.');
+  }
+  const aspectRatio = params.aspectRatio || '16:9';
+  const requestedEngine = params.engine || 'auto';
+
+  const envPrompt = `EMPTY SCENE BACKGROUND PLATE ONLY — ZERO PEOPLE, ZERO HUMAN FIGURES, ZERO SILHOUETTES OR ANIMALS.
+Generate a clean, photorealistic cinematic background environment photograph suitable for compositing live-action characters seamlessly across multiple consecutive camera shots.
+Environment description: ${cleanDesc}.
+${params.styleHint ? `Lighting & atmosphere: ${params.styleHint}.` : 'Natural coherent architectural perspective, open clean floor space in the foreground/midground for characters to stand and move, balanced cinema lighting, sharp focus depth.'}
+Strict rules: full-bleed single landscape photograph, no split screens, no text, no watermarks, no overlaid frames, no people anywhere in frame.`;
+
+  const errors: string[] = [];
+
+  const tryGemini = async (): Promise<{ dataUrl: string; model: string }> => {
+    if (!hasAnyEnabledGeminiAccount()) {
+      throw new Error('Chưa có Gemini API Key hoạt động.');
+    }
+    const imageModels = prioritizeGeminiCandidateModels([
+      'gemini-2.5-flash-image',
+      'gemini-3.1-flash-image-preview',
+    ]);
+    for (const modelName of imageModels) {
+      try {
+        const failover = await executeWithGeminiKeyFailover<{ mimeType: string; data: string }>(
+          async ({ ai }) => {
+            const resp = await retryWithGeminiBackoff(
+              () =>
+                ai.models.generateContent({
+                  model: modelName,
+                  contents: [{ role: 'user', parts: [{ text: envPrompt }] }],
+                  config: {
+                    imageConfig: { aspectRatio },
+                  },
+                }),
+              [900, 1800]
+            );
+            const candParts = resp.candidates?.[0]?.content?.parts || [];
+            for (const cp of candParts) {
+              if (cp.inlineData?.data) {
+                return {
+                  mimeType: cp.inlineData.mimeType || 'image/png',
+                  data: cp.inlineData.data,
+                };
+              }
+            }
+            throw new Error('Gemini không trả về ảnh bối cảnh.');
+          },
+          {
+            label: 'motion-transfer-bg-plate',
+            apiVersion: modelName.includes('3.1') || modelName.includes('preview') ? 'v1beta' : undefined,
+          }
+        );
+        return {
+          dataUrl: `data:${failover.result.mimeType};base64,${failover.result.data}`,
+          model: modelName,
+        };
+      } catch (e: any) {
+        errors.push(`Gemini (${modelName}): ${String(e?.message || e).slice(0, 110)}`);
+      }
+    }
+    throw new Error(errors[errors.length - 1] || 'Gemini tạo bối cảnh thất bại.');
+  };
+
+  if (requestedEngine === 'gemini') {
+    return await tryGemini();
+  }
+  if (requestedEngine === 'muse2api' || requestedEngine === 'qwen' || requestedEngine === 'xingchi') {
+    const gen = await generateStudioImage({
+      mode: 'scene',
+      engine: requestedEngine,
+      aspectRatio,
+      prompt: envPrompt,
+      settingDetail: cleanDesc,
+      allowFreeCostumeChange: true,
+    });
+    return gen;
+  }
+
+  // 'auto': try Gemini -> Muse2API -> Qwen -> Xingchi
+  if (hasAnyEnabledGeminiAccount()) {
+    try {
+      return await tryGemini();
+    } catch {
+      // fallback below
+    }
+  }
+
+  const museSt = await getMuse2ApiStatus().catch(() => null);
+  if (museSt?.ready) {
+    try {
+      return await generateStudioImage({
+        mode: 'scene',
+        engine: 'muse2api',
+        aspectRatio,
+        prompt: envPrompt,
+        settingDetail: cleanDesc,
+        allowFreeCostumeChange: true,
+      });
+    } catch (e: any) {
+      errors.push(`Muse2API: ${String(e?.message || e).slice(0, 110)}`);
+    }
+  }
+
+  const qwenSt = getAlibabaModelStudioStatus();
+  if (qwenSt.configured) {
+    try {
+      return await generateStudioImage({
+        mode: 'scene',
+        engine: 'qwen',
+        aspectRatio,
+        prompt: envPrompt,
+        settingDetail: cleanDesc,
+        allowFreeCostumeChange: true,
+      });
+    } catch (e: any) {
+      errors.push(`Qwen: ${String(e?.message || e).slice(0, 110)}`);
+    }
+  }
+
+  throw new Error(
+    errors.length > 0
+      ? `Không thể tạo ảnh bối cảnh bằng AI (${errors[0]}). Bạn có thể tải ảnh bối cảnh thủ công hoặc kiểm tra API Key trong Cài đặt.`
+      : 'Chưa có nhà cung cấp tạo ảnh AI (Gemini / Muse2API / Alibaba) sẵn sàng. Hãy bật 1 API trong Cài đặt hoặc tải lên ảnh bối cảnh trực tiếp.'
+  );
+}
+
 export async function generatePoseLockedReplacedKeyframe(params: {
   sourceFramePath: string;
   controlFramePath?: string;
   outKeyframePath: string;
   segment: MotionTimelineSegment;
   replacements: CharacterReplacementConfig[];
+  sceneBackground?: MotionSceneBackgroundConfig;
   preservationTier: MotionPreservationTier;
   previousTailFrameDataUrl?: string;
+  establishedSceneAnchorDataUrl?: string;
   aspectRatio: '16:9' | '9:16' | '1:1';
 }): Promise<{ dataUrl: string; method: string; warning?: string }> {
   const enabledReplacements = params.replacements.filter(
     (r) => r.enabled && (r.faceImageDataUrl || r.fullBodyImageDataUrl || r.outfitImageDataUrl || r.outfitDescription.trim())
   );
+  const bgCfg = params.sceneBackground;
+  const hasUnifiedBg = Boolean(
+    bgCfg?.enabled && (bgCfg.imageDataUrl || bgCfg.description?.trim())
+  );
 
-  if (enabledReplacements.length === 0) {
+  if (enabledReplacements.length === 0 && !hasUnifiedBg) {
     const fallbackDataUrl = fileToDataUrl(params.sourceFramePath, 'image/jpeg');
     fs.copyFileSync(params.sourceFramePath, params.outKeyframePath);
     return {
       dataUrl: fallbackDataUrl,
       method: 'source_frame_passthrough',
-      warning: 'Chưa cấu hình nhân vật thay thế — giữ nguyên khung hình gốc.',
+      warning: 'Chưa cấu hình nhân vật hoặc bối cảnh thay thế — giữ nguyên khung hình gốc.',
     };
   }
 
-  const replacementRulesText = enabledReplacements
-    .map((rep, idx) => {
-      const tr = params.segment.characterTracks.find((t) => t.charId === rep.targetCharId);
-      const bboxText = tr ? `[x=${tr.bboxStart[0].toFixed(2)}, y=${tr.bboxStart[1].toFixed(2)}, w=${tr.bboxStart[2].toFixed(2)}, h=${tr.bboxStart[3].toFixed(2)}]` : 'matching original location';
-      return `Target ${idx + 1}: Replace ${rep.targetCharId} ("${rep.displayName}") located at ${bboxText}.
+  const replacementRulesText =
+    enabledReplacements.length > 0
+      ? enabledReplacements
+          .map((rep, idx) => {
+            const tr = params.segment.characterTracks.find((t) => t.charId === rep.targetCharId);
+            const bboxText = tr
+              ? `[x=${tr.bboxStart[0].toFixed(2)}, y=${tr.bboxStart[1].toFixed(2)}, w=${tr.bboxStart[2].toFixed(2)}, h=${tr.bboxStart[3].toFixed(2)}]`
+              : 'matching original location';
+            return `Target ${idx + 1}: Replace ${rep.targetCharId} ("${rep.displayName}") located at ${bboxText}.
 - New outfit: ${rep.outfitDescription || 'exact outfit shown in the replacement outfit/full-body reference images'}.
 - STRICT PRESERVATION RULES: Keep 100% original body proportions, height ratio, silhouette, torso lean, arm/leg angles, hand gesture (${tr?.limbSummary || ''}), head tilt, gaze direction (${tr?.gazeAndExpression || ''}), and camera framing from Image #1.`;
-    })
-    .join('\n');
+          })
+          .join('\n')
+      : 'Keep ALL original characters, faces, clothing, body proportions, gestures, head tilt, and positions 100% IDENTICAL to Image #1.';
 
-  const prompt = `PRECISION MOTION-LOCKED CHARACTER SWAP (Target fidelity ${params.preservationTier}%):
-You are editing Image #1 (exact source video frame). Image #2 (if provided) is the edge/pose structural contour lock map. Subsequent reference images are the replacement identity/face/body/outfit references.
+  const backgroundRulesText = hasUnifiedBg
+    ? `UNIFIED SCENE BACKGROUND LOCK (APPLIED TO EVERY SEGMENT):
+- COMPLETELY REPLACE the original background environment of Image #1 with the UNIFIED MASTER SCENE BACKGROUND PLATE provided (and description: "${bgCfg?.description?.trim() || 'exact scene shown in the master background plate'}").
+- ${
+        bgCfg?.lockConsistency !== false
+          ? 'STRICT CROSS-SCENE CONSISTENCY: Keep the exact same room/landscape layout, walls, floor texture, horizon, architectural props, ambient lighting, shadows, and color grading consistent with the Master Background Plate and Segment #1 Continuity Anchor.'
+          : 'Adapt lighting naturally between the characters and the new background.'
+      }
+- Ground every character naturally onto the floor/ground plane of the new background with coherent contact shadows, matching rim light, and unchanged perspective/camera framing from Image #1.`
+    : `3. Keep the entire background, props, lighting, shadows, color grading, and any non-targeted characters 100% IDENTICAL to Image #1.`;
+
+  const prompt = `PRECISION MOTION-LOCKED SCENE COMPOSITE (Target fidelity ${params.preservationTier}%):
+You are editing Image #1 (exact source video frame). Image #2 (if provided) is the edge/pose structural contour lock map. Subsequent images include character replacement references${
+    hasUnifiedBg ? ' and the UNIFIED MASTER SCENE BACKGROUND PLATE (plus Segment #1 scene anchor if provided)' : ''
+  }.
 CRITICAL RULES:
-1. Replace ONLY the face identity and clothing/costume of the specified target character(s) in Image #1 with the provided reference character images.
+1. ${
+    enabledReplacements.length > 0
+      ? 'Replace ONLY the face identity and clothing/costume of the specified target character(s) in Image #1 with the provided replacement character reference images.'
+      : 'Keep all characters in Image #1 completely unchanged in identity and appearance.'
+  }
 2. Keep the EXACT pixel position, body proportions, relative scale/height, limb positions, finger pose, head rotation/angle, eye gaze direction, facial expression, and physical interaction of Image #1 untouched.
-3. Keep the entire background, props, lighting, shadows, color grading, and any non-targeted characters 100% IDENTICAL to Image #1.
-4. Do NOT alter camera angle, zoom, or crop. Natural clothing folds adapted to original pose.
+${backgroundRulesText}
+4. Do NOT alter camera angle, focal framing, zoom, or pose geometry. Natural shadows and cloth folds adapted to original pose.
 ${replacementRulesText}`;
 
-  // Try direct multi-image conditioned Gemini Image editing first (best pose/pixel fidelity)
+  // Try direct multi-image conditioned Gemini Image editing first (best pose/pixel/background fidelity)
   if (hasAnyEnabledGeminiAccount()) {
     try {
       const parts: any[] = [];
-      parts.push({ text: 'Image #1 (EXACT SOURCE VIDEO FRAME — LOCK POSE, POSITION, BACKGROUND & CAMERA):' });
+      parts.push({
+        text: hasUnifiedBg
+          ? 'Image #1 (EXACT SOURCE VIDEO FRAME — LOCK CHARACTER POSE, POSITION, PROPORTIONS & CAMERA FRAMING ONLY):'
+          : 'Image #1 (EXACT SOURCE VIDEO FRAME — LOCK POSE, POSITION, BACKGROUND & CAMERA):',
+      });
       const srcPart = dataUrlToPart(fileToDataUrl(params.sourceFramePath, 'image/jpeg'));
       if (srcPart) parts.push(srcPart);
 
@@ -163,7 +330,25 @@ ${replacementRulesText}`;
         if (ctrlPart) parts.push(ctrlPart);
       }
 
-      if (params.previousTailFrameDataUrl) {
+      if (hasUnifiedBg && bgCfg?.imageDataUrl) {
+        const bgPart = dataUrlToPart(bgCfg.imageDataUrl);
+        if (bgPart) {
+          parts.push({
+            text: 'UNIFIED MASTER SCENE BACKGROUND PLATE (REPLACE BACKGROUND WITH THIS EXACT ENVIRONMENT & LIGHTING ACROSS EVERY SEGMENT):',
+          });
+          parts.push(bgPart);
+        }
+      }
+
+      if (hasUnifiedBg && params.establishedSceneAnchorDataUrl && bgCfg?.lockConsistency !== false) {
+        const anchorPart = dataUrlToPart(params.establishedSceneAnchorDataUrl);
+        if (anchorPart) {
+          parts.push({
+            text: 'ESTABLISHED SEGMENT #1 SCENE CONTINUITY ANCHOR (KEEP EXACT SAME BACKGROUND LAYOUT, LIGHTING & APPEARANCE):',
+          });
+          parts.push(anchorPart);
+        }
+      } else if (params.previousTailFrameDataUrl) {
         const tailPart = dataUrlToPart(params.previousTailFrameDataUrl);
         if (tailPart) {
           parts.push({ text: 'Temporal Appearance Consistency Anchor from previous frame:' });
@@ -210,7 +395,10 @@ ${replacementRulesText}`;
               }
               throw new Error('Gemini Image không trả về dữ liệu ảnh.');
             },
-            { label: 'motion-transfer-keyframe-swap' }
+            {
+              label: 'motion-transfer-keyframe-swap',
+              apiVersion: modelName.includes('3.1') || modelName.includes('preview') ? 'v1beta' : undefined,
+            }
           );
 
           const outB64 = failover.result;
@@ -218,7 +406,9 @@ ${replacementRulesText}`;
           fs.writeFileSync(params.outKeyframePath, buf);
           return {
             dataUrl: `data:${outB64.mimeType};base64,${outB64.data}`,
-            method: `gemini_pose_locked_edit (${modelName})`,
+            method: hasUnifiedBg
+              ? `gemini_pose_bg_locked_edit (${modelName})`
+              : `gemini_pose_locked_edit (${modelName})`,
           };
         } catch {
           // try next image model
@@ -232,24 +422,50 @@ ${replacementRulesText}`;
   // Fallback via existing Studio Image Generator (Muse2API or Qwen)
   try {
     const firstRef = enabledReplacements[0];
-    const characterRefs = [
-      {
-        id: firstRef.targetCharId,
-        name: firstRef.displayName,
-        dataUrl:
-          firstRef.fullBodyImageDataUrl ||
-          firstRef.faceImageDataUrl ||
-          firstRef.outfitImageDataUrl ||
-          fileToDataUrl(params.sourceFramePath),
-        description: `${firstRef.outfitDescription}. Pose: ${params.segment.characterTracks[0]?.startPose || ''}`,
-      },
-    ];
+    const characterRefs: {
+      id: string;
+      name: string;
+      dataUrl: string;
+      description: string;
+    }[] = firstRef
+      ? [
+          {
+            id: firstRef.targetCharId,
+            name: firstRef.displayName,
+            dataUrl:
+              firstRef.fullBodyImageDataUrl ||
+              firstRef.faceImageDataUrl ||
+              firstRef.outfitImageDataUrl ||
+              fileToDataUrl(params.sourceFramePath),
+            description: `${firstRef.outfitDescription}. Pose: ${params.segment.characterTracks[0]?.startPose || ''}`,
+          },
+        ]
+      : [
+          {
+            id: 'SRC_ENV',
+            name: 'Nhân vật gốc (giữ tư thế gốc)',
+            dataUrl: fileToDataUrl(params.sourceFramePath),
+            description: `Keep character pose & appearance from source frame: ${params.segment.characterTracks[0]?.startPose || ''}`,
+          },
+        ];
+
+    if (hasUnifiedBg && bgCfg?.imageDataUrl) {
+      characterRefs.push({
+        id: 'MASTER_BG',
+        name: 'Bối cảnh đồng nhất (Master Background)',
+        dataUrl: bgCfg.imageDataUrl,
+        description: `Use this exact background environment, walls, lighting and color tone across every segment: ${bgCfg.description || ''}`,
+      });
+    }
+
     const gen = await generateStudioImage({
       mode: 'scene',
       engine: 'muse2api',
       aspectRatio: params.aspectRatio,
-      prompt: `${prompt} Setting: ${params.segment.settingAndProps}. Camera: ${params.segment.cameraAngle}.`,
-      settingDetail: params.segment.settingAndProps,
+      prompt: `${prompt} Setting: ${hasUnifiedBg ? bgCfg?.description || 'Unified master background reference' : params.segment.settingAndProps}. Camera: ${params.segment.cameraAngle}.`,
+      settingDetail: hasUnifiedBg
+        ? bgCfg?.description || params.segment.settingAndProps
+        : params.segment.settingAndProps,
       actionDetail: params.segment.characterTracks[0]?.startPose || params.segment.actionSequence[0],
       cameraAngle: params.segment.cameraAngle,
       lighting: params.segment.lightingNote,
@@ -270,7 +486,7 @@ ${replacementRulesText}`;
     return {
       dataUrl: fallbackDataUrl,
       method: 'source_frame_fallback',
-      warning: `Không sinh được keyframe thay nhân vật (${String(err?.message || '').slice(0, 120)}) — tạm giữ frame gốc.`,
+      warning: `Không sinh được keyframe thay nhân vật/bối cảnh (${String(err?.message || '').slice(0, 120)}) — tạm giữ frame gốc.`,
     };
   }
 
@@ -397,6 +613,7 @@ async function runWanHfZeroGpuSegment(params: {
   segment: MotionTimelineSegment;
   directive: string;
   outRawPath: string;
+  hasCustomBackground?: boolean;
 }): Promise<{ spaceUsed: string; tokenMode: string }> {
   const hfSettings = getHuggingFaceRuntimeSettings();
   const candidateSpaces = Array.from(
@@ -465,12 +682,14 @@ async function runWanHfZeroGpuSegment(params: {
 
         if (namedEndpoints['/animate_scene']) {
           fnSlug = 'animate_scene';
+          const hfMode = params.hasCustomBackground ? 'Pose Retarget' : 'Character Swap';
+          const resChoice = hfSettings.resolutionChoice === 'High Res' ? 'Medium Res' : 'Low Res';
           dataArgs = [
             { path: uploadedVideoPath, meta: { _type: 'gradio.FileData' } },
             maxDur,
             { path: uploadedFramePath, meta: { _type: 'gradio.FileData' } },
-            'Character Swap',
-            hfSettings.resolutionChoice || 'Low Res',
+            hfMode,
+            resChoice,
           ];
         } else {
           const epKeys = Object.keys(namedEndpoints);
@@ -492,10 +711,10 @@ async function runWanHfZeroGpuSegment(params: {
               return params.directive.slice(0, 350);
             }
             if (pName.includes('mode')) {
-              return p?.parameter_default || 'Character Swap';
+              return params.hasCustomBackground ? 'Pose Retarget' : p?.parameter_default || 'Character Swap';
             }
             if (pName.includes('res')) {
-              return hfSettings.resolutionChoice || p?.parameter_default || 'Low Res';
+              return hfSettings.resolutionChoice === 'High Res' ? 'Medium Res' : p?.parameter_default || 'Low Res';
             }
             return p?.parameter_default ?? null;
           });
@@ -600,6 +819,7 @@ async function runComfyUiLocalWorkflowSegment(params: {
   width: number;
   height: number;
   outRawPath: string;
+  hasCustomBackground?: boolean;
 }): Promise<void> {
   const uploadAsset = async (filePath: string, mime: string) => {
     const form = new FormData();
@@ -639,6 +859,9 @@ async function runComfyUiLocalWorkflowSegment(params: {
     wf['4'].inputs.width = Math.max(480, Math.min(1280, Math.round(params.width / 16) * 16));
     wf['4'].inputs.height = Math.max(480, Math.min(1280, Math.round(params.height / 16) * 16));
     wf['4'].inputs.num_frames = numFrames;
+    if (params.hasCustomBackground) {
+      delete wf['4'].inputs.bg_images;
+    }
   }
   if (wf['8']?.inputs) {
     wf['8'].inputs.frame_rate = targetFps;
@@ -712,6 +935,7 @@ export async function renderMotionSegmentWithAdapter(params: {
   motionMap: MotionMapDocument;
   segment: MotionTimelineSegment;
   replacements: CharacterReplacementConfig[];
+  sceneBackground?: MotionSceneBackgroundConfig;
   preservationTier: MotionPreservationTier;
   replacedKeyframePath: string;
   replacedKeyframeDataUrl: string;
@@ -728,10 +952,15 @@ export async function renderMotionSegmentWithAdapter(params: {
 }> {
   const warnings: string[] = [];
   const rawOutPath = path.join(params.workDir, `seg_${params.segment.segmentIndex}_raw.mp4`);
+  const hasCustomBackground = Boolean(
+    params.sceneBackground?.enabled &&
+      (params.sceneBackground.imageDataUrl || params.sceneBackground.description?.trim())
+  );
   const directive = buildMotionControlDirectiveForSegment(
     params.segment,
     params.replacements,
-    params.preservationTier
+    params.preservationTier,
+    params.sceneBackground
   );
   const aspectRatio = params.motionMap.source.aspectRatio;
   let executionMode = '';
@@ -743,8 +972,9 @@ export async function renderMotionSegmentWithAdapter(params: {
       segment: params.segment,
       directive,
       outRawPath: rawOutPath,
+      hasCustomBackground,
     });
-    executionMode = `wan2.2_animate_zerogpu (${hfRes.spaceUsed} · ${hfRes.tokenMode})`;
+    executionMode = `wan2.2_animate_zerogpu (${hfRes.spaceUsed} · ${hfRes.tokenMode}${hasCustomBackground ? ' · PoseRetarget' : ''})`;
   } else if (params.adapterId === 'google_flow') {
     const flowSt = getFlowBridgeStatus();
     if (!flowSt.connected || !flowSt.flowTabReady) {
@@ -765,6 +995,14 @@ export async function renderMotionSegmentWithAdapter(params: {
         dataUrl: params.replacedKeyframeDataUrl,
       },
     ];
+    if (hasCustomBackground && params.sceneBackground?.imageDataUrl) {
+      refs.push({
+        name: 'unified_bg_master.png',
+        role: 'keyframe',
+        mimeType: 'image/png',
+        dataUrl: params.sceneBackground.imageDataUrl,
+      });
+    }
     for (const r of params.replacements.filter((x) => x.enabled)) {
       const charImg = r.faceImageDataUrl || r.fullBodyImageDataUrl || r.outfitImageDataUrl;
       if (charImg && refs.length < 4) {
@@ -819,6 +1057,7 @@ export async function renderMotionSegmentWithAdapter(params: {
         width: params.motionMap.source.width,
         height: params.motionMap.source.height,
         outRawPath: rawOutPath,
+        hasCustomBackground,
       });
       executionMode = 'comfyui_local_wan22_animate';
     } else {

@@ -9,6 +9,7 @@ import {
   Download,
   Eye,
   Film,
+  Image as ImageIcon,
   KeyRound,
   Layers,
   Loader2,
@@ -35,6 +36,7 @@ import type {
   MotionCvInstallState,
   MotionMapDocument,
   MotionPreservationTier,
+  MotionSceneBackgroundConfig,
   MotionTransferAdapterId,
   MotionTransferCapabilities,
   MotionTransferConfigPublic,
@@ -181,6 +183,15 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
   const [showTimelineTable, setShowTimelineTable] = useState(false);
 
   const [replacements, setReplacements] = useState<CharacterReplacementConfig[]>([]);
+  const [bgEnabled, setBgEnabled] = useState(false);
+  const [bgImageDataUrl, setBgImageDataUrl] = useState('');
+  const [bgDescription, setBgDescription] = useState('');
+  const [bgLockConsistency, setBgLockConsistency] = useState(true);
+  const [bgSourceMode, setBgSourceMode] = useState<'original' | 'uploaded' | 'ai_generated'>('original');
+  const [bgGenEngine, setBgGenEngine] = useState<'auto' | 'gemini' | 'muse2api' | 'qwen'>('auto');
+  const [isGeneratingBg, setIsGeneratingBg] = useState(false);
+  const [bgGenModelNote, setBgGenModelNote] = useState('');
+
   const [preservationTier, setPreservationTier] = useState<MotionPreservationTier>(99);
   const [adapterId, setAdapterId] = useState<MotionTransferAdapterId>('wan_hf_zerogpu');
   const [customExternalEndpoint, setCustomExternalEndpoint] = useState('');
@@ -549,6 +560,54 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
     });
   };
 
+  const handleUploadBackgroundImage = async (file?: File) => {
+    if (!file) return;
+    setErrorMsg('');
+    try {
+      const dataUrl = await compressImageFileToDataUrl(file, 1280);
+      setBgImageDataUrl(dataUrl);
+      setBgEnabled(true);
+      setBgSourceMode('uploaded');
+      setBgGenModelNote('Ảnh tải lên từ thiết bị');
+    } catch (err: any) {
+      setErrorMsg(String(err?.message || 'Không đọc được ảnh bối cảnh.'));
+    }
+  };
+
+  const handleGenerateAiBackground = async () => {
+    const cleanPrompt = bgDescription.trim();
+    if (!cleanPrompt) {
+      setErrorMsg('Vui lòng nhập mô tả bối cảnh trước khi bấm AI tạo ảnh bối cảnh.');
+      return;
+    }
+    setErrorMsg('');
+    setIsGeneratingBg(true);
+    setBgGenModelNote('');
+    try {
+      const res = await fetch('/api/studio/motion-transfer/generate-background', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: cleanPrompt,
+          aspectRatio: motionMap?.source.aspectRatio || '16:9',
+          engine: bgGenEngine,
+        }),
+      });
+      const data = await parseJsonSafe<{ dataUrl?: string; model?: string; error?: string }>(res);
+      if (!res.ok || !data?.dataUrl) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setBgImageDataUrl(data.dataUrl);
+      setBgEnabled(true);
+      setBgSourceMode('ai_generated');
+      setBgGenModelNote(`Tạo bởi ${data.model || bgGenEngine}`);
+    } catch (err: any) {
+      setErrorMsg(String(err?.message || 'Không thể tạo ảnh bối cảnh bằng AI.'));
+    } finally {
+      setIsGeneratingBg(false);
+    }
+  };
+
   const hasEnabledReplacement = useMemo(
     () =>
       replacements.some(
@@ -559,13 +618,20 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
     [replacements]
   );
 
+  const hasActiveSceneBg = useMemo(
+    () => bgEnabled && Boolean(bgImageDataUrl || bgDescription.trim()),
+    [bgEnabled, bgImageDataUrl, bgDescription]
+  );
+
   const handleStartTransfer = async () => {
     if (!motionMap) {
       setErrorMsg('Hãy chạy "AI phân tích chuyển động" để lập Motion Map trước.');
       return;
     }
-    if (!hasEnabledReplacement) {
-      setErrorMsg('Vui lòng chọn ít nhất 1 nhân vật nguồn và nạp ảnh khuôn mặt / toàn thân / trang phục thay thế.');
+    if (!hasEnabledReplacement && !hasActiveSceneBg) {
+      setErrorMsg(
+        'Vui lòng chọn ít nhất 1 nhân vật thay thế hoặc bật đồng nhất bối cảnh mới ở Bước 3.'
+      );
       return;
     }
     const resolvedExtUrl = (customExternalEndpoint || motionConfig?.externalV2V.endpointUrl || '').trim();
@@ -573,6 +639,20 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
       setErrorMsg('Vui lòng nhập URL Endpoint External V2V API hoặc lưu trước trong bảng Cài đặt thư viện & API.');
       return;
     }
+
+    const sceneBackgroundPayload: MotionSceneBackgroundConfig | undefined = hasActiveSceneBg
+      ? {
+          enabled: true,
+          imageDataUrl: bgImageDataUrl || undefined,
+          description: bgDescription.trim(),
+          lockConsistency: bgLockConsistency,
+          sourceMode: bgImageDataUrl
+            ? bgSourceMode === 'ai_generated'
+              ? 'ai_generated'
+              : 'uploaded'
+            : 'ai_generated',
+        }
+      : undefined;
 
     setErrorMsg('');
     setIsStartingJob(true);
@@ -583,6 +663,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         body: JSON.stringify({
           mapId: motionMap.mapId,
           replacements,
+          sceneBackground: sceneBackgroundPayload,
           preservationTier,
           adapterId,
           keepSourceAudio,
@@ -1662,6 +1743,146 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                     </div>
                   );
                 })}
+
+                {/* Unified Scene Background Upload / AI Generation Section */}
+                <div className="pt-3.5 border-t border-slate-200/80 dark:border-slate-400/15 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ImageIcon className="w-4 h-4 text-cyan-600 dark:text-cyan-300 shrink-0" />
+                      <span className="text-xs font-bold text-slate-900 dark:text-white">
+                        Bối cảnh đồng nhất qua các phân cảnh
+                      </span>
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer text-cyan-700 dark:text-cyan-300">
+                      <input
+                        type="checkbox"
+                        checked={bgEnabled}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setBgEnabled(checked);
+                          if (checked && !bgImageDataUrl && bgSourceMode === 'original') {
+                            setBgSourceMode('ai_generated');
+                          }
+                        }}
+                        className="w-4 h-4 accent-cyan-600 rounded"
+                      />
+                      <span>Thay &amp; khóa bối cảnh mới</span>
+                    </label>
+                  </div>
+
+                  {!bgEnabled ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      Đang giữ nguyên bối cảnh của video gốc. Bật tùy chọn trên nếu bạn muốn tải ảnh bối cảnh riêng hoặc nhờ AI tạo 1 nền cảnh duy nhất rồi khóa đồng nhất qua toàn bộ phân đoạn.
+                    </p>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-col sm:flex-row gap-3 items-start">
+                        <div className="w-full sm:w-44 shrink-0 space-y-1.5">
+                          <label className="relative block aspect-video w-full rounded-xl overflow-hidden border border-dashed border-slate-300 dark:border-slate-500/45 bg-gradient-to-br from-slate-100 via-slate-50 to-cyan-50 dark:from-[#0c1021] dark:via-[#111936] dark:to-cyan-950/30 cursor-pointer group">
+                            <input
+                              type="file"
+                              accept="image/*"
+                              onChange={(e) => {
+                                void handleUploadBackgroundImage(e.target.files?.[0]);
+                                e.target.value = '';
+                              }}
+                              className="hidden"
+                            />
+                            {bgImageDataUrl ? (
+                              <img
+                                src={bgImageDataUrl}
+                                alt="Bối cảnh đồng nhất"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex flex-col items-center justify-center gap-1 px-2 text-center text-slate-500 dark:text-slate-400">
+                                <Upload className="w-4 h-4 text-cyan-600 dark:text-cyan-300" />
+                                <span className="text-[10px] font-semibold leading-tight">
+                                  Tải ảnh bối cảnh
+                                </span>
+                              </div>
+                            )}
+                          </label>
+                          <div className="flex items-center justify-between gap-1 text-[10px]">
+                            <span className="text-slate-500 dark:text-slate-400 truncate">
+                              {bgGenModelNote || (bgImageDataUrl ? 'Đã nạp ảnh nền' : 'Chưa có ảnh nền')}
+                            </span>
+                            {bgImageDataUrl && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBgImageDataUrl('');
+                                  setBgGenModelNote('');
+                                }}
+                                className="inline-flex items-center gap-0.5 font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Xóa</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex-1 w-full space-y-2">
+                          <textarea
+                            rows={2}
+                            value={bgDescription}
+                            onChange={(e) => setBgDescription(e.target.value)}
+                            placeholder="Mô tả bối cảnh mới muốn đồng nhất (VD: Quán cà phê gỗ ấm áp ánh nắng chiều, hoặc phòng quay studio phông xám tối giản, không có người)..."
+                            className="w-full p-2.5 text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:border-cyan-400"
+                          />
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <select
+                              value={bgGenEngine}
+                              onChange={(e) =>
+                                setBgGenEngine(e.target.value as 'auto' | 'gemini' | 'muse2api' | 'qwen')
+                              }
+                              aria-label="Chọn AI tạo ảnh bối cảnh"
+                              className="h-8 px-2 text-[11px] bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/25 rounded-lg text-slate-800 dark:text-slate-100 focus:outline-none"
+                            >
+                              <option value="auto">Tự động (Gemini → Muse2API → Qwen)</option>
+                              <option value="gemini">Gemini Image</option>
+                              <option value="muse2api">Muse2API Image</option>
+                              <option value="qwen">Alibaba Qwen Image</option>
+                            </select>
+
+                            <button
+                              type="button"
+                              disabled={isGeneratingBg || !bgDescription.trim()}
+                              onClick={() => void handleGenerateAiBackground()}
+                              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
+                            >
+                              {isGeneratingBg ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Đang tạo ảnh...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Sparkles className="w-3.5 h-3.5" />
+                                  <span>AI tạo ảnh bối cảnh</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+
+                          <label className="inline-flex items-center gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer pt-0.5">
+                            <input
+                              type="checkbox"
+                              checked={bgLockConsistency}
+                              onChange={(e) => setBgLockConsistency(e.target.checked)}
+                              className="w-3.5 h-3.5 accent-cyan-600 rounded"
+                            />
+                            <span>
+                              Khóa đồng nhất bối cảnh qua toàn bộ các phân cảnh (lấy Phân đoạn #1 làm chuẩn)
+                            </span>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1811,7 +2032,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
 
             <button
               type="button"
-              disabled={!motionMap || !hasEnabledReplacement || isStartingJob}
+              disabled={!motionMap || (!hasEnabledReplacement && !hasActiveSceneBg) || isStartingJob}
               onClick={() => void handleStartTransfer()}
               className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-500 hover:brightness-110 disabled:opacity-45 text-white font-bold text-xs sm:text-sm shadow-md shadow-indigo-500/20 transition cursor-pointer"
             >
@@ -1971,6 +2192,32 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                       style={{ width: `${Math.max(3, activeJob.progress)}%` }}
                     />
                   </div>
+
+                  {activeJob.sceneBackground?.enabled && (
+                    <div className="flex items-center gap-2.5 p-2 rounded-xl bg-cyan-500/8 border border-cyan-500/25 text-[11px]">
+                      {activeJob.sceneBackground.backgroundPreviewUrl ? (
+                        <img
+                          src={activeJob.sceneBackground.backgroundPreviewUrl}
+                          alt="Bối cảnh đồng nhất"
+                          className="w-14 h-9 rounded-lg object-cover border border-cyan-500/30 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-14 h-9 rounded-lg bg-cyan-950/30 border border-cyan-500/30 flex items-center justify-center shrink-0">
+                          <ImageIcon className="w-4 h-4 text-cyan-500" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-semibold text-cyan-800 dark:text-cyan-200">
+                          Đang khóa bối cảnh đồng nhất qua tất cả phân đoạn
+                        </div>
+                        {activeJob.sceneBackground.description && (
+                          <div className="text-[10px] text-slate-600 dark:text-slate-300 truncate">
+                            {activeJob.sceneBackground.description}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {activeJob.warnings.length > 0 && (
                     <div className="p-2.5 rounded-xl bg-amber-500/8 border border-amber-500/25 text-[11px] text-amber-800 dark:text-amber-200 space-y-1">

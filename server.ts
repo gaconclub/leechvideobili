@@ -123,6 +123,13 @@ import {
   updateMotionTransferConfig,
 } from './server/motionTransferConfig';
 import {
+  generateMotionBackgroundPlate,
+} from './server/motionTransferAdapters';
+import type {
+  MotionSceneBackgroundConfig,
+  MotionTransferAdapterId,
+} from './src/types/motionTransfer';
+import {
   getMotionMapAnalysisJob,
   getMotionTransferJob,
   listMotionTransferJobs,
@@ -7795,20 +7802,59 @@ async function startServer() {
     streamMediaFileWithRange(req, res, filePath);
   });
 
+  app.post('/api/studio/motion-transfer/generate-background', async (req, res) => {
+    try {
+      const {
+        prompt = '',
+        aspectRatio = '16:9',
+        engine = 'auto',
+        styleHint = '',
+      } = (req.body || {}) as {
+        prompt?: string;
+        aspectRatio?: '16:9' | '9:16' | '1:1';
+        engine?: 'auto' | 'gemini' | 'muse2api' | 'qwen' | 'xingchi';
+        styleHint?: string;
+      };
+      const cleanPrompt = String(prompt || '').trim();
+      if (!cleanPrompt) {
+        return res.status(400).json({ error: 'Vui lòng nhập mô tả bối cảnh muốn AI tạo.' });
+      }
+      const allowedAspect =
+        aspectRatio === '9:16' || aspectRatio === '1:1' ? aspectRatio : '16:9';
+      const allowedEngine =
+        engine === 'gemini' || engine === 'muse2api' || engine === 'qwen' || engine === 'xingchi'
+          ? engine
+          : 'auto';
+      const result = await generateMotionBackgroundPlate({
+        prompt: cleanPrompt,
+        aspectRatio: allowedAspect,
+        engine: allowedEngine,
+        styleHint: String(styleHint || '').trim() || undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({
+        error: String(err?.message || 'Không thể tạo ảnh bối cảnh bằng AI.'),
+      });
+    }
+  });
+
   app.post('/api/studio/motion-transfer/start', (req, res) => {
     try {
       const {
         mapId = '',
         replacements = [],
+        sceneBackground,
         preservationTier = 99,
-        adapterId = 'muse2api',
+        adapterId = 'wan_hf_zerogpu',
         keepSourceAudio = true,
         customExternalEndpoint = '',
       } = (req.body || {}) as {
         mapId?: string;
         replacements?: any[];
+        sceneBackground?: MotionSceneBackgroundConfig;
         preservationTier?: 95 | 97 | 99;
-        adapterId?: 'muse2api' | 'alibaba_wan_animate' | 'gemini_veo' | 'external_v2v';
+        adapterId?: MotionTransferAdapterId;
         keepSourceAudio?: boolean;
         customExternalEndpoint?: string;
       };
@@ -7818,6 +7864,7 @@ async function startServer() {
       const job = startMotionTransferJob({
         mapId: String(mapId).trim(),
         replacements: Array.isArray(replacements) ? replacements : [],
+        sceneBackground,
         preservationTier,
         adapterId,
         keepSourceAudio,

@@ -234,6 +234,14 @@ export interface MotionVerificationReport {
   failedSegmentIndices: number[];
 }
 
+export interface MotionSceneBackgroundConfig {
+  enabled: boolean;
+  imageDataUrl?: string;
+  description: string;
+  lockConsistency: boolean;
+  sourceMode: 'original' | 'uploaded' | 'ai_generated';
+}
+
 export type MotionTransferJobStatus =
   | 'queued'
   | 'preparing_keyframes'
@@ -260,6 +268,14 @@ export interface MotionTransferJob {
   motionControlVideoUrl?: string;
   outputVideoUrl?: string;
   outputAssetId?: string;
+  sceneBackground?: {
+    enabled: boolean;
+    description: string;
+    lockConsistency: boolean;
+    sourceMode: 'original' | 'uploaded' | 'ai_generated';
+    hasBackgroundImage: boolean;
+    backgroundPreviewUrl?: string;
+  };
   replacements: {
     targetCharId: string;
     enabled: boolean;
