@@ -29,6 +29,7 @@ import { VideoTransformModal } from './components/VideoTransformModal';
 import { BatchLocalizationModal } from './components/BatchLocalizationModal';
 import { UpdateModal, UpdateStatusInfo } from './components/UpdateModal';
 import { StudioPanel } from './components/StudioPanel';
+import { MotionTransferPanel } from './components/studio/MotionTransferPanel';
 import { CommandCenterPanel } from './components/CommandCenterPanel';
 import { ProductionMonitorPanel } from './components/ProductionMonitorPanel';
 import { useCommandCenterLive } from './hooks/useCommandCenterLive';
@@ -75,6 +76,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<Exclude<AppNavTab, 'search'>>('download');
   const [mountedDiscovery, setMountedDiscovery] = useState(false);
   const [mountedStudio, setMountedStudio] = useState(false);
+  const [mountedVideoToVideo, setMountedVideoToVideo] = useState(false);
   const [mountedCommandCenter, setMountedCommandCenter] = useState(false);
   const [mountedProductionMonitor, setMountedProductionMonitor] = useState(false);
   const [ccSubTabRequest, setCcSubTabRequest] = useState<{
@@ -1503,6 +1505,7 @@ export default function App() {
       setActiveTab(tab);
       if (tab === 'trending') setMountedDiscovery(true);
       if (tab === 'studio') setMountedStudio(true);
+      if (tab === 'video_to_video') setMountedVideoToVideo(true);
       if (tab === 'command_center') setMountedCommandCenter(true);
       if (tab === 'production_monitor') setMountedProductionMonitor(true);
       if (tab === 'settings') fetchCapabilities();
@@ -1883,6 +1886,13 @@ export default function App() {
                 onOpenSettings={() => handleChangeTab('settings')}
                 onOpenCommandCenter={() => handleChangeTab('command_center')}
               />
+            </div>
+          )}
+
+          {/* VIEW 3D: VIDEO TO VIDEO (ĐỘC LẬP) */}
+          {mountedVideoToVideo && (
+            <div className={activeTab === 'video_to_video' ? 'block' : 'hidden'}>
+              <MotionTransferPanel onOpenSettings={() => handleChangeTab('settings')} />
             </div>
           )}
 

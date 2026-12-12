@@ -10,6 +10,7 @@ import {
   X,
   Cpu,
   Activity,
+  Video,
 } from 'lucide-react';
 import { ServerCapabilitiesStatus } from '../types/bilibili';
 import { APP_VERSION } from '../version';
@@ -19,6 +20,7 @@ export type AppNavTab =
   | 'trending'
   | 'search'
   | 'studio'
+  | 'video_to_video'
   | 'command_center'
   | 'production_monitor'
   | 'settings'
@@ -167,6 +169,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </span>
                   <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-violet-500/15 dark:bg-violet-500/20 text-violet-700 dark:text-violet-300 border border-violet-400/30 font-semibold whitespace-nowrap">
                     3 Pha
+                  </span>
+                </button>
+              </li>
+
+              <li>
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('video_to_video')}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-medium transition cursor-pointer ${
+                    normalizedTab === 'video_to_video'
+                      ? 'bg-gradient-to-r from-indigo-600/20 via-indigo-500/15 to-cyan-500/15 dark:from-indigo-600/35 dark:to-cyan-500/20 text-slate-900 dark:text-white border border-cyan-400/45 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-white/5 border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Video className="w-4 h-4 text-cyan-600 dark:text-cyan-300 shrink-0" />
+                    <span>Video To Video</span>
+                  </span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-cyan-500/15 dark:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 border border-cyan-400/30 font-semibold whitespace-nowrap">
+                    Motion
                   </span>
                 </button>
               </li>

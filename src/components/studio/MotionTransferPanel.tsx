@@ -14,7 +14,6 @@ import {
   Layers,
   Loader2,
   Lock,
-  PackagePlus,
   Play,
   Plug,
   RefreshCw,
@@ -33,7 +32,6 @@ import type {
   CharacterReplacementConfig,
   ExternalV2VPresetId,
   FlowBridgeStatusSnapshot,
-  MotionCvInstallState,
   MotionMapDocument,
   MotionPreservationTier,
   MotionSceneBackgroundConfig,
@@ -46,6 +44,10 @@ import type {
   StudioUploadedAsset,
 } from '../../types/bilibili';
 import { formatDuration } from '../../utils/formatters';
+import {
+  loadLocalCharacterLibrary,
+  mergeCharacterLibraries,
+} from '../../lib/characterLibraryDb';
 import {
   compressImageFileToDataUrl,
   parseJsonSafe,
@@ -110,10 +112,10 @@ interface SourceVideoCandidate {
 }
 
 interface MotionTransferPanelProps {
-  characterLibrary: StudioSavedCharacter[];
-  libraryVideos: StudioLibraryVideoItem[];
+  characterLibrary?: StudioSavedCharacter[];
+  libraryVideos?: StudioLibraryVideoItem[];
   preselectedSource?: SourceVideoCandidate | null;
-  onRefreshLibraryVideos: () => void;
+  onRefreshLibraryVideos?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -140,8 +142,8 @@ const PRESERVATION_TIERS: {
 ];
 
 export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
-  characterLibrary,
-  libraryVideos,
+  characterLibrary: propCharacterLibrary,
+  libraryVideos: propLibraryVideos,
   preselectedSource,
   onRefreshLibraryVideos,
   onOpenSettings,
@@ -153,7 +155,11 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
   const [configSubTab, setConfigSubTab] = useState<'hf_zerogpu' | 'google_flow' | 'comfyui_external'>('hf_zerogpu');
   const [motionConfig, setMotionConfig] = useState<MotionTransferConfigPublic | null>(null);
   const [flowBridgeStatus, setFlowBridgeStatus] = useState<FlowBridgeStatusSnapshot | null>(null);
-  const [cvInstallState, setCvInstallState] = useState<MotionCvInstallState | null>(null);
+  const [internalCharacters, setInternalCharacters] = useState<StudioSavedCharacter[]>([]);
+  const [internalLibraryVideos, setInternalLibraryVideos] = useState<StudioLibraryVideoItem[]>([]);
+
+  const characterLibrary = propCharacterLibrary ?? internalCharacters;
+  const libraryVideos = propLibraryVideos ?? internalLibraryVideos;
 
   const [hfSpaceDraft, setHfSpaceDraft] = useState('alexnasa/Wan2.2-Animate-ZEROGPU');
   const [hfResolutionDraft, setHfResolutionDraft] = useState<'Low Res' | 'High Res'>('Low Res');
@@ -208,13 +214,58 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
     }
   }, [preselectedSource, sourceVideo]);
 
+  const fetchStandaloneAssets = async () => {
+    try {
+      if (!propCharacterLibrary) {
+        let localChars: StudioSavedCharacter[] = [];
+        try {
+          localChars = await loadLocalCharacterLibrary();
+          if (localChars.length > 0) setInternalCharacters(localChars);
+        } catch {
+          // ignore
+        }
+        try {
+          const cr = await fetch('/api/studio/character-library');
+          if (cr.ok) {
+            const cData = await parseJsonSafe<{ characters?: StudioSavedCharacter[] }>(cr);
+            const serverChars = Array.isArray(cData?.characters) ? cData.characters : [];
+            const { merged } = mergeCharacterLibraries(serverChars, localChars);
+            setInternalCharacters(merged);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!propLibraryVideos) {
+        try {
+          const vr = await fetch('/api/studio/library-videos');
+          if (vr.ok) {
+            const vData = await parseJsonSafe<{ videos?: StudioLibraryVideoItem[] }>(vr);
+            if (Array.isArray(vData?.videos)) setInternalLibraryVideos(vData.videos);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRefreshVideos = () => {
+    if (onRefreshLibraryVideos) {
+      onRefreshLibraryVideos();
+    } else {
+      void fetchStandaloneAssets();
+    }
+  };
+
   const fetchCapabilitiesAndMaps = async () => {
     try {
-      const [capRes, cfgRes, flowRes, cvRes, mapsRes, jobsRes] = await Promise.all([
+      const [capRes, cfgRes, flowRes, mapsRes, jobsRes] = await Promise.all([
         fetch('/api/studio/motion-transfer/capabilities'),
         fetch('/api/studio/motion-transfer/config'),
         fetch('/api/flow-bridge/status'),
-        fetch('/api/studio/motion-transfer/install-cv/status'),
         fetch('/api/studio/motion-transfer/maps'),
         fetch('/api/studio/motion-transfer/jobs'),
       ]);
@@ -242,10 +293,6 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         const flowData = await parseJsonSafe<FlowBridgeStatusSnapshot>(flowRes);
         if (flowData) setFlowBridgeStatus(flowData);
       }
-      if (cvRes.ok) {
-        const cvData = await parseJsonSafe<{ state?: MotionCvInstallState }>(cvRes);
-        if (cvData?.state) setCvInstallState(cvData.state);
-      }
       if (mapsRes.ok) {
         const mData = await parseJsonSafe<{ maps?: MotionMapDocument[] }>(mapsRes);
         if (Array.isArray(mData?.maps)) setSavedMaps(mData.maps);
@@ -264,47 +311,8 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
 
   useEffect(() => {
     void fetchCapabilitiesAndMaps();
+    void fetchStandaloneAssets();
   }, []);
-
-  // Poll CV installer status while running
-  useEffect(() => {
-    if (!cvInstallState?.running) return;
-    const timer = setInterval(async () => {
-      try {
-        const res = await fetch('/api/studio/motion-transfer/install-cv/status');
-        if (!res.ok) return;
-        const data = await parseJsonSafe<{ state?: MotionCvInstallState }>(res);
-        if (data?.state) {
-          setCvInstallState(data.state);
-          if (!data.state.running) {
-            void fetchCapabilitiesAndMaps();
-          }
-        }
-      } catch {
-        // ignore transient error
-      }
-    }, 1200);
-    return () => clearInterval(timer);
-  }, [cvInstallState?.running]);
-
-  const handleStartCvInstall = async (bundle: 'core_cv' | 'face_id') => {
-    setConfigError('');
-    setConfigNotice('');
-    try {
-      const res = await fetch('/api/studio/motion-transfer/install-cv', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bundle }),
-      });
-      const data = await parseJsonSafe<{ state?: MotionCvInstallState; error?: string }>(res);
-      if (!res.ok || !data?.state) {
-        throw new Error(data?.error || `HTTP ${res.status}`);
-      }
-      setCvInstallState(data.state);
-    } catch (err: any) {
-      setConfigError(String(err?.message || 'Không khởi chạy được cài đặt Python CV.'));
-    }
-  };
 
   const handleSaveMotionSetupConfig = async (opts?: {
     clearExternalApiKey?: boolean;
@@ -768,7 +776,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200/70 dark:hover:bg-white/10 border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
             >
               <Cpu className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-300" />
-              <span>Hạ tầng CV &amp; API</span>
+              <span>#1–3 Nguồn tạo V2V</span>
               {showTechDetails ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
             </button>
             <button
@@ -826,8 +834,11 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
               {motionConfig?.externalV2V.endpointUrl ? 'Đã lưu URL' : 'Chờ nâng cấp GPU'}
             </span>
           </div>
-          <div
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="Quản lý OpenCV / MediaPipe trong menu Cấu hình"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border cursor-pointer transition hover:brightness-105 ${
               capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
                 : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
@@ -836,134 +847,31 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
             {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe ? (
               <CheckCircle2 className="w-3.5 h-3.5" />
             ) : (
-              <PackagePlus className="w-3.5 h-3.5" />
+              <Cpu className="w-3.5 h-3.5" />
             )}
             <span>
               OpenCV + MediaPipe:{' '}
-              {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe ? 'Đã cài' : 'Chưa cài'}
+              {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe ? 'Đã cài' : 'Cài trong Cấu hình'}
             </span>
-          </div>
+          </button>
         </div>
 
         {showTechDetails && (
           <div className="pt-3 border-t border-slate-200/80 dark:border-slate-400/15 space-y-3 text-xs">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
-              {/* Column A: One-Click Local Python CV Packages Installer */}
-              <div className="lg:col-span-4 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
-                    <Cpu className="w-4 h-4 text-cyan-600 dark:text-cyan-300" />
-                    <span>1. Cài CV trên máy (.venv-vieneu)</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void fetchCapabilitiesAndMaps()}
-                    title="Kiểm tra lại thư viện trên máy"
-                    className="p-1 text-slate-400 hover:text-cyan-500 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  </button>
+            <div className="p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
+                  <Plug className="w-4 h-4 text-indigo-600 dark:text-indigo-300" />
+                  <span>3 Phương án Tạo Video Chuyển Động Miễn Phí &amp; Nâng cấp GPU</span>
                 </div>
-
-                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-                  {[
-                    { name: 'opencv-python', ok: Boolean(capabilities?.pythonPackages.cv2) },
-                    { name: 'mediapipe Pose', ok: Boolean(capabilities?.pythonPackages.mediapipe) },
-                    { name: 'numpy', ok: Boolean(capabilities?.pythonPackages.numpy) },
-                    { name: 'insightface', ok: Boolean(capabilities?.pythonPackages.insightface) },
-                  ].map((pkg) => (
-                    <div
-                      key={pkg.name}
-                      className="flex items-center justify-between px-2 py-1 rounded-lg bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20"
-                    >
-                      <span className="font-mono text-[10px] text-slate-700 dark:text-slate-200 truncate">{pkg.name}</span>
-                      <span
-                        className={`font-semibold text-[10px] shrink-0 ${
-                          pkg.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
-                        }`}
-                      >
-                        {pkg.ok ? 'Có' : 'Thiếu'}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    disabled={Boolean(cvInstallState?.running)}
-                    onClick={() => void handleStartCvInstall('core_cv')}
-                    className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-500 hover:brightness-110 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer"
-                  >
-                    {cvInstallState?.running && cvInstallState.bundle === 'core_cv' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <PackagePlus className="w-3.5 h-3.5" />
-                    )}
-                    <span>
-                      {capabilities?.pythonPackages.cv2 && capabilities?.pythonPackages.mediapipe
-                        ? 'Cài lại CV'
-                        : 'Cài OpenCV + MediaPipe'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={Boolean(cvInstallState?.running)}
-                    onClick={() => void handleStartCvInstall('face_id')}
-                    className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-slate-200/80 dark:bg-white/10 hover:bg-indigo-500/20 disabled:opacity-50 text-slate-800 dark:text-slate-100 text-[11px] font-semibold cursor-pointer"
-                  >
-                    {cvInstallState?.running && cvInstallState.bundle === 'face_id' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <PackagePlus className="w-3.5 h-3.5" />
-                    )}
-                    <span>Cài InsightFace</span>
-                  </button>
-                </div>
-
-                {cvInstallState && (cvInstallState.running || cvInstallState.logs.length > 0) && (
-                  <div className="p-2 rounded-lg bg-slate-900 text-slate-100 text-[10px] space-y-1">
-                    <div className="flex items-center justify-between font-semibold">
-                      <span className="truncate">{cvInstallState.message}</span>
-                      <span className="font-mono tabular-nums">{cvInstallState.progress}%</span>
-                    </div>
-                    {cvInstallState.running && (
-                      <div className="h-1 w-full rounded-full bg-slate-700 overflow-hidden">
-                        <div
-                          className="h-full bg-cyan-400 transition-all"
-                          style={{ width: `${Math.max(5, cvInstallState.progress)}%` }}
-                        />
-                      </div>
-                    )}
-                    {cvInstallState.logs.length > 0 && (
-                      <div className="max-h-20 overflow-y-auto font-mono text-[9px] text-slate-300 space-y-0.5 pt-1 border-t border-slate-700/70">
-                        {cvInstallState.logs.slice(-6).map((line, i) => (
-                          <div key={i} className="truncate">
-                            {line}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
+                >
+                  Mở Gemini / Muse2API Pool &amp; Cài CV
+                </button>
               </div>
-
-              {/* Column B: 3 Free Motion Transfer Paths Configuration Tabs */}
-              <div className="lg:col-span-8 p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
-                    <Plug className="w-4 h-4 text-indigo-600 dark:text-indigo-300" />
-                    <span>2. 3 Phương án Tạo Video Chuyển Động Miễn Phí &amp; Nâng cấp GPU</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onOpenSettings}
-                    className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
-                  >
-                    Mở Gemini / Muse2API Pool
-                  </button>
-                </div>
 
                 {/* Crisp Sub-Tab Switcher for the 3 Approaches */}
                 <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20">
@@ -1367,7 +1275,6 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                 {configError && (
                   <p className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">{configError}</p>
                 )}
-              </div>
             </div>
           </div>
         )}
@@ -1447,7 +1354,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                 </select>
                 <button
                   type="button"
-                  onClick={onRefreshLibraryVideos}
+                  onClick={handleRefreshVideos}
                   title="Làm mới danh sách video"
                   className="h-8 px-2 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 cursor-pointer"
                 >
