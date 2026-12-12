@@ -463,8 +463,15 @@ function encWbi(
   return `${query}&w_rid=${wRid}`;
 }
 
+const BILI_LOCALE_SEGMENT = '(?:[a-z]{2,5}(?:[-_][a-z]{2,8})?\\/)?';
+const BILI_SPACE_MID_RE = new RegExp(`(?:space\\.bilibili\\.com\\/${BILI_LOCALE_SEGMENT}|m\\.bilibili\\.com\\/space\\/)(\\d+)`, 'i');
+const BILI_SPACE_LISTS_RE = new RegExp(`^\\/${BILI_LOCALE_SEGMENT}(\\d+)\\/lists\\/(\\d+)`, 'i');
+const BILI_SPACE_COL_RE = new RegExp(`^\\/${BILI_LOCALE_SEGMENT}(\\d+)\\/channel\\/collectiondetail`, 'i');
+const BILI_SPACE_SERIES_RE = new RegExp(`^\\/${BILI_LOCALE_SEGMENT}(\\d+)\\/channel\\/seriesdetail`, 'i');
+const BILI_SPACE_FAV_RE = new RegExp(`^\\/${BILI_LOCALE_SEGMENT}(\\d+)\\/favlist`, 'i');
+
 function extractSpaceMid(urlStr: string): string | null {
-  const match = urlStr.match(/space\.bilibili\.com\/(?:[a-z]{2,5}\/)?(\d+)/i);
+  const match = urlStr.match(BILI_SPACE_MID_RE);
   return match ? match[1] : null;
 }
 
@@ -481,8 +488,8 @@ function extractBiliListTarget(urlStr: string): BiliListTarget | null {
     const host = u.hostname.toLowerCase();
     if (!host.includes('bilibili.com')) return null;
 
-    // 1. https://space.bilibili.com/[vi/]11997177/lists/4423430?type=season|series
-    const spaceListsMatch = u.pathname.match(/^\/(?:[a-z]{2,5}\/)?(\d+)\/lists\/(\d+)/i);
+    // 1. https://space.bilibili.com/[vi|zh-Hans/]11997177/lists/4423430?type=season|series
+    const spaceListsMatch = u.pathname.match(BILI_SPACE_LISTS_RE);
     if (spaceListsMatch) {
       const mid = spaceListsMatch[1];
       const listId = spaceListsMatch[2];
@@ -492,8 +499,8 @@ function extractBiliListTarget(urlStr: string): BiliListTarget | null {
       return { kind, mid, listId };
     }
 
-    // 2. https://space.bilibili.com/[vi/]11997177/channel/collectiondetail?sid=4423430
-    const colMatch = u.pathname.match(/^\/(?:[a-z]{2,5}\/)?(\d+)\/channel\/collectiondetail/i);
+    // 2. https://space.bilibili.com/[vi|zh-Hans/]11997177/channel/collectiondetail?sid=4423430
+    const colMatch = u.pathname.match(BILI_SPACE_COL_RE);
     if (colMatch) {
       const sid = u.searchParams.get('sid') || '';
       if (/^\d+$/.test(sid)) {
@@ -501,8 +508,8 @@ function extractBiliListTarget(urlStr: string): BiliListTarget | null {
       }
     }
 
-    // 3. https://space.bilibili.com/[vi/]11997177/channel/seriesdetail?sid=123456
-    const seriesMatch = u.pathname.match(/^\/(?:[a-z]{2,5}\/)?(\d+)\/channel\/seriesdetail/i);
+    // 3. https://space.bilibili.com/[vi|zh-Hans/]11997177/channel/seriesdetail?sid=123456
+    const seriesMatch = u.pathname.match(BILI_SPACE_SERIES_RE);
     if (seriesMatch) {
       const sid = u.searchParams.get('sid') || '';
       if (/^\d+$/.test(sid)) {
@@ -510,8 +517,8 @@ function extractBiliListTarget(urlStr: string): BiliListTarget | null {
       }
     }
 
-    // 4. https://space.bilibili.com/[vi/]11997177/favlist?fid=123456
-    const favMatch = u.pathname.match(/^\/(?:[a-z]{2,5}\/)?(\d+)\/favlist/i);
+    // 4. https://space.bilibili.com/[vi|zh-Hans/]11997177/favlist?fid=123456
+    const favMatch = u.pathname.match(BILI_SPACE_FAV_RE);
     if (favMatch) {
       const fid = u.searchParams.get('fid') || '';
       if (/^\d+$/.test(fid)) {

@@ -304,7 +304,7 @@
     grip.style.cssText = 'color:#64748b;font-size:13px;letter-spacing:-1px;line-height:1;';
 
     const titleText = document.createElement('span');
-    titleText.textContent = 'Flow Bridge v2.2.3';
+    titleText.textContent = 'Flow Bridge v2.2.4';
 
     titleWrap.appendChild(grip);
     titleWrap.appendChild(titleText);

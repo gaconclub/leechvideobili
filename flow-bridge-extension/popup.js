@@ -1,15 +1,39 @@
 const STORAGE_KEY = 'flow_bridge_settings_v1';
 const STATE_KEY = 'flow_bridge_runtime_v1';
 const PINNED_TAB_KEY = 'flow_bridge_pinned_tab_v1';
-const EXPECTED_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '2.2.3';
+const EXPECTED_VERSION = (self.DEFAULT_FLOW_BRIDGE_CONFIG && self.DEFAULT_FLOW_BRIDGE_CONFIG.version) || '2.2.4';
+
+function getDefaultsSig() {
+  const d = self.DEFAULT_FLOW_BRIDGE_CONFIG || {};
+  const u = String(d.appUrl || '').trim().replace(/\/+$/, '');
+  const t = String(d.token || '').trim();
+  return u && t ? u + '|' + t : '';
+}
 
 async function loadPopup() {
   const saved = (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] || {};
   const defaults = self.DEFAULT_FLOW_BRIDGE_CONFIG || {};
-  document.getElementById('appUrl').value = saved.appUrl || defaults.appUrl || '';
-  document.getElementById('token').value = saved.token || defaults.token || '';
-  document.getElementById('autoRun').checked = saved.autoRun !== undefined ? Boolean(saved.autoRun) : true;
-  document.getElementById('silentMode').checked = saved.silentMode !== undefined ? Boolean(saved.silentMode) : true;
+  const defaultsSig = getDefaultsSig();
+  const shouldAdoptDefaults = Boolean(defaultsSig && saved.appliedDefaultsSig !== defaultsSig);
+  const activeUrl = shouldAdoptDefaults ? (defaults.appUrl || '') : (saved.appUrl || defaults.appUrl || '');
+  const activeToken = shouldAdoptDefaults ? (defaults.token || '') : (saved.token || defaults.token || '');
+  const autoRun = saved.autoRun !== undefined ? Boolean(saved.autoRun) : true;
+  const silentMode = saved.silentMode !== undefined ? Boolean(saved.silentMode) : true;
+  if (shouldAdoptDefaults) {
+    await chrome.storage.local.set({
+      [STORAGE_KEY]: {
+        appUrl: String(activeUrl).trim().replace(/\/+$/, ''),
+        token: String(activeToken).trim(),
+        autoRun,
+        silentMode,
+        appliedDefaultsSig: defaultsSig,
+      },
+    }).catch(() => {});
+  }
+  document.getElementById('appUrl').value = activeUrl;
+  document.getElementById('token').value = activeToken;
+  document.getElementById('autoRun').checked = autoRun;
+  document.getElementById('silentMode').checked = silentMode;
   refreshStatus();
 }
 
@@ -18,7 +42,8 @@ async function persistSettingsFromUi() {
   const token = document.getElementById('token').value.trim();
   const autoRun = document.getElementById('autoRun').checked;
   const silentMode = document.getElementById('silentMode').checked;
-  await chrome.storage.local.set({ [STORAGE_KEY]: { appUrl, token, autoRun, silentMode } });
+  const appliedDefaultsSig = getDefaultsSig();
+  await chrome.storage.local.set({ [STORAGE_KEY]: { appUrl, token, autoRun, silentMode, appliedDefaultsSig } });
 }
 
 function shortUrl(u) {

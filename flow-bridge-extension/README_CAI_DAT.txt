@@ -1,11 +1,11 @@
-HƯỚNG DẪN CÀI ĐẶT GOOGLE FLOW AUTO-BRIDGE v2.2.3 (CHROME EXTENSION)
+HƯỚNG DẪN CÀI ĐẶT GOOGLE FLOW AUTO-BRIDGE v2.2.4 (CHROME EXTENSION)
 ====================================================================
 
 Gói Extension này đã tự động cấu hình sẵn:
-- App URL: http://127.0.0.1:3000
-- Bridge Token: fb_2e689ac02c3873a55fdf3de5b6a364fa016dc1b4
+- App URL: https://ais-dev-xosp2k5bjltr4qpuqebgps-823798302627.asia-southeast1.run.app
+- Bridge Token: fb_8f2429c24ed4d3c359cc8f1cadd5deaa9b5f2f85
 
-ĐIỂM NÂNG CẤP NỔI BẬT BẢN v2.2.3:
+ĐIỂM NÂNG CẤP NỔI BẬT BẢN v2.2.4:
 - Chế độ CHẠY NGẦM KHÔNG NHẢY TAB (mặc định BẬT): giữ nguyên tab bạn đang làm việc, không bao giờ tự chuyển sang tab Flow và chống Chrome ngủ nền tab Flow.
 - Nút "Mở / Tách cửa sổ Flow riêng (thu nhỏ)" (có cả trong popup Extension & trên khung nổi Flow): tách tab Flow sang cửa sổ Chrome độc lập rồi thu nhỏ xuống thanh taskbar để tận dụng tín dụng Google Flow hoàn toàn ở nền.
 - Ghi nhớ nút Gửi trên Flow (1 lần) với khung viền chọn trực quan + lưu theo SVG/vị trí/CSS + tự ưu tiên bấm nút đã học.
