@@ -3,6 +3,37 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function () {
+        try {
+          var desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+          if (desc && typeof desc.get === 'function' && !desc.set && desc.configurable) {
+            Object.defineProperty(window, 'fetch', {
+              configurable: true,
+              enumerable: desc.enumerable !== false,
+              get: desc.get,
+              set: function () {},
+            });
+          }
+        } catch (e) {}
+        window.addEventListener(
+          'error',
+          function (ev) {
+            if (
+              ev &&
+              typeof ev.filename === 'string' &&
+              ev.filename.indexOf('chrome-extension://') === 0 &&
+              typeof ev.message === 'string' &&
+              ev.message.indexOf('Cannot set property fetch') !== -1
+            ) {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
     <title>GaConPro V1.0.75 — Tải Hàng Loạt &amp; Studio Phái Sinh AI</title>
     <meta name="description" content="GaConPro V1.0.75 — Nền tảng tải video đa nền tảng hàng loạt (Bilibili, YouTube, TikTok, Douyin, Facebook) và Studio AI tạo video phái sinh hàng loạt bằng FFmpeg." />
     <meta property="og:title" content="GaConPro V1.0.75 — Tải Hàng Loạt &amp; Studio Phái Sinh AI" />

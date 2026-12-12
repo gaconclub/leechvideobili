@@ -107,6 +107,7 @@ import {
   testAiProviderConnection,
 } from './server/derivative';
 import {
+  deleteSavedMotionMap,
   getMotionTransferCapabilities,
   getSavedMotionMap,
   listSavedMotionMaps,
@@ -130,6 +131,8 @@ import type {
   MotionTransferAdapterId,
 } from './src/types/motionTransfer';
 import {
+  cancelMotionTransferJob,
+  deleteMotionTransferJob,
   getMotionMapAnalysisJob,
   getMotionTransferJob,
   listMotionTransferJobs,
@@ -7793,6 +7796,19 @@ async function startServer() {
     res.json({ map });
   });
 
+  app.delete('/api/studio/motion-transfer/maps/:mapId', (req, res) => {
+    try {
+      const mapId = String(req.params.mapId || '').trim();
+      const deleted = deleteSavedMotionMap(mapId);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Motion Map không tồn tại hoặc đã bị xóa.' });
+      }
+      res.json({ ok: true, mapId, maps: listSavedMotionMaps() });
+    } catch (err: any) {
+      res.status(500).json({ error: String(err?.message || 'Không thể xóa Motion Map.') });
+    }
+  });
+
   app.get('/api/studio/motion-transfer/maps/:mapId/artifacts/*', (req, res) => {
     const rel = String((req.params as any)[0] || '');
     const filePath = resolveMotionMapArtifactPath(String(req.params.mapId || ''), rel);
@@ -7927,6 +7943,28 @@ async function startServer() {
       res.json({ job });
     } catch (err: any) {
       res.status(400).json({ error: String(err?.message || 'Không thể tiếp tục tác vụ.') });
+    }
+  });
+
+  app.post('/api/studio/motion-transfer/jobs/:jobId/cancel', (req, res) => {
+    try {
+      const job = cancelMotionTransferJob(String(req.params.jobId || '').trim());
+      res.json({ job });
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || 'Không thể dừng phiên làm việc.') });
+    }
+  });
+
+  app.delete('/api/studio/motion-transfer/jobs/:jobId', (req, res) => {
+    try {
+      const jobId = String(req.params.jobId || '').trim();
+      const deleted = deleteMotionTransferJob(jobId);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Phiên làm việc không tồn tại hoặc đã bị xóa.' });
+      }
+      res.json({ ok: true, jobId, jobs: listMotionTransferJobs() });
+    } catch (err: any) {
+      res.status(500).json({ error: String(err?.message || 'Không thể xóa phiên làm việc.') });
     }
   });
 

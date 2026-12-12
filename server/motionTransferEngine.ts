@@ -52,6 +52,11 @@ interface MotionAnalysisJobRecord {
 const analysisJobs = new Map<string, MotionAnalysisJobRecord>();
 const activeTransferJobs = new Map<string, InternalMotionTransferJobRecord>();
 const runningTransferJobIds = new Set<string>();
+const cancelledTransferJobIds = new Set<string>();
+
+function isJobCancelled(jobId: string): boolean {
+  return cancelledTransferJobIds.has(jobId) || !activeTransferJobs.has(jobId);
+}
 
 function ensureDir(dir: string): void {
   if (!fs.existsSync(dir)) {
@@ -374,6 +379,13 @@ async function processJobSegments(
     let processedCount = 0;
 
     for (const seg of motionMap.segments) {
+      if (isJobCancelled(job.jobId)) {
+        job.status = 'cancelled';
+        job.stepLabel = 'Đã dừng phiên làm việc theo yêu cầu.';
+        if (activeTransferJobs.has(job.jobId)) saveJobRecord(rec);
+        return;
+      }
+
       const state = job.segments.find((s) => s.segmentIndex === seg.segmentIndex);
       if (!state) continue;
 
@@ -423,7 +435,19 @@ async function processJobSegments(
           establishedSceneAnchorDataUrl: seg.segmentIndex > 1 ? establishedSceneAnchorDataUrl : undefined,
           aspectRatio: motionMap.source.aspectRatio,
         });
-        if (seg.segmentIndex === 1 && kfResult.dataUrl) {
+        if (isJobCancelled(job.jobId)) {
+          state.status = 'pending';
+          job.status = 'cancelled';
+          job.stepLabel = 'Đã dừng phiên làm việc theo yêu cầu.';
+          if (activeTransferJobs.has(job.jobId)) saveJobRecord(rec);
+          return;
+        }
+        if (
+          seg.segmentIndex === 1 &&
+          kfResult.dataUrl &&
+          kfResult.method !== 'source_frame_fallback' &&
+          kfResult.method !== 'source_frame_passthrough'
+        ) {
           establishedSceneAnchorDataUrl = kfResult.dataUrl;
         }
         if (kfResult.warning) {
@@ -462,11 +486,19 @@ async function processJobSegments(
           workDir: jobArtifactsDir,
           customExternalEndpoint: job.customExternalEndpoint,
           onProgress: (detail) => {
+            if (isJobCancelled(job.jobId)) return;
             job.stepLabel = `Phân đoạn ${seg.segmentIndex}/${totalCount}: ${detail}`;
             job.updatedAt = Date.now();
             saveJobRecord(rec);
           },
         });
+
+        if (isJobCancelled(job.jobId)) {
+          job.status = 'cancelled';
+          job.stepLabel = 'Đã dừng phiên làm việc theo yêu cầu.';
+          if (activeTransferJobs.has(job.jobId)) saveJobRecord(rec);
+          return;
+        }
 
         state.adapterUsed = renderRes.adapterUsed;
         state.executionMode = renderRes.executionMode;
@@ -482,6 +514,13 @@ async function processJobSegments(
         previousTailFrameDataUrl = await extractLastFrameDataUrl(outSegPath, tailJpg);
         saveJobRecord(rec);
       } catch (segErr: any) {
+        if (isJobCancelled(job.jobId)) {
+          state.status = 'pending';
+          job.status = 'cancelled';
+          job.stepLabel = 'Đã dừng phiên làm việc theo yêu cầu.';
+          if (activeTransferJobs.has(job.jobId)) saveJobRecord(rec);
+          return;
+        }
         state.status = 'failed';
         state.error = String(segErr?.message || `Lỗi dựng phân đoạn ${seg.segmentIndex}.`);
         job.warnings = Array.from(
@@ -489,6 +528,13 @@ async function processJobSegments(
         );
         saveJobRecord(rec);
       }
+    }
+
+    if (isJobCancelled(job.jobId)) {
+      job.status = 'cancelled';
+      job.stepLabel = 'Đã dừng phiên làm việc theo yêu cầu.';
+      if (activeTransferJobs.has(job.jobId)) saveJobRecord(rec);
+      return;
     }
 
     const completedEntries = Array.from(segmentClipPaths.entries()).map(([segmentIndex, clipPath]) => ({
@@ -548,6 +594,13 @@ async function processJobSegments(
       if (st) st.verificationScore = segRes.overallScore;
     }
 
+    if (isJobCancelled(job.jobId)) {
+      job.status = 'cancelled';
+      job.stepLabel = 'Đã dừng phiên làm việc theo yêu cầu.';
+      if (activeTransferJobs.has(job.jobId)) saveJobRecord(rec);
+      return;
+    }
+
     const anyFailedSegment = job.segments.some((s) => s.status === 'failed');
     job.progress = 100;
     if (anyFailedSegment || !report.passed) {
@@ -559,6 +612,12 @@ async function processJobSegments(
     }
     saveJobRecord(rec);
   } catch (err: any) {
+    if (isJobCancelled(rec.publicJob.jobId)) {
+      rec.publicJob.status = 'cancelled';
+      rec.publicJob.stepLabel = 'Đã dừng phiên làm việc theo yêu cầu.';
+      if (activeTransferJobs.has(rec.publicJob.jobId)) saveJobRecord(rec);
+      return;
+    }
     rec.publicJob.status = 'failed';
     rec.publicJob.error = String(err?.message || 'Lỗi quy trình Motion Transfer.');
     rec.publicJob.stepLabel = rec.publicJob.error;
@@ -746,7 +805,9 @@ export function retryMotionTransferSegments(jobId: string, segmentIndices: numbe
   if (cleanIndices.length === 0) {
     throw new Error('Vui lòng chọn ít nhất 1 phân đoạn lỗi để xử lý lại.');
   }
+  cancelledTransferJobIds.delete(rec.publicJob.jobId);
   rec.publicJob.status = 'rendering_segments';
+  rec.publicJob.error = undefined;
   rec.publicJob.stepLabel = `Đang xếp hàng xử lý lại ${cleanIndices.length} phân đoạn: #${cleanIndices.join(', #')}...`;
   saveJobRecord(rec);
   void processJobSegments(rec, cleanIndices);
@@ -758,6 +819,7 @@ export function resumeMotionTransferJob(jobId: string): MotionTransferJob {
   if (!rec) {
     throw new Error('Không tìm thấy tác vụ Motion Transfer.');
   }
+  cancelledTransferJobIds.delete(rec.publicJob.jobId);
   const remaining = rec.publicJob.segments.filter((s) => s.status !== 'completed').map((s) => s.segmentIndex);
   rec.publicJob.status = 'rendering_segments';
   rec.publicJob.error = undefined;
@@ -768,6 +830,34 @@ export function resumeMotionTransferJob(jobId: string): MotionTransferJob {
   saveJobRecord(rec);
   void processJobSegments(rec, remaining.length > 0 ? remaining : undefined);
   return rec.publicJob;
+}
+
+export function cancelMotionTransferJob(jobId: string): MotionTransferJob {
+  const rec = loadJobRecord(jobId);
+  if (!rec) {
+    throw new Error('Không tìm thấy phiên làm việc Motion Transfer.');
+  }
+  cancelledTransferJobIds.add(rec.publicJob.jobId);
+  rec.publicJob.status = 'cancelled';
+  rec.publicJob.stepLabel = 'Đã dừng phiên làm việc theo yêu cầu.';
+  for (const s of rec.publicJob.segments) {
+    if (s.status === 'keyframing' || s.status === 'rendering' || s.status === 'retiming') {
+      s.status = 'pending';
+    }
+  }
+  saveJobRecord(rec);
+  return rec.publicJob;
+}
+
+export function deleteMotionTransferJob(jobId: string): boolean {
+  const clean = sanitizeMotionId(jobId);
+  if (!clean || clean === 'invalid') return false;
+  cancelledTransferJobIds.add(clean);
+  activeTransferJobs.delete(clean);
+  const jobDir = resolveConfinedPath(MOTION_JOBS_DIR, clean);
+  if (!fs.existsSync(jobDir)) return false;
+  fs.rmSync(jobDir, { recursive: true, force: true });
+  return true;
 }
 
 export async function rerunMotionTransferVerification(jobId: string): Promise<MotionTransferJob> {

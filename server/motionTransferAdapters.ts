@@ -22,8 +22,8 @@ import {
   executeWithGeminiKeyFailover,
   hasAnyEnabledGeminiAccount,
 } from './geminiPool';
-import { generateVideoBufferViaMuse2Api, getMuse2ApiStatus } from './muse2api';
-import { generateVideoBufferViaAlibabaQwen, getAlibabaModelStudioStatus } from './alibabaModelStudio';
+import { generateImageViaMuse2Api, generateVideoBufferViaMuse2Api, getMuse2ApiStatus } from './muse2api';
+import { generateImageViaAlibabaQwen, generateVideoBufferViaAlibabaQwen, getAlibabaModelStudioStatus } from './alibabaModelStudio';
 import { buildMotionControlDirectiveForSegment } from './motionTransferAnalyzer';
 import {
   buildComfyUiWanAnimateWorkflowTemplate,
@@ -272,6 +272,9 @@ export async function generatePoseLockedReplacedKeyframe(params: {
     };
   }
 
+  const hasBgImage = Boolean(hasUnifiedBg && bgCfg?.imageDataUrl);
+  const poseRefLabel = hasBgImage ? 'Image #2 (POSE & FRAMING REFERENCE)' : 'Image #1 (EXACT SOURCE VIDEO FRAME)';
+
   const replacementRulesText =
     enabledReplacements.length > 0
       ? enabledReplacements
@@ -282,32 +285,60 @@ export async function generatePoseLockedReplacedKeyframe(params: {
               : 'matching original location';
             return `Target ${idx + 1}: Replace ${rep.targetCharId} ("${rep.displayName}") located at ${bboxText}.
 - New outfit: ${rep.outfitDescription || 'exact outfit shown in the replacement outfit/full-body reference images'}.
-- STRICT PRESERVATION RULES: Keep 100% original body proportions, height ratio, silhouette, torso lean, arm/leg angles, hand gesture (${tr?.limbSummary || ''}), head tilt, gaze direction (${tr?.gazeAndExpression || ''}), and camera framing from Image #1.`;
+- STRICT PRESERVATION RULES: Keep 100% original body proportions, height ratio, silhouette, torso lean, arm/leg angles, hand gesture (${tr?.limbSummary || ''}), head tilt, gaze direction (${tr?.gazeAndExpression || ''}), and camera framing from ${poseRefLabel}.`;
           })
           .join('\n')
-      : 'Keep ALL original characters, faces, clothing, body proportions, gestures, head tilt, and positions 100% IDENTICAL to Image #1.';
+      : `Keep ALL original characters, faces, clothing, body proportions, gestures, head tilt, and positions 100% IDENTICAL to ${poseRefLabel}.`;
 
-  const backgroundRulesText = hasUnifiedBg
-    ? `UNIFIED SCENE BACKGROUND LOCK (APPLIED TO EVERY SEGMENT):
-- COMPLETELY REPLACE the original background environment of Image #1 with the UNIFIED MASTER SCENE BACKGROUND PLATE provided (and description: "${bgCfg?.description?.trim() || 'exact scene shown in the master background plate'}").
+  const backgroundRulesText = hasBgImage
+    ? `UNIFIED MASTER BACKGROUND CANVAS LOCK (ABSOLUTE PRIORITY — APPLIED TO EVERY SEGMENT):
+- Image #1 IS THE LOCKED MASTER BACKGROUND PLATE. Your output image MUST be composited directly inside Image #1's EXACT room/location/architecture/landscape, walls, floor, ceiling, windows, furniture, background props, sky, lighting direction, and color palette.
+- COMPLETELY ERASE AND IGNORE 100% of the old background environment, walls, floor, props, sky, and lighting from Image #2 (the pose reference frame). NEVER leak or blend ANY background object from Image #2 into the final image, and NEVER invent a random/different room or location.
 - ${
         bgCfg?.lockConsistency !== false
-          ? 'STRICT CROSS-SCENE CONSISTENCY: Keep the exact same room/landscape layout, walls, floor texture, horizon, architectural props, ambient lighting, shadows, and color grading consistent with the Master Background Plate and Segment #1 Continuity Anchor.'
-          : 'Adapt lighting naturally between the characters and the new background.'
+          ? 'STRICT CROSS-SCENE CONSISTENCY: Keep the exact same room/landscape layout, walls, floor texture, horizon, architectural props, ambient lighting, shadows, and color grading 100% IDENTICAL to Image #1 (Master Background Plate) and the Segment #1 Continuity Anchor (if provided).'
+          : 'Keep Image #1 as the exact setting while adapting contact lighting naturally onto the characters.'
       }
-- Ground every character naturally onto the floor/ground plane of the new background with coherent contact shadows, matching rim light, and unchanged perspective/camera framing from Image #1.`
-    : `3. Keep the entire background, props, lighting, shadows, color grading, and any non-targeted characters 100% IDENTICAL to Image #1.`;
+- Description of the locked Master Background: "${bgCfg?.description?.trim() || 'Exact scene setting shown in Image #1 (Unified Master Background Plate)'}".
+- Composite the character(s) cleanly onto the floor/ground plane of Image #1 with realistic contact shadows and matching rim lighting while preserving their exact pose and screen position from Image #2.`
+    : hasUnifiedBg
+      ? `UNIFIED SCENE BACKGROUND LOCK (APPLIED TO EVERY SEGMENT):
+- COMPLETELY REPLACE the original background environment of Image #1 with this exact locked environment: "${bgCfg?.description?.trim()}".
+- COMPLETELY IGNORE the old background walls, floor, furniture, and props from Image #1.
+- ${
+          bgCfg?.lockConsistency !== false
+            ? 'STRICT CROSS-SCENE CONSISTENCY: Keep the exact same room/landscape layout, walls, floor texture, horizon, architectural props, ambient lighting, shadows, and color grading consistent with the Segment #1 Continuity Anchor.'
+            : 'Adapt lighting naturally between the characters and the new background.'
+        }
+- Ground every character naturally onto the floor/ground plane of the new background with coherent contact shadows and matching lighting.`
+      : `3. Keep the entire background, props, lighting, shadows, color grading, and any non-targeted characters 100% IDENTICAL to Image #1.`;
 
-  const prompt = `PRECISION MOTION-LOCKED SCENE COMPOSITE (Target fidelity ${params.preservationTier}%):
-You are editing Image #1 (exact source video frame). Image #2 (if provided) is the edge/pose structural contour lock map. Subsequent images include character replacement references${
-    hasUnifiedBg ? ' and the UNIFIED MASTER SCENE BACKGROUND PLATE (plus Segment #1 scene anchor if provided)' : ''
-  }.
+  const prompt = hasBgImage
+    ? `PRECISION BACKGROUND-LOCKED & MOTION-LOCKED SCENE COMPOSITE (Target fidelity ${params.preservationTier}%):
+You are compositing the character(s) from Image #2 (Pose & Framing Reference) directly INTO Image #1 (UNIFIED MASTER BACKGROUND CANVAS).
+CRITICAL RULES:
+1. BACKGROUND LOCK: Image #1 is the IMMUTABLE background canvas for this entire video. Preserve Image #1's exact location, walls, floor, props, architecture, perspective, lighting, and color grade. DO NOT copy ANY background pixels or scenery from Image #2, and DO NOT invent any new/random background!
+2. CHARACTER IDENTITY: ${
+        enabledReplacements.length > 0
+          ? 'Replace the face identity and clothing/costume of the specified target character(s) from Image #2 using the provided replacement character reference images.'
+          : 'Keep the character(s) from Image #2 identical in face and outfit, extracted cleanly from Image #2 without bringing Image #2\'s old background.'
+      }
+3. POSE & POSITION LOCK: Keep the EXACT pixel position in frame, body proportions, relative scale/height, limb positions, finger pose, head rotation/angle, eye gaze direction, facial expression, and physical interaction from Image #2.
+${backgroundRulesText}
+4. Do NOT alter camera angle, focal framing, zoom, or pose geometry. Natural ground contact shadows and cloth folds adapted to original pose and Image #1's lighting.
+${replacementRulesText}`
+    : `PRECISION MOTION-LOCKED SCENE COMPOSITE (Target fidelity ${params.preservationTier}%):
+You are editing Image #1 (exact source video frame). ${
+        !hasUnifiedBg && params.controlFramePath ? 'Image #2 (if provided) is the edge/pose structural contour lock map. ' : ''
+      }Subsequent images include character replacement references${
+        hasUnifiedBg ? ' (plus Segment #1 scene continuity anchor if provided)' : ''
+      }.
 CRITICAL RULES:
 1. ${
-    enabledReplacements.length > 0
-      ? 'Replace ONLY the face identity and clothing/costume of the specified target character(s) in Image #1 with the provided replacement character reference images.'
-      : 'Keep all characters in Image #1 completely unchanged in identity and appearance.'
-  }
+        enabledReplacements.length > 0
+          ? 'Replace ONLY the face identity and clothing/costume of the specified target character(s) in Image #1 with the provided replacement character reference images.'
+          : 'Keep all characters in Image #1 completely unchanged in identity and appearance.'
+      }
 2. Keep the EXACT pixel position, body proportions, relative scale/height, limb positions, finger pose, head rotation/angle, eye gaze direction, facial expression, and physical interaction of Image #1 untouched.
 ${backgroundRulesText}
 4. Do NOT alter camera angle, focal framing, zoom, or pose geometry. Natural shadows and cloth folds adapted to original pose.
@@ -317,27 +348,35 @@ ${replacementRulesText}`;
   if (hasAnyEnabledGeminiAccount()) {
     try {
       const parts: any[] = [];
-      parts.push({
-        text: hasUnifiedBg
-          ? 'Image #1 (EXACT SOURCE VIDEO FRAME — LOCK CHARACTER POSE, POSITION, PROPORTIONS & CAMERA FRAMING ONLY):'
-          : 'Image #1 (EXACT SOURCE VIDEO FRAME — LOCK POSE, POSITION, BACKGROUND & CAMERA):',
-      });
-      const srcPart = dataUrlToPart(fileToDataUrl(params.sourceFramePath, 'image/jpeg'));
-      if (srcPart) parts.push(srcPart);
-
-      if (params.controlFramePath && fs.existsSync(params.controlFramePath)) {
-        parts.push({ text: 'Image #2 (STRUCTURAL POSE & SILHOUETTE CONTOUR MAP):' });
-        const ctrlPart = dataUrlToPart(fileToDataUrl(params.controlFramePath, 'image/jpeg'));
-        if (ctrlPart) parts.push(ctrlPart);
-      }
-
-      if (hasUnifiedBg && bgCfg?.imageDataUrl) {
+      if (hasBgImage && bgCfg?.imageDataUrl) {
         const bgPart = dataUrlToPart(bgCfg.imageDataUrl);
         if (bgPart) {
           parts.push({
-            text: 'UNIFIED MASTER SCENE BACKGROUND PLATE (REPLACE BACKGROUND WITH THIS EXACT ENVIRONMENT & LIGHTING ACROSS EVERY SEGMENT):',
+            text: 'Image #1 (UNIFIED MASTER SCENE BACKGROUND PLATE — IMMUTABLE LOCKED CANVAS FOR EVERY SEGMENT; DO NOT CHANGE THIS BACKGROUND):',
           });
           parts.push(bgPart);
+        }
+        parts.push({
+          text: 'Image #2 (SOURCE VIDEO POSE & FRAMING REFERENCE ONLY — COPY CHARACTER POSE, POSITION & SCALE ONLY; COMPLETELY ERASE AND IGNORE ITS OLD BACKGROUND):',
+        });
+        const srcPart = dataUrlToPart(fileToDataUrl(params.sourceFramePath, 'image/jpeg'));
+        if (srcPart) parts.push(srcPart);
+        // NOTE: Intentionally DO NOT send controlFramePath (old-background Canny edges) when unified background is active,
+        // because old-background edges fight the Master Background Plate and cause random mashed-up backgrounds.
+      } else {
+        parts.push({
+          text: hasUnifiedBg
+            ? 'Image #1 (SOURCE VIDEO POSE & FRAMING REFERENCE — LOCK CHARACTER POSE & POSITION; COMPLETELY REPLACE ITS OLD BACKGROUND):'
+            : 'Image #1 (EXACT SOURCE VIDEO FRAME — LOCK POSE, POSITION, BACKGROUND & CAMERA):',
+        });
+        const srcPart = dataUrlToPart(fileToDataUrl(params.sourceFramePath, 'image/jpeg'));
+        if (srcPart) parts.push(srcPart);
+
+        // Only attach full-frame Canny edge contour map when preserving the original video background.
+        if (!hasUnifiedBg && params.controlFramePath && fs.existsSync(params.controlFramePath)) {
+          parts.push({ text: 'Image #2 (STRUCTURAL POSE & SILHOUETTE CONTOUR MAP):' });
+          const ctrlPart = dataUrlToPart(fileToDataUrl(params.controlFramePath, 'image/jpeg'));
+          if (ctrlPart) parts.push(ctrlPart);
         }
       }
 
@@ -345,7 +384,7 @@ ${replacementRulesText}`;
         const anchorPart = dataUrlToPart(params.establishedSceneAnchorDataUrl);
         if (anchorPart) {
           parts.push({
-            text: 'ESTABLISHED SEGMENT #1 SCENE CONTINUITY ANCHOR (KEEP EXACT SAME BACKGROUND LAYOUT, LIGHTING & APPEARANCE):',
+            text: 'ESTABLISHED SEGMENT #1 SCENE CONTINUITY ANCHOR (MATCH THIS EXACT BACKGROUND CROP, LAYOUT, LIGHTING & APPEARANCE):',
           });
           parts.push(anchorPart);
         }
@@ -384,7 +423,10 @@ ${replacementRulesText}`;
                     model: modelName,
                     contents: [{ role: 'user', parts }],
                     config: {
-                      responseModalities: ['IMAGE'],
+                      responseModalities: ['TEXT', 'IMAGE'],
+                      imageConfig: {
+                        aspectRatio: params.aspectRatio,
+                      },
                     },
                   }),
                 [1000, 2200]
@@ -424,66 +466,85 @@ ${replacementRulesText}`;
     }
   }
 
-  // Fallback via existing Studio Image Generator (Muse2API or Qwen)
+  // Fallback via direct Muse2API / Qwen image generation (avoids generateStudioImage's "replace backdrop of ref #1" rule!)
   try {
     const firstRef = enabledReplacements[0];
-    const characterRefs: {
-      id: string;
-      name: string;
-      dataUrl: string;
-      description: string;
-    }[] = firstRef
-      ? [
-          {
-            id: firstRef.targetCharId,
-            name: firstRef.displayName,
-            dataUrl:
-              firstRef.fullBodyImageDataUrl ||
-              firstRef.faceImageDataUrl ||
-              firstRef.outfitImageDataUrl ||
-              fileToDataUrl(params.sourceFramePath),
-            description: `${firstRef.outfitDescription}. Pose: ${params.segment.characterTracks[0]?.startPose || ''}`,
-          },
-        ]
-      : [
-          {
-            id: 'SRC_ENV',
-            name: 'Nhân vật gốc (giữ tư thế gốc)',
-            dataUrl: fileToDataUrl(params.sourceFramePath),
-            description: `Keep character pose & appearance from source frame: ${params.segment.characterTracks[0]?.startPose || ''}`,
-          },
-        ];
+    const sourceFrameDataUrl = fileToDataUrl(params.sourceFramePath, 'image/jpeg');
+    const directRefImages: string[] = [];
 
     if (hasUnifiedBg && bgCfg?.imageDataUrl) {
-      characterRefs.push({
-        id: 'MASTER_BG',
-        name: 'Bối cảnh đồng nhất (Master Background)',
-        dataUrl: bgCfg.imageDataUrl,
-        description: `Use this exact background environment, walls, lighting and color tone across every segment: ${bgCfg.description || ''}`,
-      });
+      directRefImages.push(bgCfg.imageDataUrl);
+    }
+    if (hasUnifiedBg && params.establishedSceneAnchorDataUrl && bgCfg?.lockConsistency !== false) {
+      directRefImages.push(params.establishedSceneAnchorDataUrl);
+    }
+    directRefImages.push(sourceFrameDataUrl);
+    if (firstRef) {
+      const charImg =
+        firstRef.fullBodyImageDataUrl ||
+        firstRef.faceImageDataUrl ||
+        firstRef.outfitImageDataUrl;
+      if (charImg) directRefImages.push(charImg);
     }
 
-    const gen = await generateStudioImage({
-      mode: 'scene',
-      engine: 'muse2api',
-      aspectRatio: params.aspectRatio,
-      prompt: `${prompt} Setting: ${hasUnifiedBg ? bgCfg?.description || 'Unified master background reference' : params.segment.settingAndProps}. Camera: ${params.segment.cameraAngle}.`,
-      settingDetail: hasUnifiedBg
-        ? bgCfg?.description || params.segment.settingAndProps
-        : params.segment.settingAndProps,
-      actionDetail: params.segment.characterTracks[0]?.startPose || params.segment.actionSequence[0],
-      cameraAngle: params.segment.cameraAngle,
-      lighting: params.segment.lightingNote,
-      characterRefs,
-      allowFreeCostumeChange: true,
-    });
-    const m = gen.dataUrl.match(/^data:image\/[^;]+;base64,(.+)$/);
-    if (m) {
-      fs.writeFileSync(params.outKeyframePath, Buffer.from(m[1], 'base64'));
-      return {
-        dataUrl: gen.dataUrl,
-        method: `studio_image_fallback (${gen.model})`,
-      };
+    const lockedSettingDetail = hasUnifiedBg
+      ? bgCfg?.description?.trim() ||
+        'Exact locked background environment shown in Image #1 (Master Background Plate) — preserve identical walls, floor, architecture, props, and lighting with zero drift'
+      : params.segment.settingAndProps;
+
+    const directFallbackPrompt = hasBgImage
+      ? `IMMUTABLE BACKGROUND COMPOSITE: Keep 100% of Image #1 (Master Background Plate: ${lockedSettingDetail}) EXACTLY unchanged as the background walls, floor, props, architecture, perspective, and lighting. Composite ${
+          firstRef ? `${firstRef.displayName} (${firstRef.outfitDescription || 'matching reference outfit'})` : 'the subject'
+        } into Image #1 matching the exact pose (${params.segment.characterTracks[0]?.startPose || params.segment.actionSequence[0] || ''}) and frame placement of the pose reference image while COMPLETELY ERASING the old background from the pose reference. NEVER invent a different room or scenery. Camera: ${params.segment.cameraAngle}.`
+      : hasUnifiedBg
+        ? `Replace the old background completely with this exact locked environment: ${lockedSettingDetail}. Place ${
+            firstRef ? `${firstRef.displayName} (${firstRef.outfitDescription || 'matching reference outfit'})` : 'the subject'
+          } in the exact pose (${params.segment.characterTracks[0]?.startPose || params.segment.actionSequence[0] || ''}) from Image #1. Camera: ${params.segment.cameraAngle}.`
+        : `${prompt} Setting: ${params.segment.settingAndProps}. Camera: ${params.segment.cameraAngle}.`;
+
+    const museExtra = hasBgImage
+      ? 'STRICT BACKGROUND LOCK: Image #1 is the immutable Master Background Canvas. Preserve 100% of Image #1 background location, walls, floor, props, sky, and lighting identically. NEVER replace or alter Image #1 background and NEVER invent a new background. Composite the character naturally onto Image #1 with coherent contact shadows. Zero text or watermarks.'
+      : 'Single clean full-bleed cinematic keyframe matching the exact pose and framing of the reference with zero text or watermarks.';
+
+    const museStatus = await getMuse2ApiStatus().catch(() => null);
+    if (museStatus?.ready) {
+      try {
+        const res = await generateImageViaMuse2Api({
+          prompt: directFallbackPrompt,
+          aspectRatio: params.aspectRatio,
+          referenceImageDataUrl: directRefImages[0],
+          referenceImages: directRefImages,
+          extra: museExtra,
+          isSceneKeyframe: true,
+        });
+        const m = res.dataUrl.match(/^data:image\/[^;]+;base64,(.+)$/);
+        if (m) {
+          fs.writeFileSync(params.outKeyframePath, Buffer.from(m[1], 'base64'));
+          return {
+            dataUrl: res.dataUrl,
+            method: hasUnifiedBg ? 'muse2api_bg_locked_fallback' : 'muse2api_pose_fallback',
+          };
+        }
+      } catch {
+        // try Alibaba Qwen next
+      }
+    }
+
+    const aliStatus = getAlibabaModelStudioStatus();
+    if (aliStatus.configured) {
+      const res = await generateImageViaAlibabaQwen({
+        prompt: directFallbackPrompt,
+        aspectRatio: params.aspectRatio,
+        referenceImages: directRefImages,
+      });
+      const m = res.dataUrl.match(/^data:image\/[^;]+;base64,(.+)$/);
+      if (m) {
+        fs.writeFileSync(params.outKeyframePath, Buffer.from(m[1], 'base64'));
+        return {
+          dataUrl: res.dataUrl,
+          method: hasUnifiedBg ? `qwen_bg_locked_fallback (${res.model})` : `qwen_pose_fallback (${res.model})`,
+        };
+      }
     }
   } catch (err: any) {
     // If single-character replacement without custom background failed AI keyframing,
@@ -1531,7 +1592,10 @@ export async function renderMotionSegmentWithAdapter(params: {
       durationSec: Math.max(4, Math.min(10, Math.round(params.segment.durationSec))),
       sceneIndex: params.segment.segmentIndex,
       totalScenes: params.motionMap.segments.length,
-      settingDetail: params.segment.settingAndProps,
+      settingDetail: hasCustomBackground
+        ? params.sceneBackground?.description?.trim() ||
+          'Exact locked environment shown in the starting keyframe — keep 100% identical background with zero drift'
+        : params.segment.settingAndProps,
       cameraAngle: params.segment.cameraAngle,
       cameraMovement: params.segment.cameraMovement,
       actionDetail: params.segment.actionSequence.join('. '),
@@ -1552,14 +1616,19 @@ export async function renderMotionSegmentWithAdapter(params: {
         'Muse2API chưa sẵn sàng hoặc chưa có tài khoản hoạt động. Vui lòng kiểm tra tab Kết nối AI hoặc đổi Adapter.'
       );
     }
+    const museRefs = [params.replacedKeyframeDataUrl];
+    if (hasCustomBackground && params.sceneBackground?.imageDataUrl) {
+      museRefs.push(params.sceneBackground.imageDataUrl);
+    }
     const vid = await generateVideoBufferViaMuse2Api({
       prompt: directive,
       aspectRatio: aspectRatio === '9:16' ? '9:16' : '16:9',
       durationSec: Math.max(4, Math.min(10, Math.round(params.segment.durationSec))),
       referenceImageDataUrl: params.replacedKeyframeDataUrl,
-      referenceImages: [params.replacedKeyframeDataUrl],
-      extra:
-        'Animate smoothly starting strictly from Image #1 exact pose, framing, lighting, and replaced outfit. Execute ONLY the specified motion sequence without adding extra actions or changing camera angle.',
+      referenceImages: museRefs,
+      extra: hasCustomBackground
+        ? 'Animate smoothly starting strictly from Image #1 exact pose, framing, lighting, and replaced outfit. LOCK the background 100% identically to Image #1 and Image #2 (Unified Master Background) with ZERO scene/room drift. Execute ONLY the specified motion sequence.'
+        : 'Animate smoothly starting strictly from Image #1 exact pose, framing, lighting, and replaced outfit. Execute ONLY the specified motion sequence without adding extra actions or changing camera angle.',
     });
     fs.writeFileSync(rawOutPath, vid.buffer);
     executionMode = 'muse2api_pose_keyframe_chain_retimed';

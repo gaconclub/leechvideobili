@@ -1220,6 +1220,15 @@ export function listSavedMotionMaps(limit = 20): MotionMapDocument[] {
   return maps.sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
 }
 
+export function deleteSavedMotionMap(mapId: string): boolean {
+  const clean = sanitizeMotionId(mapId);
+  if (!clean || clean === 'invalid') return false;
+  const mapDir = resolveConfinedPath(MOTION_MAPS_DIR, clean);
+  if (!fs.existsSync(mapDir)) return false;
+  fs.rmSync(mapDir, { recursive: true, force: true });
+  return true;
+}
+
 export function resolveMotionMapArtifactPath(mapId: string, relArtifactPath: string): string | null {
   try {
     const cleanMap = sanitizeMotionId(mapId);

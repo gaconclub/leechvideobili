@@ -250,6 +250,7 @@ export type MotionTransferJobStatus =
   | 'verifying'
   | 'completed'
   | 'completed_with_warnings'
+  | 'cancelled'
   | 'failed';
 
 export interface MotionTransferJob {

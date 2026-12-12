@@ -21,6 +21,7 @@ import {
   Save,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   UserCheck,
@@ -53,6 +54,37 @@ import {
   parseJsonSafe,
   uploadMediaFileToStudio,
 } from './studioConfig';
+
+function truncateUiLabel(text: string, maxLen = 30): string {
+  const clean = String(text || '').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(8, maxLen - 1)).trimEnd()}…`;
+}
+
+function isRunningJobStatus(status?: MotionTransferJob['status']): boolean {
+  return (
+    status === 'queued' ||
+    status === 'preparing_keyframes' ||
+    status === 'rendering_segments' ||
+    status === 'stitching' ||
+    status === 'verifying'
+  );
+}
+
+function getJobStatusShortVi(status: MotionTransferJob['status']): string {
+  switch (status) {
+    case 'completed':
+      return 'Hoàn tất';
+    case 'completed_with_warnings':
+      return 'Có cảnh báo';
+    case 'failed':
+      return 'Lỗi';
+    case 'cancelled':
+      return 'Đã dừng';
+    default:
+      return 'Đang chạy';
+  }
+}
 
 const HF_ZEROGPU_SPACE_PRESETS = [
   {
@@ -208,7 +240,10 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
   const [keepSourceAudio, setKeepSourceAudio] = useState(true);
 
   const [activeJob, setActiveJob] = useState<MotionTransferJob | null>(null);
+  const [savedJobs, setSavedJobs] = useState<MotionTransferJob[]>([]);
   const [isStartingJob, setIsStartingJob] = useState(false);
+  const [isJobActionBusy, setIsJobActionBusy] = useState(false);
+  const [isDeletingMap, setIsDeletingMap] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [previewControlMode, setPreviewControlMode] = useState<'source' | 'control'>('source');
 
@@ -303,10 +338,15 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
       }
       if (jobsRes.ok) {
         const jData = await parseJsonSafe<{ jobs?: MotionTransferJob[] }>(jobsRes);
-        const latest = Array.isArray(jData?.jobs) ? jData.jobs[0] : undefined;
-        if (latest && !activeJob) {
-          setActiveJob(latest);
-        }
+        const list = Array.isArray(jData?.jobs) ? jData.jobs : [];
+        setSavedJobs(list);
+        // Never blindly hijack preview with an old finished/failed job from a previous session.
+        // Only refresh the currently attached activeJob if it still exists on disk.
+        setActiveJob((prev) => {
+          if (!prev) return null;
+          const refreshed = list.find((j) => j.jobId === prev.jobId);
+          return refreshed ?? null;
+        });
       }
     } catch {
       // ignore initial probe error
@@ -449,15 +489,23 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
     const isTerminal =
       activeJob.status === 'completed' ||
       activeJob.status === 'completed_with_warnings' ||
+      activeJob.status === 'cancelled' ||
       activeJob.status === 'failed';
     if (isTerminal) return;
 
     const timer = setInterval(async () => {
       try {
         const res = await fetch(`/api/studio/motion-transfer/jobs/${encodeURIComponent(activeJob.jobId)}`);
+        if (res.status === 404) {
+          setActiveJob(null);
+          return;
+        }
         if (!res.ok) return;
         const data = await parseJsonSafe<{ job?: MotionTransferJob }>(res);
-        if (data?.job) setActiveJob(data.job);
+        if (data?.job) {
+          setActiveJob(data.job);
+          setSavedJobs((prev) => [data.job!, ...prev.filter((j) => j.jobId !== data.job!.jobId)]);
+        }
       } catch {
         // retry next tick
       }
@@ -485,6 +533,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
       });
       setMotionMap(null);
       setActiveJob(null);
+      setPreviewControlMode('source');
     } catch (err: any) {
       setErrorMsg(String(err?.message || 'Không tải lên được video nguồn.'));
     } finally {
@@ -524,6 +573,8 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         setAnalyzeStepLabel(String(pollData.stepLabel || 'Đang phân tích...'));
         if (pollData.status === 'completed' && pollData.map) {
           setMotionMap(pollData.map);
+          setActiveJob((prev) => (prev && prev.mapId === pollData.map.mapId ? prev : null));
+          setPreviewControlMode('source');
           setSavedMaps((prev) => [pollData.map, ...prev.filter((m) => m.mapId !== pollData.map.mapId)]);
           break;
         }
@@ -535,6 +586,36 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
       setErrorMsg(String(err?.message || 'Lỗi khi phân tích chuyển động video gốc.'));
     } finally {
       setIsAnalyzing(false);
+    }
+  };
+
+  const handleDeleteSavedMap = async (mapIdToDelete?: string) => {
+    const targetId = (mapIdToDelete || motionMap?.mapId || '').trim();
+    if (!targetId) return;
+    setIsDeletingMap(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(`/api/studio/motion-transfer/maps/${encodeURIComponent(targetId)}`, {
+        method: 'DELETE',
+      });
+      const data = await parseJsonSafe<{ ok?: boolean; maps?: MotionMapDocument[]; error?: string }>(res);
+      if (!res.ok) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setSavedMaps((prev) =>
+        Array.isArray(data?.maps) ? data.maps : prev.filter((m) => m.mapId !== targetId)
+      );
+      if (motionMap?.mapId === targetId) {
+        setMotionMap(null);
+        setPreviewControlMode('source');
+      }
+      if (activeJob?.mapId === targetId) {
+        setActiveJob(null);
+      }
+    } catch (err: any) {
+      setErrorMsg(String(err?.message || 'Không thể xóa Motion Map đã lưu.'));
+    } finally {
+      setIsDeletingMap(false);
     }
   };
 
@@ -687,6 +768,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
       setActiveJob(data.job);
+      setSavedJobs((prev) => [data.job!, ...prev.filter((j) => j.jobId !== data.job!.jobId)]);
     } catch (err: any) {
       setErrorMsg(String(err?.message || 'Không khởi tạo được tác vụ Video-to-Video.'));
     } finally {
@@ -711,6 +793,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
       setActiveJob(data.job);
+      setSavedJobs((prev) => [data.job!, ...prev.filter((j) => j.jobId !== data.job!.jobId)]);
     } catch (err: any) {
       setErrorMsg(String(err?.message || 'Không thể xếp hàng xử lý lại đoạn lỗi.'));
     }
@@ -729,8 +812,98 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
       setActiveJob(data.job);
+      setSavedJobs((prev) => [data.job!, ...prev.filter((j) => j.jobId !== data.job!.jobId)]);
     } catch (err: any) {
       setErrorMsg(String(err?.message || 'Không thể tiếp tục tác vụ.'));
+    }
+  };
+
+  const handleStopJob = async () => {
+    if (!activeJob) return;
+    setIsJobActionBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(
+        `/api/studio/motion-transfer/jobs/${encodeURIComponent(activeJob.jobId)}/cancel`,
+        { method: 'POST' }
+      );
+      const data = await parseJsonSafe<{ job?: MotionTransferJob; error?: string }>(res);
+      if (!res.ok || !data?.job) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setActiveJob(data.job);
+      setSavedJobs((prev) => [data.job!, ...prev.filter((j) => j.jobId !== data.job!.jobId)]);
+    } catch (err: any) {
+      setErrorMsg(String(err?.message || 'Không thể dừng phiên làm việc.'));
+    } finally {
+      setIsJobActionBusy(false);
+    }
+  };
+
+  const handleDeleteJob = async (jobIdToDelete?: string) => {
+    const targetId = (jobIdToDelete || activeJob?.jobId || '').trim();
+    if (!targetId) return;
+    setIsJobActionBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch(
+        `/api/studio/motion-transfer/jobs/${encodeURIComponent(targetId)}`,
+        { method: 'DELETE' }
+      );
+      const data = await parseJsonSafe<{ ok?: boolean; jobs?: MotionTransferJob[]; error?: string }>(res);
+      if (!res.ok) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setSavedJobs((prev) =>
+        Array.isArray(data?.jobs) ? data.jobs : prev.filter((j) => j.jobId !== targetId)
+      );
+      if (activeJob?.jobId === targetId) {
+        setActiveJob(null);
+      }
+    } catch (err: any) {
+      setErrorMsg(String(err?.message || 'Không thể xóa phiên làm việc.'));
+    } finally {
+      setIsJobActionBusy(false);
+    }
+  };
+
+  const handleRecreateJob = async () => {
+    setErrorMsg('');
+    if (activeJob && isRunningJobStatus(activeJob.status)) {
+      await handleStopJob();
+    }
+    setActiveJob(null);
+    if (motionMap && (hasEnabledReplacement || hasActiveSceneBg)) {
+      await handleStartTransfer();
+    }
+  };
+
+  const handleSelectSavedJob = (jobId: string) => {
+    if (!jobId) {
+      setActiveJob(null);
+      return;
+    }
+    const foundJob = savedJobs.find((j) => j.jobId === jobId);
+    if (!foundJob) return;
+    setActiveJob(foundJob);
+    setPreviewControlMode('source');
+    const matchedMap = savedMaps.find((m) => m.mapId === foundJob.mapId);
+    if (matchedMap) {
+      setMotionMap(matchedMap);
+      setSourceVideo({
+        assetId: matchedMap.source.assetId,
+        fileName: matchedMap.source.fileName,
+        durationSec: matchedMap.source.durationSec,
+        previewUrl: matchedMap.source.previewUrl,
+      });
+    } else if (foundJob.sourceVideoUrl) {
+      setMotionMap(null);
+      setSourceVideo({
+        assetId: foundJob.mapId,
+        fileName: `Video phiên ${foundJob.jobId.slice(-6)}`,
+        durationSec: foundJob.sourceDurationSec,
+        previewUrl: foundJob.sourceVideoUrl,
+      });
     }
   };
 
@@ -748,6 +921,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
       setActiveJob(data.job);
+      setSavedJobs((prev) => [data.job!, ...prev.filter((j) => j.jobId !== data.job!.jobId)]);
     } catch (err: any) {
       setErrorMsg(String(err?.message || 'Không thể chạy kiểm định lại.'));
     } finally {
@@ -1342,16 +1516,16 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
         {/* LEFT COLUMN (6 cols): Step 1 Source Video + Step 2 Motion Map + Step 3 Character Replacement */}
         <div className="lg:col-span-6 space-y-4">
           {/* Card 1: Source Video & Motion Map Analysis */}
-          <div className="glass-card rounded-2xl p-4 sm:p-5 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Film className="w-4 h-4 text-cyan-600 dark:text-cyan-300" />
-                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                  Bước 1 &amp; 2 · Video gốc &amp; Motion Map
+          <div className="glass-card rounded-2xl p-4 sm:p-5 space-y-3.5 overflow-hidden">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <Film className="w-4 h-4 text-cyan-600 dark:text-cyan-300 shrink-0" />
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white truncate">
+                  Bước 1–2 · Video gốc &amp; Motion Map
                 </h3>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <input
                   ref={videoUploadRef}
                   type="file"
@@ -1363,7 +1537,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                   type="button"
                   disabled={isUploadingVideo}
                   onClick={() => videoUploadRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-700 dark:text-cyan-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-700 dark:text-cyan-200 text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
                 >
                   {isUploadingVideo ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
                   <span>{isUploadingVideo ? uploadProgressText || 'Đang tải...' : 'Tải video gốc'}</span>
@@ -1373,7 +1547,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
 
             {/* Quick pick from Studio Library uploaded videos */}
             {libraryVideos.filter((v) => v.localAssetId).length > 0 && (
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex items-center gap-2 text-xs min-w-0">
                 <select
                   value={sourceVideo?.assetId || ''}
                   onChange={(e) => {
@@ -1388,17 +1562,18 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                       });
                       setMotionMap(null);
                       setActiveJob(null);
+                      setPreviewControlMode('source');
                     }
                   }}
                   aria-label="Chọn nhanh video đã tải lên Studio"
-                  className="flex-1 h-8 px-2.5 text-xs bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-cyan-400"
+                  className="min-w-0 w-full flex-1 h-8 px-2.5 text-xs bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-cyan-400 truncate"
                 >
-                  <option value="">-- Hoặc chọn video có sẵn trong Studio ({libraryVideos.filter((v) => v.localAssetId).length}) --</option>
+                  <option value="">-- Chọn video có sẵn trong Studio ({libraryVideos.filter((v) => v.localAssetId).length}) --</option>
                   {libraryVideos
                     .filter((v) => v.localAssetId)
                     .map((item) => (
                       <option key={item.id} value={item.localAssetId}>
-                        {item.title} ({Math.round(item.durationSec)}s · {item.resolution})
+                        {truncateUiLabel(item.title, 34)} ({Math.round(item.durationSec)}s · {item.resolution})
                       </option>
                     ))}
                 </select>
@@ -1406,20 +1581,27 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                   type="button"
                   onClick={handleRefreshVideos}
                   title="Làm mới danh sách video"
-                  className="h-8 px-2 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 cursor-pointer"
+                  className="h-8 px-2 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 cursor-pointer shrink-0"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
 
-            {/* Saved Motion Maps quick loader */}
+            {/* Saved Motion Maps quick loader + delete */}
             {savedMaps.length > 0 && (
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex items-center gap-2 text-xs min-w-0">
                 <select
                   value={motionMap?.mapId || ''}
                   onChange={(e) => {
-                    const found = savedMaps.find((m) => m.mapId === e.target.value);
+                    const nextId = e.target.value;
+                    if (!nextId) {
+                      setMotionMap(null);
+                      setActiveJob(null);
+                      setPreviewControlMode('source');
+                      return;
+                    }
+                    const found = savedMaps.find((m) => m.mapId === nextId);
                     if (found) {
                       setMotionMap(found);
                       setSourceVideo({
@@ -1428,18 +1610,38 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                         durationSec: found.source.durationSec,
                         previewUrl: found.source.previewUrl,
                       });
+                      setActiveJob((prev) => (prev && prev.mapId === found.mapId ? prev : null));
+                      setPreviewControlMode('source');
                     }
                   }}
                   aria-label="Nạp Motion Map đã lưu"
-                  className="flex-1 h-8 px-2.5 text-[11px] bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-xl text-slate-700 dark:text-slate-200 focus:outline-none"
+                  className="min-w-0 w-full flex-1 h-8 px-2.5 text-[11px] bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-xl text-slate-700 dark:text-slate-200 focus:outline-none truncate"
                 >
-                  <option value="">-- Tái sử dụng Motion Map đã trích xuất ({savedMaps.length}) --</option>
+                  <option value="">-- Tái sử dụng Motion Map ({savedMaps.length}) --</option>
                   {savedMaps.map((m) => (
                     <option key={m.mapId} value={m.mapId}>
-                      {m.source.fileName} · {m.characters.length} NV · {m.segments.length} đoạn · {m.source.fps} FPS
+                      {truncateUiLabel(m.source.fileName, 26)} · {m.characters.length} NV · {m.segments.length}đ · {m.source.fps}fps
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  disabled={!motionMap?.mapId || !savedMaps.some((m) => m.mapId === motionMap.mapId) || isDeletingMap}
+                  onClick={() => void handleDeleteSavedMap(motionMap?.mapId)}
+                  title={
+                    motionMap?.mapId
+                      ? 'Xóa Motion Map đang chọn khỏi bộ nhớ'
+                      : 'Chọn 1 Motion Map để xóa'
+                  }
+                  className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/30 text-rose-600 dark:text-rose-300 text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                >
+                  {isDeletingMap ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">Xóa Map</span>
+                </button>
               </div>
             )}
 
@@ -2008,17 +2210,17 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
           </div>
 
           {/* Card 4: Job Queue Monitor + Side-by-Side Preview + Verification Report */}
-          {(activeJob || sourceVideo) && (
-            <div className="glass-card rounded-2xl p-4 sm:p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Video className="w-4 h-4 text-emerald-600 dark:text-emerald-300" />
-                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                    Xem trước song song &amp; Kiểm định chất lượng
+          {(activeJob || sourceVideo || savedJobs.length > 0) && (
+            <div className="glass-card rounded-2xl p-4 sm:p-5 space-y-4 overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Video className="w-4 h-4 text-emerald-600 dark:text-emerald-300 shrink-0" />
+                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white truncate">
+                    Xem trước song song &amp; Kiểm định
                   </h3>
                 </div>
                 {motionMap?.motionControlVideoUrl && (
-                  <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 text-[11px]">
+                  <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 text-[11px] shrink-0">
                     <button
                       type="button"
                       onClick={() => setPreviewControlMode('source')}
@@ -2045,13 +2247,48 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                 )}
               </div>
 
+              {/* Session History Selector + Quick Delete Old Sessions */}
+              {savedJobs.length > 0 && (
+                <div className="flex items-center gap-2 text-xs min-w-0">
+                  <select
+                    value={activeJob?.jobId || ''}
+                    onChange={(e) => handleSelectSavedJob(e.target.value)}
+                    aria-label="Chọn phiên làm việc Motion Transfer"
+                    className="min-w-0 w-full flex-1 h-8 px-2.5 text-[11px] bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-xl text-slate-700 dark:text-slate-200 focus:outline-none truncate"
+                  >
+                    <option value="">
+                      -- Phiên mới (không nạp phiên cũ · {savedJobs.length} phiên đã lưu) --
+                    </option>
+                    {savedJobs.map((j) => (
+                      <option key={j.jobId} value={j.jobId}>
+                        {new Date(j.createdAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })} · {getJobStatusShortVi(j.status)} ({j.progress}%) · {j.adapterId} · {j.segments.length}đ
+                      </option>
+                    ))}
+                  </select>
+                  {activeJob && (
+                    <button
+                      type="button"
+                      disabled={isJobActionBusy}
+                      onClick={() => void handleDeleteJob(activeJob.jobId)}
+                      title="Xóa phiên làm việc này"
+                      className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/30 text-rose-600 dark:text-rose-300 text-[11px] font-semibold cursor-pointer disabled:opacity-40 shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Xóa phiên</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Side-by-Side Source vs Output Video Preview */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 truncate">
                     {previewControlMode === 'control' && motionMap?.motionControlVideoUrl
-                      ? 'Video điều khiển chuyển động (Edge/Motion Map)'
-                      : 'Video gốc'}
+                      ? 'Video điều khiển chuyển động'
+                      : sourceVideo
+                        ? `Video gốc: ${truncateUiLabel(sourceVideo.fileName, 26)}`
+                        : 'Video gốc'}
                   </div>
                   <div className="aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-200 dark:border-slate-700/60">
                     {(previewControlMode === 'control' && motionMap?.motionControlVideoUrl) ||
@@ -2059,8 +2296,8 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                       <video
                         key={
                           previewControlMode === 'control' && motionMap?.motionControlVideoUrl
-                            ? motionMap.motionControlVideoUrl
-                            : sourceVideo?.previewUrl
+                            ? `ctrl_${motionMap.mapId}_${motionMap.motionControlVideoUrl}`
+                            : `src_${sourceVideo?.assetId || 'none'}_${sourceVideo?.previewUrl || ''}`
                         }
                         src={
                           previewControlMode === 'control' && motionMap?.motionControlVideoUrl
@@ -2071,23 +2308,23 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                         className="w-full h-full object-contain"
                       />
                     ) : (
-                      <div className="w-full h-full flex items-center justify-center text-xs text-slate-500">
-                        Chưa có video gốc
+                      <div className="w-full h-full flex items-center justify-center text-xs text-slate-500 px-3 text-center">
+                        Chọn hoặc tải lên video gốc ở Bước 1–2
                       </div>
                     )}
                   </div>
                 </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-semibold text-slate-600 dark:text-slate-300">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300 truncate">
                       Video kết quả (Motion Transfer)
                     </span>
                     {activeJob?.outputVideoUrl && (
                       <a
                         href={activeJob.outputVideoUrl}
                         download={`motion_transfer_${activeJob.jobId}.mp4`}
-                        className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-300 font-semibold hover:underline"
+                        className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-300 font-semibold hover:underline shrink-0"
                       >
                         <Download className="w-3 h-3" />
                         <span>Tải MP4</span>
@@ -2097,7 +2334,7 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                   <div className="aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-200 dark:border-slate-700/60">
                     {activeJob?.outputVideoUrl ? (
                       <video
-                        key={`${activeJob.outputVideoUrl}_${activeJob.updatedAt}`}
+                        key={`${activeJob.jobId}_${activeJob.outputVideoUrl}_${activeJob.updatedAt}`}
                         src={activeJob.outputVideoUrl}
                         controls
                         className="w-full h-full object-contain"
@@ -2105,8 +2342,12 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                     ) : (
                       <div className="w-full h-full flex items-center justify-center text-xs text-slate-500 px-3 text-center">
                         {activeJob
-                          ? 'Đang dựng từng phân đoạn theo Motion Map...'
-                          : 'Video phái sinh sẽ hiển thị tại đây sau khi tạo.'}
+                          ? activeJob.status === 'cancelled'
+                            ? 'Phiên làm việc đã dừng. Bạn có thể tạo lại phiên mới hoặc xóa phiên này.'
+                            : activeJob.status === 'failed'
+                              ? 'Phiên làm việc bị lỗi. Bạn có thể tiếp tục đoạn lỗi, tạo lại hoặc xóa phiên.'
+                              : 'Đang dựng từng phân đoạn theo Motion Map...'
+                          : 'Video phái sinh sẽ hiển thị tại đây sau khi bắt đầu phiên mới.'}
                       </div>
                     )}
                   </div>
@@ -2117,23 +2358,57 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
               {activeJob && (
                 <div className="space-y-3 pt-2 border-t border-slate-200/80 dark:border-slate-400/15">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-slate-900 dark:text-white">
+                    <span className="font-bold text-slate-900 dark:text-white min-w-0 break-words">
                       {activeJob.stepLabel}
                     </span>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-bold tabular-nums text-indigo-600 dark:text-indigo-300">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-bold tabular-nums text-indigo-600 dark:text-indigo-300 mr-1">
                         {activeJob.progress}%
                       </span>
-                      {(activeJob.status === 'failed' || activeJob.status === 'completed_with_warnings') && (
+                      {isRunningJobStatus(activeJob.status) && (
                         <button
                           type="button"
+                          disabled={isJobActionBusy}
+                          onClick={() => void handleStopJob()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-500/35 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          <Square className="w-3 h-3 fill-current" />
+                          <span>Dừng phiên</span>
+                        </button>
+                      )}
+                      {(activeJob.status === 'failed' ||
+                        activeJob.status === 'cancelled' ||
+                        activeJob.status === 'completed_with_warnings') && (
+                        <button
+                          type="button"
+                          disabled={isJobActionBusy}
                           onClick={() => void handleResumeJob()}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35 text-[11px] font-bold cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-500/35 text-[11px] font-bold cursor-pointer disabled:opacity-50"
                         >
                           <RotateCcw className="w-3 h-3" />
                           <span>Tiếp tục đoạn lỗi</span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        disabled={isJobActionBusy || isStartingJob}
+                        onClick={() => void handleRecreateJob()}
+                        title="Xóa phiên đang xem khỏi khung làm việc và tạo phiên chạy mới sạch sẽ"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-700 dark:text-indigo-200 border border-indigo-500/35 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isStartingJob ? 'animate-spin' : ''}`} />
+                        <span>Tạo lại phiên</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isJobActionBusy}
+                        onClick={() => void handleDeleteJob(activeJob.jobId)}
+                        title="Xóa hoàn toàn phiên làm việc này khỏi lịch sử"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-slate-200 dark:border-white/10 hover:border-rose-500/35 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Xóa</span>
+                      </button>
                     </div>
                   </div>
 
@@ -2142,9 +2417,11 @@ export const MotionTransferPanel: React.FC<MotionTransferPanelProps> = ({
                       className={`h-full transition-all duration-300 ${
                         activeJob.status === 'failed'
                           ? 'bg-rose-500'
-                          : activeJob.status === 'completed_with_warnings'
-                          ? 'bg-amber-500'
-                          : 'bg-gradient-to-r from-violet-500 to-emerald-400'
+                          : activeJob.status === 'cancelled'
+                            ? 'bg-slate-400'
+                            : activeJob.status === 'completed_with_warnings'
+                              ? 'bg-amber-500'
+                              : 'bg-gradient-to-r from-violet-500 to-emerald-400'
                       }`}
                       style={{ width: `${Math.max(3, activeJob.progress)}%` }}
                     />
