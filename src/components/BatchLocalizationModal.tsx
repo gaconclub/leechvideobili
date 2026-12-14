@@ -36,6 +36,7 @@ import {
   GeminiTtsVoiceId,
   LocalAiStatusInfo,
   LocalOcrMode,
+  LocalOcrSpeed,
   LocalWhisperModel,
   OfflineTtsVoiceOption,
 } from '../types/bilibili';
@@ -1199,12 +1200,37 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
                       className={`${fieldClass} cursor-pointer`}
                     >
                       <option value="auto_fallback">
-                        Ưu tiên giọng nói · Tự bật OCR khi thiếu thoại (Khuyên dùng)
+                        Ưu tiên giọng nói · Tự quét bù OCR khoảng thiếu thoại (Nhanh nhất)
                       </option>
                       <option value="always">Luôn kết hợp cả giọng nói + quét OCR</option>
-                      <option value="off">Tắt OCR (Chỉ nhận dạng giọng nói)</option>
+                      <option value="off">Tắt OCR (Chỉ nhận dạng giọng nói — Bỏ qua quét chữ)</option>
                     </select>
                   </div>
+
+                  {draft.localOcrMode !== 'off' && (
+                    <div>
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                        Tốc độ quét RapidOCR
+                      </label>
+                      <select
+                        value={draft.localOcrSpeed || 'fast'}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            localOcrSpeed: e.target.value as LocalOcrSpeed,
+                          }))
+                        }
+                        className={`${fieldClass} cursor-pointer`}
+                      >
+                        <option value="fast">
+                          Tăng tốc 3–5x (Khuyên dùng — Khóa dải sub + bỏ khung trùng)
+                        </option>
+                        <option value="balanced">
+                          Quét kỹ (1.0 fps — Cho video đổi chữ phụ đề cực nhanh)
+                        </option>
+                      </select>
+                    </div>
+                  )}
 
                   {!isMuseMode && (
                     <div>

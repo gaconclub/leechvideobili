@@ -68,6 +68,8 @@ export type LocalWhisperModel = 'small' | 'base' | 'medium';
 
 export type LocalOcrMode = 'auto_fallback' | 'always' | 'off';
 
+export type LocalOcrSpeed = 'fast' | 'balanced';
+
 export interface LocalAiStatusInfo {
   pythonAvailable: boolean;
   pythonCmd?: string;
@@ -99,6 +101,7 @@ export interface BatchLocalizationConfig {
   localOllamaModel: string;
   localWhisperModel: LocalWhisperModel;
   localOcrMode: LocalOcrMode;
+  localOcrSpeed?: LocalOcrSpeed;
   localNumCtx: number;
   removeChineseSub: boolean;
   subRemoveMode: BatchSubRemoveMode;
@@ -142,6 +145,7 @@ export const DEFAULT_BATCH_LOCALIZATION: BatchLocalizationConfig = {
   localOllamaModel: 'qwen2.5:3b',
   localWhisperModel: 'small',
   localOcrMode: 'auto_fallback',
+  localOcrSpeed: 'fast',
   localNumCtx: 2048,
   removeChineseSub: true,
   subRemoveMode: 'auto_detect',
