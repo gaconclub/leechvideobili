@@ -2093,8 +2093,18 @@ export async function applyBatchLocalizationToVideo(params: {
     if (fullOcrScannedClean) {
       detected = { hasHardsub: false, xPercent: 0, yPercent: 0, wPercent: 0, hPercent: 0 };
     } else if (await hasRapidOcrAvailable()) {
-      onProgress?.(89, 'RapidOCR đang quét từng khung hình để đo khít chữ sub Trung...');
-      onStageProgress?.('asr_ocr', 92, 'RapidOCR đo vùng chữ sub gốc');
+      const speechSegments = allSegments.map((s) => ({ startSec: s.startSec, endSec: s.endSec }));
+      onProgress?.(
+        89,
+        speechSegments.length > 0
+          ? 'RapidOCR đang đo vùng chữ sub theo mốc thoại (giảm tải)...'
+          : 'RapidOCR đang quét từng khung hình để đo khít chữ sub Trung...'
+      );
+      onStageProgress?.(
+        'asr_ocr',
+        92,
+        speechSegments.length > 0 ? 'RapidOCR đo vùng sub theo mốc thoại' : 'RapidOCR đo vùng chữ sub gốc'
+      );
       detected = await detectSubtitleBoxOffline({
         videoPath: inputVideoPath,
         durationSec: media.durationSec,
@@ -2102,6 +2112,9 @@ export async function applyBatchLocalizationToVideo(params: {
         fallbackTopPercent: config.subBandTopPercent,
         fallbackHeightPercent: compactFallbackH,
         speedMode: config.localOcrSpeed || 'fast',
+        speechSegments,
+        ocrDisabled: config.localOcrMode === 'off',
+        signal,
       });
     } else {
       onProgress?.(89, 'AI đang đo vùng chữ sub trên từng video...');

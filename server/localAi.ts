@@ -658,7 +658,11 @@ export interface OcrTimeRange {
   endSec: number;
 }
 
-function normalizeOcrTimeRanges(ranges: OcrTimeRange[] | undefined, durationSec: number): OcrTimeRange[] {
+function normalizeOcrTimeRanges(
+  ranges: OcrTimeRange[] | undefined,
+  durationSec: number,
+  mergeGapSec = 1.4
+): OcrTimeRange[] {
   if (!Array.isArray(ranges) || ranges.length === 0) return [];
   const maxDur = durationSec > 0 ? durationSec : 36000;
   const cleaned = ranges
@@ -666,17 +670,43 @@ function normalizeOcrTimeRanges(ranges: OcrTimeRange[] | undefined, durationSec:
       startSec: Math.max(0, Math.min(maxDur, Number(r.startSec) || 0)),
       endSec: Math.max(0, Math.min(maxDur, Number(r.endSec) || 0)),
     }))
-    .filter((r) => r.endSec - r.startSec >= 0.8)
+    .filter((r) => r.endSec - r.startSec >= 0.6)
     .sort((a, b) => a.startSec - b.startSec);
 
   const merged: OcrTimeRange[] = [];
   for (const r of cleaned) {
     const prev = merged[merged.length - 1];
-    if (prev && r.startSec <= prev.endSec + 1.4) {
+    if (prev && r.startSec <= prev.endSec + mergeGapSec) {
       prev.endSec = Math.max(prev.endSec, r.endSec);
     } else {
       merged.push({ ...r });
     }
+  }
+  return merged;
+}
+
+function buildSpeechGuidedBoxScanRanges(
+  speechSegments: Array<{ startSec: number; endSec: number }> | undefined,
+  durationSec: number
+): OcrTimeRange[] {
+  if (!Array.isArray(speechSegments) || speechSegments.length === 0 || durationSec <= 0) {
+    return [];
+  }
+  const padded: OcrTimeRange[] = speechSegments
+    .filter((s) => Number.isFinite(s.startSec) && Number.isFinite(s.endSec) && s.endSec > s.startSec)
+    .map((s) => ({
+      startSec: Math.max(0, s.startSec - 0.15),
+      endSec: Math.min(durationSec, s.endSec + 0.35),
+    }));
+
+  if (padded.length === 0) return [];
+
+  let merged = normalizeOcrTimeRanges(padded, durationSec, 2.4);
+  if (merged.length > 18) {
+    merged = normalizeOcrTimeRanges(merged, durationSec, 4.0);
+  }
+  if (merged.length > 18) {
+    merged = normalizeOcrTimeRanges(merged, durationSec, 6.5);
   }
   return merged;
 }
@@ -714,7 +744,9 @@ export async function extractHardsubWithLocalOcr(params: {
   heightPercent?: number;
   fps?: number;
   speedMode?: LocalOcrSpeed;
+  maxSkips?: number;
   timeRanges?: OcrTimeRange[];
+  mergeGapSec?: number;
   signal?: AbortSignal;
 }): Promise<{ segments: RawTimedCue[]; detectedBox: DetectedSubtitleBox | null }> {
   throwIfAborted(params.signal);
@@ -739,56 +771,105 @@ export async function extractHardsubWithLocalOcr(params: {
     : params.durationSec > 240
       ? 0.8
       : 1.0;
-  const fps = Math.max(0.45, Math.min(2.5, params.fps ?? defaultFps));
+  const fps = Math.max(0.25, Math.min(2.5, params.fps ?? defaultFps));
   const maxWidth = isFast ? 540 : 640;
-  const maxSkips = isFast ? 4 : 2;
+  const maxSkips = Math.max(1, Math.min(6, params.maxSkips ?? (isFast ? 4 : 2)));
   const cpuThreads = Math.max(2, Math.min(6, Math.floor((os.cpus()?.length || 4) / 2)));
 
   try {
     const yFactor = (yOffsetPct / 100).toFixed(3);
     const hFactor = (hRatioPct / 100).toFixed(3);
-    const vfExpr = `fps=${fps},crop=iw:ih*${hFactor}:0:ih*${yFactor},scale='min(${maxWidth},iw)':-2`;
+    const cropScaleExpr = `crop=iw:ih*${hFactor}:0:ih*${yFactor},scale='min(${maxWidth},iw)':-2`;
+    const vfExpr = `fps=${fps},${cropScaleExpr}`;
 
     const ocrFrameTimeoutMs = Math.max(
       600_000,
       Math.min(3_600_000, Math.round(params.durationSec * 4_000) + 120_000)
     );
 
-    const normalizedRanges = normalizeOcrTimeRanges(params.timeRanges, params.durationSec);
+    const normalizedRanges = normalizeOcrTimeRanges(
+      params.timeRanges,
+      params.durationSec,
+      params.mergeGapSec ?? 1.4
+    );
     if (normalizedRanges.length > 0) {
-      const manifestEntries: { file: string; ts: number }[] = [];
-      for (let gIdx = 0; gIdx < normalizedRanges.length; gIdx += 1) {
-        const range = normalizedRanges[gIdx];
-        const segLen = Math.max(0.6, range.endSec - range.startSec);
-        const prefix = `gap_${String(gIdx + 1).padStart(3, '0')}_`;
-        await spawnAsync(
-          'ffmpeg',
-          [
-            '-y',
-            '-ss',
-            range.startSec.toFixed(2),
-            '-t',
-            segLen.toFixed(2),
-            '-i',
-            params.videoPath,
-            '-vf',
-            vfExpr,
-            '-q:v',
-            '6',
-            path.join(framesDir, `${prefix}%05d.jpg`),
-          ],
-          { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 120_000, signal: params.signal }
+      const rangeResults: { file: string; ts: number }[][] = new Array(normalizedRanges.length);
+      const EXTRACT_CONCURRENCY = 3;
+
+      for (let batchStart = 0; batchStart < normalizedRanges.length; batchStart += EXTRACT_CONCURRENCY) {
+        throwIfAborted(params.signal);
+        const batchEnd = Math.min(normalizedRanges.length, batchStart + EXTRACT_CONCURRENCY);
+        await Promise.all(
+          Array.from({ length: batchEnd - batchStart }, async (_, offset) => {
+            const gIdx = batchStart + offset;
+            const range = normalizedRanges[gIdx];
+            const segLen = Math.max(0.6, range.endSec - range.startSec);
+            const prefix = `gap_${String(gIdx + 1).padStart(3, '0')}_`;
+
+            // For short isolated intervals (< 1.15 frame steps), capture near the middle of the line
+            // rather than at the very edge (t = startSec) where subtitle text may not be rendered yet.
+            if (segLen < 1.15 / fps) {
+              const midTs = Math.min(
+                Math.max(0, range.endSec - 0.1),
+                range.startSec + Math.min(0.6, segLen * 0.4)
+              );
+              const outFile = path.join(framesDir, `${prefix}00001.jpg`);
+              await spawnAsync(
+                'ffmpeg',
+                [
+                  '-y',
+                  '-ss',
+                  midTs.toFixed(2),
+                  '-i',
+                  params.videoPath,
+                  '-frames:v',
+                  '1',
+                  '-vf',
+                  cropScaleExpr,
+                  '-q:v',
+                  '6',
+                  outFile,
+                ],
+                { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 120_000, signal: params.signal }
+              );
+              rangeResults[gIdx] = fs.existsSync(outFile)
+                ? [{ file: outFile, ts: Number(midTs.toFixed(2)) }]
+                : [];
+              return;
+            }
+
+            await spawnAsync(
+              'ffmpeg',
+              [
+                '-y',
+                '-ss',
+                range.startSec.toFixed(2),
+                '-t',
+                segLen.toFixed(2),
+                '-i',
+                params.videoPath,
+                '-vf',
+                vfExpr,
+                '-q:v',
+                '6',
+                path.join(framesDir, `${prefix}%05d.jpg`),
+              ],
+              { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 120_000, signal: params.signal }
+            );
+            const gapFiles = (await fs.promises.readdir(framesDir))
+              .filter((f) => f.startsWith(prefix) && f.endsWith('.jpg'))
+              .sort();
+            rangeResults[gIdx] = gapFiles.map((f, frameIdx) => ({
+              file: path.join(framesDir, f),
+              ts: Number(Math.min(range.endSec, range.startSec + frameIdx / fps).toFixed(2)),
+            }));
+          })
         );
-        const gapFiles = (await fs.promises.readdir(framesDir))
-          .filter((f) => f.startsWith(prefix) && f.endsWith('.jpg'))
-          .sort();
-        gapFiles.forEach((f, frameIdx) => {
-          manifestEntries.push({
-            file: path.join(framesDir, f),
-            ts: Number((range.startSec + frameIdx / fps).toFixed(2)),
-          });
-        });
       }
+
+      const manifestEntries = rangeResults
+        .flat()
+        .sort((a, b) => a.ts - b.ts);
       if (manifestEntries.length === 0) {
         return { segments: [], detectedBox: null };
       }
@@ -900,6 +981,9 @@ export async function detectSubtitleBoxOffline(params: {
   fallbackTopPercent: number;
   fallbackHeightPercent: number;
   speedMode?: LocalOcrSpeed;
+  speechSegments?: Array<{ startSec: number; endSec: number }>;
+  ocrDisabled?: boolean;
+  signal?: AbortSignal;
 }): Promise<DetectedSubtitleBox> {
   const compactH = Math.max(4, Math.min(12, params.fallbackHeightPercent || 7));
   const fallback: DetectedSubtitleBox = {
@@ -920,29 +1004,38 @@ export async function detectSubtitleBoxOffline(params: {
   const outJson = path.join(params.workDir, 'local_subbox_probe.json');
   const yOffsetPct = 46;
   const hRatioPct = 54;
+  const cpuThreads = Math.max(2, Math.min(6, Math.floor((os.cpus()?.length || 4) / 2)));
 
   try {
-    const sampleFractions = [0.06, 0.14, 0.22, 0.30, 0.38, 0.46, 0.54, 0.62, 0.70, 0.78, 0.86, 0.94];
-    for (let i = 0; i < sampleFractions.length; i += 1) {
-      const ts = Math.max(0.2, Math.min(params.durationSec - 0.2, params.durationSec * sampleFractions[i]));
-      await spawnAsync(
-        'ffmpeg',
-        [
-          '-y',
-          '-ss',
-          ts.toFixed(2),
-          '-i',
-          params.videoPath,
-          '-frames:v',
-          '1',
-          '-vf',
-          `crop=iw:ih*0.54:0:ih*0.46,scale='min(640,iw)':-2`,
-          '-q:v',
-          '5',
-          path.join(probeDir, `frame_${String(i + 1).padStart(4, '0')}.jpg`),
-        ],
-        15_000
-      ).catch(() => {});
+    const sampleFractions = [0.06, 0.15, 0.24, 0.34, 0.44, 0.54, 0.64, 0.74, 0.84, 0.93];
+    const PROBE_CONCURRENCY = 4;
+    for (let i = 0; i < sampleFractions.length; i += PROBE_CONCURRENCY) {
+      throwIfAborted(params.signal);
+      const batch = sampleFractions.slice(i, i + PROBE_CONCURRENCY);
+      await Promise.all(
+        batch.map((frac, offset) => {
+          const idx = i + offset;
+          const ts = Math.max(0.2, Math.min(params.durationSec - 0.2, params.durationSec * frac));
+          return spawnAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-ss',
+              ts.toFixed(2),
+              '-i',
+              params.videoPath,
+              '-frames:v',
+              '1',
+              '-vf',
+              `crop=iw:ih*0.54:0:ih*0.46,scale='min(640,iw)':-2`,
+              '-q:v',
+              '5',
+              path.join(probeDir, `frame_${String(idx + 1).padStart(4, '0')}.jpg`),
+            ],
+            { hardTimeoutMs: 15_000, signal: params.signal }
+          ).catch(() => {});
+        })
+      );
     }
 
     const res = await spawnAsync(
@@ -960,11 +1053,13 @@ export async function detectSubtitleBoxOffline(params: {
         String(yOffsetPct),
         '--h-ratio-pct',
         String(hRatioPct),
+        '--cpu-threads',
+        String(cpuThreads),
         '--probe-only',
         '--out',
         outJson,
       ],
-      45_000
+      { hardTimeoutMs: 45_000, signal: params.signal }
     );
 
     const parsed = fs.existsSync(outJson)
@@ -980,18 +1075,42 @@ export async function detectSubtitleBoxOffline(params: {
         hPercent: Number(parsed.detectedBox.hPercent) || fallback.hPercent,
       };
 
-      // Follow up with a fast narrow-strip timed scan (~10-14% frame height) so each subtitle cue
+      // Follow up with a narrow-strip timed scan (~10-14% frame height) so each subtitle cue
       // is blurred/removed ONLY at its exact text width & timestamp instead of a full-video bar.
+      // When ASR speech timestamps are available, restrict extraction & OCR to speech-active
+      // windows (when they meaningfully skip silence) and use sparser sampling for box-only detection.
       if (params.durationSec > 0 && params.durationSec <= 600) {
         const bandTop = Math.max(35, Math.floor(probeBox.yPercent - 3));
         const bandHeight = Math.max(10, Math.min(100 - bandTop, Math.ceil(probeBox.hPercent + 6)));
+
+        const speechRanges = buildSpeechGuidedBoxScanRanges(params.speechSegments, params.durationSec);
+        const speechSpanSec = speechRanges.reduce((sum, r) => sum + (r.endSec - r.startSec), 0);
+        const useSpeechGuidedRanges =
+          speechRanges.length > 0 && speechSpanSec > 0 && speechSpanSec < params.durationSec * 0.78;
+
+        const useSparseBoxFps = params.ocrDisabled || params.speedMode !== 'balanced';
+        const boxFps = useSparseBoxFps
+          ? params.durationSec > 180
+            ? 0.32
+            : params.durationSec > 60
+              ? 0.38
+              : 0.45
+          : params.durationSec > 180
+            ? 0.42
+            : 0.5;
+        const boxMaxSkips = useSparseBoxFps ? 5 : 4;
+
         const timedRes = await extractHardsubWithLocalOcr({
           videoPath: params.videoPath,
           durationSec: params.durationSec,
           workDir: params.workDir,
           yOffsetPercent: bandTop,
           heightPercent: bandHeight,
+          fps: boxFps,
           speedMode: params.speedMode || 'fast',
+          maxSkips: boxMaxSkips,
+          ...(useSpeechGuidedRanges ? { timeRanges: speechRanges, mergeGapSec: 2.4 } : {}),
+          signal: params.signal,
         }).catch(() => ({ segments: [], detectedBox: null }));
         if (timedRes.detectedBox?.hasHardsub && timedRes.detectedBox.timedBoxes?.length) {
           return timedRes.detectedBox;
