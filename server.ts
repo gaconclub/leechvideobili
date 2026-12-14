@@ -15,6 +15,7 @@ import {
   queryTrendingFeed,
   searchVideosAcrossPlatforms,
   SearchSortOption,
+  translateSearchQueryToChinese,
   translateTitlesBatch,
   TrendingPlatformId,
   VideoPlatform,
@@ -6147,6 +6148,25 @@ async function startServer() {
     }
   });
 
+  app.post('/api/trending/translate-query', async (req, res) => {
+    try {
+      const q = String((req.body || {})?.q || '').trim();
+      if (!q) {
+        return res.json({
+          original: '',
+          chinese: '',
+          alternatives: [],
+          provider: 'passthrough',
+          wasTranslated: false,
+        });
+      }
+      const translated = await translateSearchQueryToChinese(q);
+      res.json(translated);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Không thể dịch từ khóa tìm kiếm' });
+    }
+  });
+
   // Independent Multi-Platform Video Search API
   const handleSearchRequest = async (req: express.Request, res: express.Response) => {
     try {
@@ -6155,6 +6175,7 @@ async function startServer() {
       if (!q) {
         return res.json({ query: '', videos: [], platformStatuses: [], updatedAt: Date.now() });
       }
+      const zhQuery = typeof source.zhQuery === 'string' ? source.zhQuery.trim() : undefined;
       const platform = String(source.platform || 'all') as TrendingPlatformId;
       const duration = String(source.duration || 'all') as 'all' | 'short' | 'medium' | 'long';
       const orientation = String(source.orientation || 'all') as 'all' | 'vertical' | 'horizontal';
@@ -6170,6 +6191,7 @@ async function startServer() {
 
       const data = await searchVideosAcrossPlatforms({
         q,
+        ...(zhQuery ? { zhQuery } : {}),
         platform,
         duration,
         orientation,
@@ -6433,6 +6455,167 @@ async function startServer() {
       }
     }
   };
+
+  // Quick Video Preview for Discovery Cards (instant YouTube/Dailymotion embed or cached MP4 Range stream)
+  const quickPreviewInFlight = new Map<
+    string,
+    Promise<{ ok: boolean; streamUrl?: string; reason?: string }>
+  >();
+
+  const resolveInstantEmbedPreviewUrl = (
+    platform: VideoPlatform,
+    sourceUrl: string
+  ): string | null => {
+    const raw = String(sourceUrl || '').trim();
+    if (!raw) return null;
+    if (platform === 'youtube' || /youtu\.be\/|youtube\.com/i.test(raw)) {
+      const m =
+        raw.match(/[?&]v=([0-9A-Za-z_-]{11})/) ||
+        raw.match(/youtu\.be\/([0-9A-Za-z_-]{11})/) ||
+        raw.match(/youtube\.com\/(?:shorts|embed|live)\/([0-9A-Za-z_-]{11})/);
+      if (m?.[1]) {
+        return `https://www.youtube.com/embed/${m[1]}?autoplay=1&rel=0`;
+      }
+    }
+    if (platform === 'dailymotion' || /dailymotion\.com|dai\.ly/i.test(raw)) {
+      const m =
+        raw.match(/dailymotion\.com\/video\/([0-9A-Za-z]+)/i) ||
+        raw.match(/dai\.ly\/([0-9A-Za-z]+)/i);
+      if (m?.[1]) {
+        return `https://www.dailymotion.com/embed/video/${m[1]}?autoplay=1`;
+      }
+    }
+    return null;
+  };
+
+  app.post('/api/trending/quick-preview', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        id?: string;
+        platform?: VideoPlatform;
+        title?: string;
+        sourceUrl?: string;
+        sessdata?: string;
+        ytCookies?: string;
+        forceProxy?: boolean;
+      };
+      const sourceUrl = String(body.sourceUrl || '').trim();
+      if (!sourceUrl || !/^https?:\/\//i.test(sourceUrl)) {
+        return res.status(400).json({ error: 'Thiếu đường dẫn video hợp lệ' });
+      }
+      const platform = (body.platform || detectPlatformFromUrl(sourceUrl)) as VideoPlatform;
+      const drvCacheKey = `drv_src_${crypto
+        .createHash('md5')
+        .update(sourceUrl)
+        .digest('hex')
+        .slice(0, 16)}`;
+
+      // 1. If already cached on server disk, serve native MP4 Range stream instantly
+      const existingCache = readValidRawCache(drvCacheKey);
+      if (existingCache?.meta.files.raw && fs.existsSync(existingCache.meta.files.raw)) {
+        return res.json({
+          mode: 'video',
+          streamUrl: `/api/trending/quick-preview-stream?key=${encodeURIComponent(drvCacheKey)}`,
+          cached: true,
+        });
+      }
+
+      // 2. Instant embed for YouTube / Dailymotion unless user requested server proxy stream
+      if (!body.forceProxy) {
+        const embedUrl = resolveInstantEmbedPreviewUrl(platform, sourceUrl);
+        if (embedUrl) {
+          return res.json({
+            mode: 'embed',
+            embedUrl,
+            canProxyFallback: true,
+          });
+        }
+      }
+
+      // 3. Deduplicated server-side fast fetch & cache for Bilibili / Douyin / TikTok / Kuaishou / Xiaohongshu / etc.
+      let task = quickPreviewInFlight.get(drvCacheKey);
+      if (!task) {
+        task = (async () => {
+          const tmpOut = path.join(
+            os.tmpdir(),
+            `preview_${drvCacheKey}_${crypto.randomBytes(3).toString('hex')}.mp4`
+          );
+          try {
+            const dlRes = await downloadSourceVideoForDerivative(
+              {
+                id: String(body.id || drvCacheKey),
+                platform,
+                platformLabel: platform.toUpperCase(),
+                title: String(body.title || 'Preview'),
+                author: '',
+                pic: '',
+                duration: 0,
+                views: 0,
+                sourceUrl,
+              },
+              tmpOut,
+              typeof body.sessdata === 'string' ? body.sessdata : undefined,
+              typeof body.ytCookies === 'string' ? body.ytCookies : undefined
+            );
+            if (!dlRes.ok) {
+              return {
+                ok: false,
+                reason: dlRes.reason || 'Không thể tải luồng xem trước từ nền tảng này',
+              };
+            }
+            return {
+              ok: true,
+              streamUrl: `/api/trending/quick-preview-stream?key=${encodeURIComponent(drvCacheKey)}`,
+            };
+          } finally {
+            if (fs.existsSync(tmpOut)) {
+              fs.unlink(tmpOut, () => {});
+            }
+          }
+        })();
+        quickPreviewInFlight.set(drvCacheKey, task);
+        task.finally(() => {
+          if (quickPreviewInFlight.get(drvCacheKey) === task) {
+            quickPreviewInFlight.delete(drvCacheKey);
+          }
+        });
+      }
+
+      const result = await task;
+      if (!result.ok || !result.streamUrl) {
+        return res.status(422).json({
+          error: result.reason || 'Không thể phát trực tiếp video này (có thể cần Cookie hoặc mở trang gốc)',
+        });
+      }
+
+      res.json({
+        mode: 'video',
+        streamUrl: result.streamUrl,
+        cached: false,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Lỗi tạo luồng xem nhanh video' });
+    }
+  });
+
+  app.get('/api/trending/quick-preview-stream', (req, res) => {
+    const key = String(req.query.key || '').trim();
+    if (!/^drv_src_[a-f0-9]{16}$/.test(key)) {
+      return res.status(400).json({ error: 'Mã bộ nhớ đệm xem trước không hợp lệ' });
+    }
+    const cached = readValidRawCache(key);
+    const rawFile = cached?.meta.files.raw;
+    if (!rawFile || !fs.existsSync(rawFile)) {
+      return res.status(404).json({ error: 'Video xem trước đã hết hạn, vui lòng mở lại' });
+    }
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Cache-Control', 'private, max-age=1800');
+    res.sendFile(rawFile, (err) => {
+      if (err && !res.headersSent) {
+        res.status(500).json({ error: 'Không thể truyền luồng video xem trước' });
+      }
+    });
+  });
 
   // Server Capabilities & AI Provider Connection Check
   app.get('/api/config/capabilities', async (_req, res) => {
