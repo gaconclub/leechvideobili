@@ -1780,9 +1780,9 @@ export default function App() {
               </div>
             </div>
 
-            {/* Row 1: Side-by-Side Equal-Height Panels (BatchInputPanel + GlobalConfigBar) */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-              <div className="lg:col-span-6 flex">
+            {/* Row 1: 35/65 Side-by-Side Workspace (BatchInputPanel + GlobalConfigBar) */}
+            <div className="grid grid-cols-1 lg:grid-cols-[35fr_65fr] gap-4 items-stretch">
+              <div className="min-w-0 flex">
                 <BatchInputPanel
                   isInspecting={isInspecting}
                   inspectErrors={inspectErrors}
@@ -1791,7 +1791,7 @@ export default function App() {
                 />
               </div>
 
-              <div className="lg:col-span-6 flex">
+              <div className="min-w-0 flex">
                 <GlobalConfigBar
                   globalQn={globalQn}
                   globalFormat={globalFormat}
