@@ -31,6 +31,19 @@ import {
 import { formatCompactCount } from '../utils/formatters';
 import { fetchWithNetworkRetry, formatFriendlyFetchError } from '../utils/networkFetch';
 import { VideoDiscoveryCard } from './VideoDiscoveryCard';
+import { VideoQuickPreviewModal } from './VideoQuickPreviewModal';
+
+const SEARCH_AUTO_ZH_KEY = 'gaconpro_discovery_auto_zh_v1';
+
+const hasCjkCharacters = (text: string): boolean => /[\u4E00-\u9FFF\u3400-\u4DBF]/.test(text);
+
+interface QueryTranslationInfo {
+  original: string;
+  chinese: string;
+  alternatives: string[];
+  pinyin?: string;
+  provider?: 'gemini' | 'google' | 'passthrough';
+}
 
 interface DiscoveryPanelProps {
   sessdata: string;
@@ -88,6 +101,8 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
   // Integrated Search Input
   const [searchInput, setSearchInput] = useState<string>('');
   const [appliedSearchQuery, setAppliedSearchQuery] = useState<string>('');
+  const [appliedZhQuery, setAppliedZhQuery] = useState<string>('');
+  const [previewVideo, setPreviewVideo] = useState<TrendingVideoItem | null>(null);
 
   // API Data
   const [trendData, setTrendData] = useState<TrendingApiResponse | null>(null);
@@ -95,10 +110,20 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
-  // Translation
+  // Translation (titles + search query VI -> ZH)
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [isTranslating, setIsTranslating] = useState(false);
   const [autoTranslate, setAutoTranslate] = useState(false);
+  const [autoTranslateQueryToZh, setAutoTranslateQueryToZh] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(SEARCH_AUTO_ZH_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [isTranslatingQuery, setIsTranslatingQuery] = useState(false);
+  const [translatedQueryInfo, setTranslatedQueryInfo] = useState<QueryTranslationInfo | null>(null);
 
   // Selection & History
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -171,9 +196,63 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
     [platform, category, duration, orientation, trendSort, region, sessdata, ytCookies, onTrendingCountChange]
   );
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(SEARCH_AUTO_ZH_KEY, autoTranslateQueryToZh ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [autoTranslateQueryToZh]);
+
+  const requestQueryTranslationToZh = useCallback(
+    async (rawQuery: string): Promise<QueryTranslationInfo | null> => {
+      const clean = rawQuery.trim();
+      if (!clean || /^https?:\/\//i.test(clean) || hasCjkCharacters(clean)) {
+        return null;
+      }
+      if (translatedQueryInfo && translatedQueryInfo.original === clean && translatedQueryInfo.chinese) {
+        return translatedQueryInfo;
+      }
+      setIsTranslatingQuery(true);
+      try {
+        const res = await fetch('/api/trending/translate-query', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ q: clean }),
+        });
+        if (!res.ok) return null;
+        const json = (await res.json()) as {
+          original?: string;
+          chinese?: string;
+          alternatives?: string[];
+          pinyin?: string;
+          provider?: 'gemini' | 'google' | 'passthrough';
+          wasTranslated?: boolean;
+        };
+        if (json?.wasTranslated && json.chinese) {
+          const info: QueryTranslationInfo = {
+            original: json.original || clean,
+            chinese: json.chinese,
+            alternatives: Array.isArray(json.alternatives) ? json.alternatives : [],
+            pinyin: json.pinyin,
+            provider: json.provider,
+          };
+          setTranslatedQueryInfo(info);
+          return info;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        setIsTranslatingQuery(false);
+      }
+    },
+    [translatedQueryInfo]
+  );
+
   // Fetch Standalone Search API
   const runSearch = useCallback(
-    async (queryToRun: string, forceRefresh = false) => {
+    async (queryToRun: string, zhQueryToRun = '', forceRefresh = false) => {
       const cleanQ = queryToRun.trim();
       if (!cleanQ) return;
       setIsLoading(true);
@@ -186,6 +265,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               q: cleanQ,
+              ...(zhQueryToRun.trim() ? { zhQuery: zhQueryToRun.trim() } : {}),
               platform,
               duration,
               orientation,
@@ -222,37 +302,74 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
 
   useEffect(() => {
     if (!trendingModeActive && appliedSearchQuery) {
-      runSearch(appliedSearchQuery, false);
+      runSearch(appliedSearchQuery, appliedZhQuery, false);
     }
-  }, [trendingModeActive, appliedSearchQuery, runSearch]);
+  }, [trendingModeActive, appliedSearchQuery, appliedZhQuery, runSearch]);
+
+  const handleTriggerStandaloneSearch = useCallback(
+    async (qRaw?: string, explicitZhOverride?: string) => {
+      const q = (qRaw !== undefined ? qRaw : searchInput).trim();
+      if (!q) {
+        // Empty query switches back to Trending mode cleanly
+        setTrendingModeActive(true);
+        return;
+      }
+
+      setSearchInput(q);
+      setTrendingModeActive(false);
+      setSubTab('videos');
+      recordHistory(q);
+
+      if (explicitZhOverride !== undefined) {
+        setAppliedZhQuery(explicitZhOverride.trim());
+        setAppliedSearchQuery(q);
+        return;
+      }
+
+      if (hasCjkCharacters(q)) {
+        setAppliedZhQuery(q);
+        setAppliedSearchQuery(q);
+        return;
+      }
+
+      if (autoTranslateQueryToZh && !/^https?:\/\//i.test(q)) {
+        const translated = await requestQueryTranslationToZh(q);
+        setAppliedZhQuery(translated?.chinese || '');
+        setAppliedSearchQuery(q);
+        return;
+      }
+
+      setAppliedZhQuery('');
+      setAppliedSearchQuery(q);
+    },
+    [searchInput, autoTranslateQueryToZh, recordHistory, requestQueryTranslationToZh]
+  );
+
+  const handleTranslateInputToChinese = useCallback(async () => {
+    const clean = searchInput.trim();
+    if (!clean) return;
+    if (hasCjkCharacters(clean)) {
+      // If user clicked while input already holds translated Chinese, restore original Vietnamese if available
+      if (translatedQueryInfo?.original && translatedQueryInfo.chinese === clean) {
+        setSearchInput(translatedQueryInfo.original);
+      }
+      return;
+    }
+    const info = await requestQueryTranslationToZh(clean);
+    if (info?.chinese) {
+      setSearchInput(info.chinese);
+    }
+  }, [searchInput, translatedQueryInfo, requestQueryTranslationToZh]);
 
   // External search request (from TopBar ⌘K or Hot Topic)
   useEffect(() => {
     if (externalQueryRequest?.query) {
       const q = externalQueryRequest.query.trim();
       if (q) {
-        setTrendingModeActive(false);
-        setSubTab('videos');
-        setSearchInput(q);
-        setAppliedSearchQuery(q);
-        recordHistory(q);
+        void handleTriggerStandaloneSearch(q);
       }
     }
-  }, [externalQueryRequest, recordHistory]);
-
-  const handleTriggerStandaloneSearch = (qRaw?: string) => {
-    const q = (qRaw !== undefined ? qRaw : searchInput).trim();
-    if (!q) {
-      // Empty query switches back to Trending mode cleanly
-      setTrendingModeActive(true);
-      return;
-    }
-    setSearchInput(q);
-    setTrendingModeActive(false);
-    setSubTab('videos');
-    setAppliedSearchQuery(q);
-    recordHistory(q);
-  };
+  }, [externalQueryRequest, handleTriggerStandaloneSearch]);
 
   const handleTranslateVisible = useCallback(
     async (videosToTranslate: TrendingVideoItem[]) => {
@@ -413,7 +530,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
                     const nextMode = e.target.checked;
                     setTrendingModeActive(nextMode);
                     if (!nextMode && !appliedSearchQuery && searchInput.trim()) {
-                      setAppliedSearchQuery(searchInput.trim());
+                      void handleTriggerStandaloneSearch(searchInput.trim());
                     }
                   }}
                 />
@@ -467,7 +584,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
               type="button"
               onClick={() => {
                 if (trendingModeActive) fetchTrending(true);
-                else if (appliedSearchQuery) runSearch(appliedSearchQuery, true);
+                else if (appliedSearchQuery) runSearch(appliedSearchQuery, appliedZhQuery, true);
               }}
               disabled={isLoading}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-semibold transition cursor-pointer whitespace-nowrap disabled:opacity-50"
@@ -478,50 +595,131 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
           </div>
         </div>
 
-        {/* Integrated Search Input */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleTriggerStandaloneSearch();
-          }}
-          className="flex flex-col sm:flex-row gap-2 text-xs"
-        >
-          <div className="relative flex-1">
-            <input
-              type="text"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder={
-                trendingModeActive
-                  ? 'Nhập từ khóa để tìm video độc lập hoặc lọc nhanh danh sách xu hướng (Việt, Anh, Trung)...'
-                  : 'Nhập từ khóa tìm kiếm trên YouTube, TikTok, Douyin, Bilibili...'
-              }
-              className="w-full rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 focus:border-cyan-500 dark:focus:border-cyan-400 focus:outline-none px-3.5 py-2 pr-8 text-slate-900 dark:text-white"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchInput('');
-                  if (!trendingModeActive) setAppliedSearchQuery('');
-                }}
-                aria-label="Xóa từ khóa"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+        {/* Integrated Search Input + Vietnamese -> Chinese Translation */}
+        <div className="space-y-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleTriggerStandaloneSearch();
+            }}
+            className="flex flex-col sm:flex-row gap-2 text-xs"
+          >
+            <div className="relative flex-1">
+              <input
+                type="text"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder={
+                  trendingModeActive
+                    ? 'Nhập từ khóa tiếng Việt để dịch sang tiếng Trung hoặc lọc nhanh danh sách xu hướng...'
+                    : 'Nhập từ khóa tiếng Việt hoặc tiếng Trung (tự dịch chuẩn xác cho Douyin, Bilibili, Kuaishou, Xiaohongshu)...'
+                }
+                className="w-full rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 focus:border-cyan-500 dark:focus:border-cyan-400 focus:outline-none px-3.5 py-2 pr-8 text-slate-900 dark:text-white"
+              />
+              {searchInput && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchInput('');
+                    setTranslatedQueryInfo(null);
+                    if (!trendingModeActive) {
+                      setAppliedSearchQuery('');
+                      setAppliedZhQuery('');
+                    }
+                  }}
+                  aria-label="Xóa từ khóa"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleTranslateInputToChinese()}
+              disabled={!searchInput.trim() || isTranslatingQuery || isLoading}
+              title="Dịch từ khóa tiếng Việt trong ô nhập sang tiếng Trung Giản thể chuẩn xác"
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-700 dark:text-amber-300 font-semibold transition cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              <Languages className={`w-3.5 h-3.5 ${isTranslatingQuery ? 'animate-pulse' : ''}`} />
+              <span>
+                {isTranslatingQuery
+                  ? 'Đang dịch...'
+                  : hasCjkCharacters(searchInput) &&
+                    translatedQueryInfo?.original &&
+                    translatedQueryInfo.chinese === searchInput.trim()
+                  ? 'Về tiếng Việt'
+                  : 'Dịch Việt → Trung'}
+              </span>
+            </button>
+
+            <button
+              type="submit"
+              disabled={isLoading || isTranslatingQuery}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-violet-500 hover:brightness-110 text-slate-950 font-bold cursor-pointer whitespace-nowrap disabled:opacity-60"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>{isTranslatingQuery ? 'Đang dịch...' : 'Tìm kiếm'}</span>
+            </button>
+          </form>
+
+          {/* Auto-translate Toggle & Chinese Query Preview Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoTranslateQueryToZh}
+                onChange={(e) => setAutoTranslateQueryToZh(e.target.checked)}
+                className="rounded border-slate-300 dark:border-slate-600 text-amber-500 focus:ring-amber-500 cursor-pointer"
+              />
+              <span>
+                Tự dịch <strong className="text-slate-800 dark:text-slate-100">Việt → Trung</strong> cho Douyin, Bilibili, Kuaishou, Xiaohongshu khi tìm
+              </span>
+            </label>
+
+            {translatedQueryInfo && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-slate-500 dark:text-slate-400">Tiếng Trung:</span>
+                <button
+                  type="button"
+                  onClick={() => void handleTriggerStandaloneSearch(translatedQueryInfo.chinese, translatedQueryInfo.chinese)}
+                  title="Bấm để đặt làm từ khóa tìm kiếm chính trên mọi nền tảng"
+                  className="px-2 py-0.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-200 font-bold cursor-pointer"
+                >
+                  {translatedQueryInfo.chinese}
+                  {translatedQueryInfo.pinyin ? (
+                    <span className="ml-1 font-normal opacity-75">({translatedQueryInfo.pinyin})</span>
+                  ) : null}
+                </button>
+
+                {translatedQueryInfo.alternatives.map((alt) => (
+                  <button
+                    key={alt}
+                    type="button"
+                    onClick={() => void handleTriggerStandaloneSearch(alt, alt)}
+                    title="Thử từ khóa tiếng Trung đồng nghĩa này"
+                    className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-amber-500/15 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 cursor-pointer"
+                  >
+                    {alt}
+                  </button>
+                ))}
+
+                {searchInput.trim() !== translatedQueryInfo.original && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchInput(translatedQueryInfo.original);
+                    }}
+                    className="text-cyan-600 dark:text-cyan-300 hover:underline cursor-pointer ml-1"
+                  >
+                    Khôi phục "{translatedQueryInfo.original}"
+                  </button>
+                )}
+              </div>
             )}
           </div>
-
-          <button
-            type="submit"
-            disabled={isLoading}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-violet-500 hover:brightness-110 text-slate-950 font-bold cursor-pointer whitespace-nowrap disabled:opacity-60"
-          >
-            <Search className="w-3.5 h-3.5" />
-            <span>Tìm kiếm</span>
-          </button>
-        </form>
+        </div>
 
         {/* Quick Suggestions & Search History */}
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -746,7 +944,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
             type="button"
             onClick={() => {
               if (trendingModeActive) fetchTrending(true);
-              else if (appliedSearchQuery) runSearch(appliedSearchQuery, true);
+              else if (appliedSearchQuery) runSearch(appliedSearchQuery, appliedZhQuery, true);
             }}
             className="px-3 py-1 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 cursor-pointer shrink-0"
           >
@@ -801,7 +999,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
       {(subTab === 'videos' || subTab === 'bookmarks') && (
         <>
           {isLoading && rawVideos.length === 0 ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3.5">
               {Array.from({ length: 10 }).map((_, idx) => (
                 <div
                   key={idx}
@@ -830,7 +1028,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
               </div>
             ) : null
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3.5">
               {rawVideos.map((video) => (
                 <VideoDiscoveryCard
                   key={video.id}
@@ -845,6 +1043,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
                   onCreateDerivative={(v) =>
                     onOpenDerivativeStudio([v], trendingModeActive ? '' : appliedSearchQuery)
                   }
+                  onQuickPreview={(v) => setPreviewVideo(v)}
                 />
               ))}
             </div>
@@ -980,6 +1179,25 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({
           </button>
         </div>
       )}
+      {/* Quick Video Preview Modal */}
+      <VideoQuickPreviewModal
+        video={previewVideo}
+        translatedTitle={previewVideo ? translations[previewVideo.id] : undefined}
+        sessdata={sessdata}
+        ytCookies={ytCookies}
+        isSaved={previewVideo ? bookmarkIds.has(previewVideo.id) : false}
+        isQueued={
+          previewVideo
+            ? queuedSourceUrls.has(previewVideo.sourceUrl) || justAddedIds.has(previewVideo.id)
+            : false
+        }
+        onClose={() => setPreviewVideo(null)}
+        onToggleBookmark={onToggleBookmark}
+        onAddSingle={handleAddSingle}
+        onCreateDerivative={(v) =>
+          onOpenDerivativeStudio([v], trendingModeActive ? '' : appliedSearchQuery)
+        }
+      />
     </div>
   );
 };

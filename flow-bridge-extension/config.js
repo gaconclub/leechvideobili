@@ -1,7 +1,7 @@
 // Tự động nhúng sẵn địa chỉ App & Bridge Token khi tải từ Trung Tâm Điều Phối AI
 self.DEFAULT_FLOW_BRIDGE_CONFIG = {
-  appUrl: "https://ais-dev-xosp2k5bjltr4qpuqebgps-823798302627.asia-southeast1.run.app",
-  token: "fb_8f2429c24ed4d3c359cc8f1cadd5deaa9b5f2f85",
+  appUrl: "https://ais-dev-rvchykxdvkqifud56iz4eb-117096358136.asia-northeast1.run.app",
+  token: "fb_d1c7f0df494d9058eb30ddcf2efccb5b7aa5d149",
   autoRun: true,
   silentMode: true,
   pollIntervalSec: 5,

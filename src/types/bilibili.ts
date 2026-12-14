@@ -224,6 +224,7 @@ export type SearchSortOption = 'relevance' | 'views' | 'newest' | 'engagement';
 
 export interface SearchApiResponse {
   query: string;
+  translatedQuery?: string;
   videos: TrendingVideoItem[];
   platformStatuses: TrendingPlatformStatus[];
   updatedAt: number;

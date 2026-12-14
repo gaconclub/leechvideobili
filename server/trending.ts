@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import { Type } from '@google/genai';
+import { executeWithGeminiKeyFailover, hasAnyEnabledGeminiAccount } from './geminiPool';
 
 export type VideoPlatform =
   | 'bilibili'
@@ -158,6 +160,7 @@ export type SearchSortOption = 'relevance' | 'views' | 'newest' | 'engagement';
 
 export interface SearchQueryOptions {
   q: string;
+  zhQuery?: string;
   platform: TrendingPlatformId;
   duration: 'all' | 'short' | 'medium' | 'long';
   orientation: 'all' | 'vertical' | 'horizontal';
@@ -171,6 +174,7 @@ export interface SearchQueryOptions {
 
 export interface SearchApiResponse {
   query: string;
+  translatedQuery?: string;
   videos: TrendingVideoItem[];
   platformStatuses: TrendingPlatformStatus[];
   updatedAt: number;
@@ -1823,6 +1827,178 @@ export async function translateTitlesBatch(titles: { id: string; text: string }[
   return result;
 }
 
+export interface TranslateSearchQueryResult {
+  original: string;
+  chinese: string;
+  alternatives: string[];
+  pinyin?: string;
+  provider: 'gemini' | 'google' | 'passthrough';
+  wasTranslated: boolean;
+}
+
+const queryToZhCache = new Map<string, TranslateSearchQueryResult>();
+
+function containsCjkCharacters(text: string): boolean {
+  return /[\u4E00-\u9FFF\u3400-\u4DBF]/.test(text);
+}
+
+export async function translateSearchQueryToChinese(rawQuery: string): Promise<TranslateSearchQueryResult> {
+  const clean = String(rawQuery || '').replace(/\s+/g, ' ').trim();
+  if (!clean) {
+    return {
+      original: '',
+      chinese: '',
+      alternatives: [],
+      provider: 'passthrough',
+      wasTranslated: false,
+    };
+  }
+
+  // Skip URLs or queries already containing Chinese characters
+  if (/^https?:\/\//i.test(clean) || containsCjkCharacters(clean)) {
+    return {
+      original: clean,
+      chinese: clean,
+      alternatives: [],
+      provider: 'passthrough',
+      wasTranslated: false,
+    };
+  }
+
+  const cacheKey = clean.toLowerCase();
+  const cached = queryToZhCache.get(cacheKey);
+  if (cached) return cached;
+
+  // 1. Primary: Gemini AI for accurate Douyin / Bilibili / Xiaohongshu search keyword translation
+  if (hasAnyEnabledGeminiAccount()) {
+    try {
+      const { result: parsed } = await executeWithGeminiKeyFailover(
+        async ({ ai }) => {
+          const modelCandidates = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+          let lastErr: any;
+          for (const model of modelCandidates) {
+            try {
+              const resp = await ai.models.generateContent({
+                model,
+                contents:
+                  `Dịch từ khóa tìm kiếm video sau từ tiếng Việt (hoặc Anh/Việt) sang tiếng Trung Giản thể (简体中文) chuẩn xác, ngắn gọn, đúng văn phong tìm kiếm trên Douyin, Bilibili, Xiaohongshu, Kuaishou.\n` +
+                  `Từ khóa gốc: "${clean}"\n\n` +
+                  `Yêu cầu:\n` +
+                  `- "chinese": 1 cụm từ khóa tiếng Trung Giản thể sát nghĩa nhất và phổ biến nhất để tìm ra nhiều video đúng chủ đề.\n` +
+                  `- "alternatives": tối đa 2 cụm từ khóa tiếng Trung đồng nghĩa hoặc biến thể tìm kiếm hay dùng khác (không trùng "chinese").\n` +
+                  `- "pinyin": phiên âm pinyin ngắn gọn của cụm "chinese".\n` +
+                  `- Không giải thích thêm, chỉ trả về JSON hợp lệ.`,
+                config: {
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      chinese: { type: Type.STRING },
+                      alternatives: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      pinyin: { type: Type.STRING },
+                    },
+                    required: ['chinese', 'alternatives'],
+                  },
+                },
+              });
+              const rawText = (resp.text || '').trim();
+              const json = JSON.parse(rawText) as {
+                chinese?: string;
+                alternatives?: string[];
+                pinyin?: string;
+              };
+              const zh = String(json?.chinese || '')
+                .replace(/["'“”「」《》]/g, '')
+                .replace(/\s+/g, ' ')
+                .trim();
+              if (zh && containsCjkCharacters(zh)) {
+                const alts = Array.isArray(json?.alternatives)
+                  ? Array.from(
+                      new Set(
+                        json.alternatives
+                          .map((a) =>
+                            String(a || '')
+                              .replace(/["'“”「」《》]/g, '')
+                              .replace(/\s+/g, ' ')
+                              .trim()
+                          )
+                          .filter((a) => a && a !== zh && containsCjkCharacters(a))
+                      )
+                    ).slice(0, 2)
+                  : [];
+                const pinyin = String(json?.pinyin || '').trim() || undefined;
+                return { chinese: zh, alternatives: alts, pinyin };
+              }
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          throw lastErr || new Error('Gemini search translation returned empty result');
+        },
+        { label: 'trending-query-vi-to-zh', transientRetries: 0, maxTransientKeyAttempts: 2 }
+      );
+
+      const out: TranslateSearchQueryResult = {
+        original: clean,
+        chinese: parsed.chinese,
+        alternatives: parsed.alternatives,
+        pinyin: parsed.pinyin,
+        provider: 'gemini',
+        wasTranslated: parsed.chinese !== clean,
+      };
+      if (queryToZhCache.size > 300) queryToZhCache.clear();
+      queryToZhCache.set(cacheKey, out);
+      return out;
+    } catch {
+      // Fall back to Google Translate below
+    }
+  }
+
+  // 2. Fallback: Google Translate API (auto -> zh-CN)
+  try {
+    const res = await fetch(
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=${encodeURIComponent(
+        clean.slice(0, 180)
+      )}`,
+      { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(4500) }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as any;
+      const translated = Array.isArray(json?.[0])
+        ? json[0]
+            .map((seg: any) => seg?.[0] || '')
+            .join('')
+            .trim()
+        : '';
+      if (translated && translated.toLowerCase() !== clean.toLowerCase()) {
+        const out: TranslateSearchQueryResult = {
+          original: clean,
+          chinese: translated,
+          alternatives: [],
+          provider: 'google',
+          wasTranslated: true,
+        };
+        if (queryToZhCache.size > 300) queryToZhCache.clear();
+        queryToZhCache.set(cacheKey, out);
+        return out;
+      }
+    }
+  } catch {
+    // Graceful passthrough below
+  }
+
+  return {
+    original: clean,
+    chinese: clean,
+    alternatives: [],
+    provider: 'passthrough',
+    wasTranslated: false,
+  };
+}
+
 // ==========================================
 // INDEPENDENT MULTI-PLATFORM VIDEO SEARCH
 // ==========================================
@@ -2239,6 +2415,10 @@ function buildCookieSearchStatus(
 
 export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Promise<SearchApiResponse> {
   const trimmedQ = opts.q.trim();
+  const trimmedZhQ = String(opts.zhQuery || '').trim();
+  const cnQuery = trimmedZhQ || trimmedQ;
+  const globalQuery = opts.region === 'CN' && trimmedZhQ ? trimmedZhQ : trimmedQ;
+
   if (!trimmedQ) {
     return {
       query: '',
@@ -2251,6 +2431,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
   const page = Math.max(1, Number(opts.page || 1));
   const cacheKey = JSON.stringify({
     q: trimmedQ.toLowerCase(),
+    zh: trimmedZhQ.toLowerCase(),
     p: opts.platform,
     s: opts.sort,
     o: opts.orientation,
@@ -2279,7 +2460,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
 
     if (want('youtube')) {
       tasks.push(
-        searchYouTubeVideos(trimmedQ, opts.sort, opts.orientation, opts.region).then((r) => {
+        searchYouTubeVideos(globalQuery, opts.sort, opts.orientation, opts.region).then((r) => {
           allVideos.push(...r.videos);
           platformStatuses.push(r.status);
         })
@@ -2288,7 +2469,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
 
     if (want('bilibili')) {
       tasks.push(
-        searchBilibiliVideos(trimmedQ, opts.sort, page, opts.sessdata).then((r) => {
+        searchBilibiliVideos(cnQuery, opts.sort, page, opts.sessdata).then((r) => {
           allVideos.push(...r.videos);
           platformStatuses.push(r.status);
         })
@@ -2297,7 +2478,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
 
     if (want('dailymotion')) {
       tasks.push(
-        searchDailymotionVideos(trimmedQ, opts.sort, page).then((r) => {
+        searchDailymotionVideos(globalQuery, opts.sort, page).then((r) => {
           allVideos.push(...r.videos);
           platformStatuses.push(r.status);
         })
@@ -2306,7 +2487,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
 
     if (want('kuaishou')) {
       tasks.push(
-        searchKuaishouVideos(trimmedQ, opts.extraCookies).then((r) => {
+        searchKuaishouVideos(cnQuery, opts.extraCookies).then((r) => {
           allVideos.push(...r.videos);
           platformStatuses.push(r.status);
         })
@@ -2318,7 +2499,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
         buildCookieSearchStatus(
           'douyin',
           'Douyin',
-          `https://www.douyin.com/search/${encodeURIComponent(trimmedQ)}?type=video`,
+          `https://www.douyin.com/search/${encodeURIComponent(cnQuery)}?type=video`,
           'douyin.com',
           opts.extraCookies
         )
@@ -2327,7 +2508,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
 
     if (want('tiktok')) {
       tasks.push(
-        searchTikTokVideos(trimmedQ, opts.extraCookies).then((r) => {
+        searchTikTokVideos(globalQuery, opts.extraCookies).then((r) => {
           allVideos.push(...r.videos);
           platformStatuses.push(r.status);
         })
@@ -2339,7 +2520,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
         buildCookieSearchStatus(
           'xiaohongshu',
           'Xiaohongshu',
-          `https://www.xiaohongshu.com/search_result?keyword=${encodeURIComponent(trimmedQ)}`,
+          `https://www.xiaohongshu.com/search_result?keyword=${encodeURIComponent(cnQuery)}`,
           'xiaohongshu.com',
           opts.extraCookies
         )
@@ -2351,7 +2532,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
         buildCookieSearchStatus(
           'weibo',
           'Weibo',
-          `https://s.weibo.com/weibo?q=${encodeURIComponent(trimmedQ)}`,
+          `https://s.weibo.com/weibo?q=${encodeURIComponent(cnQuery)}`,
           'weibo.com',
           opts.extraCookies
         )
@@ -2363,7 +2544,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
         buildCookieSearchStatus(
           'xigua',
           'Xigua',
-          `https://www.ixigua.com/search/${encodeURIComponent(trimmedQ)}`,
+          `https://www.ixigua.com/search/${encodeURIComponent(cnQuery)}`,
           'ixigua.com',
           opts.extraCookies
         )
@@ -2374,6 +2555,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
 
     baseData = {
       query: trimmedQ,
+      ...(trimmedZhQ && trimmedZhQ !== trimmedQ ? { translatedQuery: trimmedZhQ } : {}),
       videos: allVideos,
       platformStatuses,
       updatedAt: Date.now(),
@@ -2419,6 +2601,7 @@ export async function searchVideosAcrossPlatforms(opts: SearchQueryOptions): Pro
 
   return {
     query: baseData.query,
+    ...(baseData.translatedQuery ? { translatedQuery: baseData.translatedQuery } : {}),
     videos: filtered,
     platformStatuses: baseData.platformStatuses,
     updatedAt: baseData.updatedAt,

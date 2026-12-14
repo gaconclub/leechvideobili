@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.76",
+    "date": "14/12/2026",
+    "title": "feat(search): add automated query translation to Chinese and update flow extension config",
+    "changes": [
+      "feat(search): add automated query translation to Chinese and update flow extension config"
+    ]
+  },
+  {
     "version": "1.0.75",
     "date": "12/12/2026",
     "title": "feat(navigation): add Video to Video tab and MotionTransferPanel",
