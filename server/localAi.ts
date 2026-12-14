@@ -6,6 +6,7 @@ import type {
   BatchDubLanguage,
   BatchLocalizationConfig,
   LocalAiStatusInfo,
+  LocalOcrSpeed,
   LocalWhisperModel,
 } from '../src/types/bilibili';
 import type {
@@ -652,6 +653,59 @@ function parseTimedBoxesFromOcr(raw: any): TimedSubtitleWindow[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+export interface OcrTimeRange {
+  startSec: number;
+  endSec: number;
+}
+
+function normalizeOcrTimeRanges(ranges: OcrTimeRange[] | undefined, durationSec: number): OcrTimeRange[] {
+  if (!Array.isArray(ranges) || ranges.length === 0) return [];
+  const maxDur = durationSec > 0 ? durationSec : 36000;
+  const cleaned = ranges
+    .map((r) => ({
+      startSec: Math.max(0, Math.min(maxDur, Number(r.startSec) || 0)),
+      endSec: Math.max(0, Math.min(maxDur, Number(r.endSec) || 0)),
+    }))
+    .filter((r) => r.endSec - r.startSec >= 0.8)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  const merged: OcrTimeRange[] = [];
+  for (const r of cleaned) {
+    const prev = merged[merged.length - 1];
+    if (prev && r.startSec <= prev.endSec + 1.4) {
+      prev.endSec = Math.max(prev.endSec, r.endSec);
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
+function computeUncoveredSpeechGapRanges(audioCues: RawTimedCue[], durationSec: number): OcrTimeRange[] {
+  if (audioCues.length === 0 || durationSec <= 0) return [];
+  const sorted = [...audioCues].sort((a, b) => a.startSec - b.startSec);
+  const gaps: OcrTimeRange[] = [];
+
+  if (sorted[0].startSec >= 3.5) {
+    gaps.push({ startSec: 0, endSec: Math.min(durationSec, sorted[0].startSec + 0.35) });
+  }
+  for (let i = 1; i < sorted.length; i += 1) {
+    const prevEnd = sorted[i - 1].endSec;
+    const nextStart = sorted[i].startSec;
+    if (nextStart - prevEnd >= 2.8) {
+      gaps.push({
+        startSec: Math.max(0, prevEnd - 0.3),
+        endSec: Math.min(durationSec, nextStart + 0.3),
+      });
+    }
+  }
+  const tailEnd = sorted[sorted.length - 1].endSec;
+  if (durationSec - tailEnd >= 3.5) {
+    gaps.push({ startSec: Math.max(0, tailEnd - 0.3), endSec: durationSec });
+  }
+  return normalizeOcrTimeRanges(gaps, durationSec);
+}
+
 export async function extractHardsubWithLocalOcr(params: {
   videoPath: string;
   durationSec: number;
@@ -659,6 +713,8 @@ export async function extractHardsubWithLocalOcr(params: {
   yOffsetPercent?: number;
   heightPercent?: number;
   fps?: number;
+  speedMode?: LocalOcrSpeed;
+  timeRanges?: OcrTimeRange[];
   signal?: AbortSignal;
 }): Promise<{ segments: RawTimedCue[]; detectedBox: DetectedSubtitleBox | null }> {
   throwIfAborted(params.signal);
@@ -671,32 +727,92 @@ export async function extractHardsubWithLocalOcr(params: {
   fs.mkdirSync(framesDir, { recursive: true });
   const outJson = path.join(params.workDir, 'local_rapidocr.json');
 
+  const isFast = params.speedMode !== 'balanced';
   const yOffsetPct = Math.max(40, Math.min(85, params.yOffsetPercent ?? 62));
   const hRatioPct = Math.max(12, Math.min(100 - yOffsetPct, params.heightPercent ?? (100 - yOffsetPct)));
-  const fps = Math.max(0.5, Math.min(2.5, params.fps ?? (params.durationSec > 240 ? 0.8 : 1.0)));
+  const defaultFps = isFast
+    ? params.durationSec > 180
+      ? 0.55
+      : params.durationSec > 60
+        ? 0.65
+        : 0.75
+    : params.durationSec > 240
+      ? 0.8
+      : 1.0;
+  const fps = Math.max(0.45, Math.min(2.5, params.fps ?? defaultFps));
+  const maxWidth = isFast ? 540 : 640;
+  const maxSkips = isFast ? 4 : 2;
+  const cpuThreads = Math.max(2, Math.min(6, Math.floor((os.cpus()?.length || 4) / 2)));
 
   try {
     const yFactor = (yOffsetPct / 100).toFixed(3);
     const hFactor = (hRatioPct / 100).toFixed(3);
+    const vfExpr = `fps=${fps},crop=iw:ih*${hFactor}:0:ih*${yFactor},scale='min(${maxWidth},iw)':-2`;
 
     const ocrFrameTimeoutMs = Math.max(
       600_000,
       Math.min(3_600_000, Math.round(params.durationSec * 4_000) + 120_000)
     );
-    await spawnAsync(
-      'ffmpeg',
-      [
-        '-y',
-        '-i',
-        params.videoPath,
-        '-vf',
-        `fps=${fps},crop=iw:ih*${hFactor}:0:ih*${yFactor},scale='min(640,iw)':-2`,
-        '-q:v',
-        '6',
-        path.join(framesDir, 'frame_%05d.jpg'),
-      ],
-      { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 180_000, signal: params.signal }
-    );
+
+    const normalizedRanges = normalizeOcrTimeRanges(params.timeRanges, params.durationSec);
+    if (normalizedRanges.length > 0) {
+      const manifestEntries: { file: string; ts: number }[] = [];
+      for (let gIdx = 0; gIdx < normalizedRanges.length; gIdx += 1) {
+        const range = normalizedRanges[gIdx];
+        const segLen = Math.max(0.6, range.endSec - range.startSec);
+        const prefix = `gap_${String(gIdx + 1).padStart(3, '0')}_`;
+        await spawnAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-ss',
+            range.startSec.toFixed(2),
+            '-t',
+            segLen.toFixed(2),
+            '-i',
+            params.videoPath,
+            '-vf',
+            vfExpr,
+            '-q:v',
+            '6',
+            path.join(framesDir, `${prefix}%05d.jpg`),
+          ],
+          { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 120_000, signal: params.signal }
+        );
+        const gapFiles = (await fs.promises.readdir(framesDir))
+          .filter((f) => f.startsWith(prefix) && f.endsWith('.jpg'))
+          .sort();
+        gapFiles.forEach((f, frameIdx) => {
+          manifestEntries.push({
+            file: path.join(framesDir, f),
+            ts: Number((range.startSec + frameIdx / fps).toFixed(2)),
+          });
+        });
+      }
+      if (manifestEntries.length === 0) {
+        return { segments: [], detectedBox: null };
+      }
+      await fs.promises.writeFile(
+        path.join(framesDir, 'frames_manifest.json'),
+        JSON.stringify(manifestEntries),
+        'utf8'
+      );
+    } else {
+      await spawnAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          params.videoPath,
+          '-vf',
+          vfExpr,
+          '-q:v',
+          '6',
+          path.join(framesDir, 'frame_%05d.jpg'),
+        ],
+        { hardTimeoutMs: ocrFrameTimeoutMs, inactivityTimeoutMs: 180_000, signal: params.signal }
+      );
+    }
 
     const ocrScriptTimeoutMs = Math.max(
       600_000,
@@ -717,6 +833,10 @@ export async function extractHardsubWithLocalOcr(params: {
         String(yOffsetPct),
         '--h-ratio-pct',
         String(hRatioPct),
+        '--cpu-threads',
+        String(cpuThreads),
+        '--max-skips',
+        String(maxSkips),
         '--out',
         outJson,
       ],
@@ -779,6 +899,7 @@ export async function detectSubtitleBoxOffline(params: {
   workDir: string;
   fallbackTopPercent: number;
   fallbackHeightPercent: number;
+  speedMode?: LocalOcrSpeed;
 }): Promise<DetectedSubtitleBox> {
   const compactH = Math.max(4, Math.min(12, params.fallbackHeightPercent || 7));
   const fallback: DetectedSubtitleBox = {
@@ -815,7 +936,7 @@ export async function detectSubtitleBoxOffline(params: {
           '-frames:v',
           '1',
           '-vf',
-          `crop=iw:ih*0.54:0:ih*0.46,scale='min(800,iw)':-2`,
+          `crop=iw:ih*0.54:0:ih*0.46,scale='min(640,iw)':-2`,
           '-q:v',
           '5',
           path.join(probeDir, `frame_${String(i + 1).padStart(4, '0')}.jpg`),
@@ -870,7 +991,7 @@ export async function detectSubtitleBoxOffline(params: {
           workDir: params.workDir,
           yOffsetPercent: bandTop,
           heightPercent: bandHeight,
-          fps: params.durationSec > 240 ? 0.8 : 1.0,
+          speedMode: params.speedMode || 'fast',
         }).catch(() => ({ segments: [], detectedBox: null }));
         if (timedRes.detectedBox?.hasHardsub && timedRes.detectedBox.timedBoxes?.length) {
           return timedRes.detectedBox;
@@ -2374,18 +2495,41 @@ async function extractLocalAudioAndOcrCues(params: {
   if (shouldRunOcr) {
     const pyInfo = await resolveLocalAiPython(false);
     if (pyInfo.rapidOcrInstalled) {
-      onProgress?.(87, 'RapidOCR (ONNX) đang quét bù chữ cứng trên màn hình để chống sót đoạn...');
-      onStageProgress?.('asr_ocr', 75, 'RapidOCR đang quét phụ đề gốc');
+      const needFullBoxesForSubRemoval = config.removeChineseSub && config.subRemoveMode !== 'none';
+      const uncoveredGaps =
+        config.localOcrMode === 'auto_fallback' &&
+        audioCues.length > 0 &&
+        totalSpeechChars >= 30 &&
+        !needFullBoxesForSubRemoval
+          ? computeUncoveredSpeechGapRanges(audioCues, durationSec)
+          : [];
+      const gapTotalSec = uncoveredGaps.reduce((sum, g) => sum + (g.endSec - g.startSec), 0);
+      const useTargetedGapRanges =
+        uncoveredGaps.length > 0 && durationSec > 0 && gapTotalSec < durationSec * 0.65;
+
+      onProgress?.(
+        87,
+        useTargetedGapRanges
+          ? `RapidOCR (ONNX) đang quét bù ${uncoveredGaps.length} khoảng thiếu thoại (${Math.round(gapTotalSec)}s/${Math.round(durationSec)}s)...`
+          : 'RapidOCR (ONNX) đang quét nhanh chữ cứng trên màn hình...'
+      );
+      onStageProgress?.(
+        'asr_ocr',
+        75,
+        useTargetedGapRanges ? `RapidOCR quét bù ${Math.round(gapTotalSec)}s` : 'RapidOCR đang quét phụ đề gốc'
+      );
       const ocrRes = await extractHardsubWithLocalOcr({
         videoPath: inputVideoPath,
         durationSec,
         workDir,
         yOffsetPercent: Math.max(45, config.subBandTopPercent - 12),
         heightPercent: Math.min(55, 100 - Math.max(45, config.subBandTopPercent - 12)),
+        speedMode: config.localOcrSpeed || 'fast',
+        ...(useTargetedGapRanges ? { timeRanges: uncoveredGaps } : {}),
         signal,
       });
       ocrCues = ocrRes.segments;
-      ocrDetectedBox = ocrRes.detectedBox;
+      ocrDetectedBox = useTargetedGapRanges ? null : ocrRes.detectedBox;
     }
   }
 

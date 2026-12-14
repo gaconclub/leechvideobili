@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.77",
+    "date": "14/12/2026",
+    "title": "feat(ocr): add local OCR speed configuration and optimize frame loading",
+    "changes": [
+      "feat(ocr): add local OCR speed configuration and optimize frame loading"
+    ]
+  },
+  {
     "version": "1.0.76",
     "date": "14/12/2026",
     "title": "feat(search): add automated query translation to Chinese and update flow extension config",

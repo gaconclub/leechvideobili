@@ -41,6 +41,7 @@ import type {
   BatchVoiceEngine,
   GeminiTtsVoiceId,
   LocalOcrMode,
+  LocalOcrSpeed,
   LocalWhisperModel,
 } from '../src/types/bilibili';
 
@@ -241,6 +242,11 @@ export function normalizeBatchLocalizationConfig(
     ? (raw!.localOcrMode as LocalOcrMode)
     : 'auto_fallback';
 
+  const validOcrSpeeds: LocalOcrSpeed[] = ['fast', 'balanced'];
+  const localOcrSpeed: LocalOcrSpeed = validOcrSpeeds.includes(raw?.localOcrSpeed as LocalOcrSpeed)
+    ? (raw!.localOcrSpeed as LocalOcrSpeed)
+    : 'fast';
+
   const rawNumCtx = Number(raw?.localNumCtx);
   const localNumCtx = Number.isFinite(rawNumCtx)
     ? Math.max(1024, Math.min(8192, Math.round(rawNumCtx)))
@@ -253,6 +259,7 @@ export function normalizeBatchLocalizationConfig(
     localOllamaModel: String(raw?.localOllamaModel || 'qwen2.5:3b').trim().slice(0, 80) || 'qwen2.5:3b',
     localWhisperModel,
     localOcrMode,
+    localOcrSpeed,
     localNumCtx,
     removeChineseSub: raw?.removeChineseSub !== undefined ? Boolean(raw.removeChineseSub) : true,
     subRemoveMode,
@@ -2094,6 +2101,7 @@ export async function applyBatchLocalizationToVideo(params: {
         workDir,
         fallbackTopPercent: config.subBandTopPercent,
         fallbackHeightPercent: compactFallbackH,
+        speedMode: config.localOcrSpeed || 'fast',
       });
     } else {
       onProgress?.(89, 'AI đang đo vùng chữ sub trên từng video...');

@@ -8,6 +8,7 @@ Designed for 16GB RAM CPU machines (e.g., Ryzen 5 5500GT):
 
 import argparse
 import glob
+import inspect
 import json
 import os
 import re
@@ -277,29 +278,67 @@ def get_image_size(img_path: str) -> tuple[int, int]:
     return 0, 0
 
 
-def _load_gray_frame_and_thumb(fpath: str):
-    """Load full grayscale image once plus compact 240x80 thumbnail for fast diff checks."""
+def _load_frame_bgr_gray_thumb(fpath: str, thumb_band: tuple[int, int] | None = None):
+    """Load BGR + grayscale image once (Unicode-safe) plus compact 192x48 thumbnail for fast diff checks."""
     try:
         import cv2
-        img = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
-        if img is not None and img.size > 0:
-            thumb = cv2.resize(img, (240, 80), interpolation=cv2.INTER_AREA)
-            h, w = img.shape[:2]
-            return img, thumb, int(w), int(h)
+        import numpy as np
+
+        data = np.fromfile(fpath, dtype=np.uint8)
+        bgr = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size > 0 else cv2.imread(fpath)
+        if bgr is not None and bgr.size > 0:
+            h, w = bgr.shape[:2]
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            if thumb_band is not None:
+                by1, by2 = thumb_band
+                roi = gray[max(0, by1) : min(h, by2), :]
+                src_for_thumb = roi if roi.size > 0 else gray
+            else:
+                src_for_thumb = gray
+            thumb = cv2.resize(src_for_thumb, (192, 48), interpolation=cv2.INTER_AREA)
+            return bgr, gray, thumb, int(w), int(h)
     except Exception:
         pass
     try:
         import numpy as np
         from PIL import Image
+
         with Image.open(fpath) as im:
-            g = im.convert("L")
-            arr = np.asarray(g, dtype=np.uint8)
-            thumb = np.asarray(g.resize((240, 80)), dtype=np.uint8)
-            h, w = arr.shape[:2]
-            return arr, thumb, int(w), int(h)
+            rgb = im.convert("RGB")
+            arr_rgb = np.asarray(rgb, dtype=np.uint8)
+            bgr = arr_rgb[:, :, ::-1].copy()
+            gray = np.asarray(rgb.convert("L"), dtype=np.uint8)
+            h, w = gray.shape[:2]
+            if thumb_band is not None:
+                by1, by2 = thumb_band
+                roi = gray[max(0, by1) : min(h, by2), :]
+                src_for_thumb = roi if roi.size > 0 else gray
+            else:
+                src_for_thumb = gray
+            thumb_pil = Image.fromarray(src_for_thumb).resize((192, 48))
+            thumb = np.asarray(thumb_pil, dtype=np.uint8)
+            return bgr, gray, thumb, int(w), int(h)
     except Exception:
         pass
-    return None, None, 0, 0
+    return None, None, None, 0, 0
+
+
+def _compute_strip_thumb(gray_img, thumb_band: tuple[int, int] | None = None):
+    if gray_img is None:
+        return None
+    try:
+        import cv2
+
+        h = gray_img.shape[0]
+        if thumb_band is not None:
+            by1, by2 = thumb_band
+            roi = gray_img[max(0, by1) : min(h, by2), :]
+            src = roi if roi.size > 0 else gray_img
+        else:
+            src = gray_img
+        return cv2.resize(src, (192, 48), interpolation=cv2.INTER_AREA)
+    except Exception:
+        return None
 
 
 def _tighten_box_with_ink(gray_img, x1_px: float, y1_px: float, x2_px: float, y2_px: float) -> tuple[float, float, float, float]:
@@ -373,21 +412,71 @@ def _tighten_box_with_ink(gray_img, x1_px: float, y1_px: float, x2_px: float, y2
 
 
 def _is_frame_visually_unchanged(prev_thumb, cur_thumb) -> bool:
-    if prev_thumb is None or cur_thumb is None:
+    if prev_thumb is None or cur_thumb is None or prev_thumb.shape != cur_thumb.shape:
         return False
     try:
         import numpy as np
         diff = np.abs(cur_thumb.astype(np.int16) - prev_thumb.astype(np.int16))
-        # High-contrast subtitle glyph flips change >0.15% of pixels; keep strict so short subtitles vanishing aren't skipped
+        # High-contrast subtitle glyph flips change >0.25% of strip pixels; keep tight enough to detect cue changes
         changed_ratio = float(np.mean(diff >= 20))
         mean_diff = float(np.mean(diff))
-        return changed_ratio < 0.0014 and mean_diff < 1.2
+        return changed_ratio < 0.0020 and mean_diff < 1.35
     except Exception:
         return False
 
 
-def _run_ocr_frame(engine, fpath: str) -> list[tuple]:
-    raw = engine(fpath)
+def _create_rapidocr_engine(ocr_cls, cpu_threads: int):
+    """Instantiate RapidOCR with angle classifier disabled and CPU thread cap when supported."""
+    safe_threads = max(2, min(8, cpu_threads or max(2, (os.cpu_count() or 4) // 2)))
+    os.environ.setdefault("OMP_NUM_THREADS", str(safe_threads))
+    os.environ.setdefault("ORT_NUM_THREADS", str(safe_threads))
+    try:
+        sig = inspect.signature(ocr_cls.__init__)
+        params = sig.parameters
+        if "params" in params:
+            try:
+                return ocr_cls(params={
+                    "Global.use_cls": False,
+                    "Global.max_side_len": 640,
+                    "Global.min_side_len": 24,
+                    "EngineConfig.onnxruntime.intra_op_num_threads": safe_threads,
+                    "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+                })
+            except Exception:
+                pass
+        kwargs = {}
+        if "use_angle_cls" in params:
+            kwargs["use_angle_cls"] = False
+        if "use_cls" in params:
+            kwargs["use_cls"] = False
+        if "intra_op_num_threads" in params:
+            kwargs["intra_op_num_threads"] = safe_threads
+        if "inter_op_num_threads" in params:
+            kwargs["inter_op_num_threads"] = 1
+        if kwargs:
+            try:
+                return ocr_cls(**kwargs)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return ocr_cls()
+
+
+_ENGINE_SUPPORTS_CALL_FLAGS = True
+
+
+def _run_ocr_frame(engine, img_or_path) -> list[tuple]:
+    global _ENGINE_SUPPORTS_CALL_FLAGS
+    if _ENGINE_SUPPORTS_CALL_FLAGS:
+        try:
+            raw = engine(img_or_path, use_det=True, use_cls=False, use_rec=True)
+        except TypeError:
+            _ENGINE_SUPPORTS_CALL_FLAGS = False
+            raw = engine(img_or_path)
+    else:
+        raw = engine(img_or_path)
+
     items: list[tuple] = []
 
     # Legacy rapidocr_onnxruntime returns (result_list, elapse)
@@ -433,6 +522,53 @@ def _rects_nearly_equal(rects_a: list[dict], rects_b: list[dict], tol: float = 1
     return True
 
 
+def _probe_subtitle_band_px(engine, frame_entries: list[tuple[str, float]], h_ratio_pct: float) -> tuple[int, int] | None:
+    """Quick 8-frame probe to lock vertical subtitle strip in pixels before scanning a tall crop."""
+    if len(frame_entries) < 14 or h_ratio_pct < 24.0:
+        return None
+    step = max(1, len(frame_entries) // 8)
+    sample_entries = [frame_entries[i] for i in range(0, len(frame_entries), step)][:8]
+
+    ys_list: list[tuple[float, float]] = []
+    img_h = 0
+    for fpath, _ in sample_entries:
+        bgr, _, _, _, fh = _load_frame_bgr_gray_thumb(fpath)
+        if fh > 0:
+            img_h = fh
+        ocr_items = _run_ocr_frame(engine, bgr if bgr is not None else fpath)
+        for pts, txt, score in ocr_items:
+            if score < 0.50 or not txt or not pts:
+                continue
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", txt))
+            if not has_cjk and len(normalize_for_compare(txt)) < 2:
+                continue
+            try:
+                ys = [float(p[1]) for p in pts]
+                ys_list.append((min(ys), max(ys)))
+            except Exception:
+                pass
+
+    if img_h <= 20 or len(ys_list) < 2:
+        return None
+
+    mids = sorted((y1 + y2) * 0.5 for y1, y2 in ys_list)
+    med_mid = mids[len(mids) // 2]
+    tol = max(24.0, img_h * 0.14)
+    clustered = [(y1, y2) for y1, y2 in ys_list if abs(((y1 + y2) * 0.5) - med_mid) <= tol]
+    if len(clustered) < 2:
+        return None
+
+    y1_min = min(y1 for y1, _ in clustered)
+    y2_max = max(y2 for _, y2 in clustered)
+    pad = max(18, int(round(img_h * 0.08)))
+    by1 = max(0, int(y1_min) - pad)
+    by2 = min(img_h, int(y2_max) + pad)
+    # Only lock band if it cuts at least 35% of the height
+    if (by2 - by1) >= 24 and (by2 - by1) < img_h * 0.65:
+        return (by1, by2)
+    return None
+
+
 def task_ocr(
     frames_dir: str,
     fps: float,
@@ -440,6 +576,8 @@ def task_ocr(
     h_ratio_pct: float,
     out_path: str | None,
     probe_only: bool = False,
+    cpu_threads: int = 0,
+    max_skips: int = 4,
 ) -> None:
     if not os.path.isdir(frames_dir):
         emit_json({"ok": False, "error": f"Frames dir not found: {frames_dir}"}, out_path)
@@ -450,13 +588,34 @@ def task_ocr(
         emit_json({"ok": False, "error": "Neither rapidocr nor rapidocr_onnxruntime is installed"}, out_path)
         sys.exit(1)
 
-    engine = ocr_cls()
-    frame_paths = sorted(glob.glob(os.path.join(frames_dir, "*.jpg")))
-    if not frame_paths:
-        frame_paths = sorted(glob.glob(os.path.join(frames_dir, "*.png")))
-
+    engine = _create_rapidocr_engine(ocr_cls, cpu_threads)
     safe_fps = max(0.2, float(fps or 1.0))
     frame_step = 1.0 / safe_fps
+
+    # Load explicit timestamp manifest when scanning targeted silent gaps, else sequential folder scan
+    frame_entries: list[tuple[str, float]] = []
+    manifest_path = os.path.join(frames_dir, "frames_manifest.json")
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                m_data = json.load(mf)
+            if isinstance(m_data, list):
+                for item in m_data:
+                    fp = str(item.get("file") or "")
+                    if fp and os.path.isfile(fp):
+                        frame_entries.append((fp, float(item.get("ts") or 0.0)))
+        except Exception:
+            frame_entries = []
+
+    if not frame_entries:
+        frame_paths = sorted(glob.glob(os.path.join(frames_dir, "*.jpg")))
+        if not frame_paths:
+            frame_paths = sorted(glob.glob(os.path.join(frames_dir, "*.png")))
+        frame_entries = [(fp, round(i * frame_step, 2)) for i, fp in enumerate(frame_paths)]
+
+    locked_band: tuple[int, int] | None = (
+        None if probe_only else _probe_subtitle_band_px(engine, frame_entries, h_ratio_pct)
+    )
 
     # Collect individual ink-tightened OCR boxes + per-frame timing records
     candidate_boxes: list[dict] = []
@@ -465,26 +624,34 @@ def task_ocr(
     raw_cues: list[dict] = []
     cached_w, cached_h = 0, 0
     prev_thumb = None
+    prev_ts: float | None = None
     prev_had_text = False
     consecutive_skips = 0
+    safe_max_skips = max(1, min(6, int(max_skips or 4)))
 
-    for idx, fpath in enumerate(frame_paths):
-        cur_gray, cur_thumb, fw, fh = _load_gray_frame_and_thumb(fpath)
+    for fpath, ts in frame_entries:
+        cur_bgr, cur_gray, cur_thumb, fw, fh = _load_frame_bgr_gray_thumb(fpath, thumb_band=locked_band)
         if cached_w <= 0 or cached_h <= 0:
             if fw > 0 and fh > 0:
                 cached_w, cached_h = fw, fh
             else:
                 cached_w, cached_h = get_image_size(fpath)
 
-        ts = round(idx * frame_step, 2)
-        # Skip heavy ONNX OCR only when consecutive frames are virtually identical (at most 2 frames)
+        is_gap_jump = prev_ts is not None and (ts - prev_ts) > (frame_step * 1.65)
+        if is_gap_jump:
+            consecutive_skips = 0
+            prev_thumb = None
+
+        # Skip heavy ONNX OCR when consecutive subtitle strip pixels are virtually identical
         if (
             not probe_only
+            and not is_gap_jump
             and prev_thumb is not None
-            and consecutive_skips < 2
+            and consecutive_skips < safe_max_skips
             and _is_frame_visually_unchanged(prev_thumb, cur_thumb)
         ):
             consecutive_skips += 1
+            prev_ts = ts
             if prev_had_text:
                 if raw_cues:
                     raw_cues[-1]["endSec"] = round(ts + frame_step * 0.65, 2)
@@ -494,8 +661,23 @@ def task_ocr(
 
         consecutive_skips = 0
         prev_thumb = cur_thumb
+        prev_ts = ts
 
-        ocr_items = _run_ocr_frame(engine, fpath)
+        band_y_offset = 0
+        if locked_band is not None and cur_bgr is not None and cur_gray is not None:
+            by1, by2 = locked_band
+            if by2 > by1 and by2 <= cur_bgr.shape[0]:
+                ocr_input = cur_bgr[by1:by2, :]
+                ink_gray = cur_gray[by1:by2, :]
+                band_y_offset = by1
+            else:
+                ocr_input = cur_bgr
+                ink_gray = cur_gray
+        else:
+            ocr_input = cur_bgr if cur_bgr is not None else fpath
+            ink_gray = cur_gray
+
+        ocr_items = _run_ocr_frame(engine, ocr_input)
         if not ocr_items:
             prev_had_text = False
             continue
@@ -516,12 +698,14 @@ def task_ocr(
                     xs = [float(p[0]) for p in pts]
                     ys = [float(p[1]) for p in pts]
                     raw_x1, raw_y1, raw_x2, raw_y2 = min(xs), min(ys), max(xs), max(ys)
-                    tx1, ty1, tx2, ty2 = _tighten_box_with_ink(cur_gray, raw_x1, raw_y1, raw_x2, raw_y2)
+                    tx1, ty1, tx2, ty2 = _tighten_box_with_ink(ink_gray, raw_x1, raw_y1, raw_x2, raw_y2)
+                    ty1_full = ty1 + band_y_offset
+                    ty2_full = ty2 + band_y_offset
 
                     bx1 = max(0.0, min(100.0, (tx1 / cached_w) * 100.0))
                     bx2 = max(0.0, min(100.0, (tx2 / cached_w) * 100.0))
-                    by1_crop = max(0.0, min(100.0, (ty1 / cached_h) * 100.0))
-                    by2_crop = max(0.0, min(100.0, (ty2 / cached_h) * 100.0))
+                    by1_crop = max(0.0, min(100.0, (ty1_full / cached_h) * 100.0))
+                    by2_crop = max(0.0, min(100.0, (ty2_full / cached_h) * 100.0))
                     by1_full = y_offset_pct + (by1_crop / 100.0) * h_ratio_pct
                     by2_full = y_offset_pct + (by2_crop / 100.0) * h_ratio_pct
                     cx = (bx1 + bx2) * 0.5
@@ -686,7 +870,7 @@ def task_ocr(
 
     emit_json({
         "ok": True,
-        "framesScanned": len(frame_paths),
+        "framesScanned": len(frame_entries),
         "segments": raw_cues,
         "detectedBox": detected_box,
     }, out_path)
@@ -825,6 +1009,7 @@ def main() -> None:
     parser.add_argument("--y-offset-pct", type=float, default=65.0)
     parser.add_argument("--h-ratio-pct", type=float, default=35.0)
     parser.add_argument("--probe-only", action="store_true")
+    parser.add_argument("--max-skips", type=int, default=4)
     parser.add_argument("--out", default="")
     args = parser.parse_args()
 
@@ -842,6 +1027,8 @@ def main() -> None:
                 args.h_ratio_pct,
                 out_path,
                 probe_only=bool(args.probe_only),
+                cpu_threads=args.cpu_threads,
+                max_skips=args.max_skips,
             )
         elif args.task == "motion":
             task_motion(args.frames_dir, args.fps, out_path)
