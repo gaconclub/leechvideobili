@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.77",
+    "version": "1.0.78",
     "date": "14/12/2026",
-    "title": "feat(ocr): add local OCR speed configuration and optimize frame loading",
+    "title": "feat(ui): optimize main workspace layout and config panel",
     "changes": [
-      "feat(ocr): add local OCR speed configuration and optimize frame loading"
+      "feat(ui): optimize main workspace layout and config panel"
     ]
   },
   {

@@ -170,6 +170,7 @@ export interface BatchLocalizationEditorProps {
   config: BatchLocalizationConfig;
   active?: boolean;
   liveSync?: boolean;
+  wideLayout?: boolean;
   onChange: (config: BatchLocalizationConfig) => void;
   onClose?: () => void;
 }
@@ -204,6 +205,7 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
   config,
   active = true,
   liveSync = false,
+  wideLayout = false,
   onChange,
   onClose,
 }) => {
@@ -672,29 +674,8 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
     Math.min(18, Math.round(draft.subtitleFontSizePercent * 2.15))
   );
 
-  const bodyContent = (
+  const section1And2 = (
     <>
-
-        {/* Master Enable Toggle */}
-        <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 px-4 py-3">
-          <div>
-            <div className="text-xs font-bold text-slate-900 dark:text-white">
-              Kích hoạt xử lý Việt hóa / Đa ngôn ngữ khi tải hàng loạt
-            </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              Áp dụng cho mọi video định dạng MP4 / MKV / WEBM sau khi tải xong từ hàng đợi.
-            </p>
-          </div>
-          <label className="ios-switch shrink-0">
-            <input
-              type="checkbox"
-              checked={draft.enabled}
-              onChange={(e) => updateDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
-            />
-            <span className="ios-slider" />
-          </label>
-        </div>
-
         {/* Section 1: Aspect Ratio + Chinese Hardsub Removal + Live Preview */}
         <div className="rounded-xl bg-slate-50/70 dark:bg-[#0c1021]/70 border border-slate-200 dark:border-slate-400/20 p-4 space-y-4">
           {/* Output Aspect Ratio */}
@@ -770,9 +751,9 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
               </label>
             </div>
 
-            <div className={`grid grid-cols-1 ${liveSync ? 'xl:grid-cols-12' : 'md:grid-cols-12'} gap-4 items-start`}>
+            <div className={`grid grid-cols-1 ${wideLayout || !liveSync ? 'md:grid-cols-12' : 'xl:grid-cols-12'} gap-4 items-start`}>
               {/* Controls */}
-              <div className={`${liveSync ? 'xl:col-span-7' : 'md:col-span-7'} space-y-3`}>
+              <div className={`${wideLayout || !liveSync ? 'md:col-span-7' : 'xl:col-span-7'} space-y-3`}>
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
                     Phương pháp xóa sub Trung
@@ -833,7 +814,7 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
               </div>
 
               {/* Live Frame + Subtitle Preview */}
-              <div className={`${liveSync ? 'xl:col-span-5' : 'md:col-span-5'} space-y-2`}>
+              <div className={`${wideLayout || !liveSync ? 'md:col-span-5' : 'xl:col-span-5'} space-y-2`}>
                 <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
                   <span>Xem trước khung hình &amp; phụ đề</span>
                   <span className="font-mono font-semibold text-amber-600 dark:text-amber-300">
@@ -1387,7 +1368,11 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
             {TRANSLATION_STYLES.find((s) => s.value === draft.translationStyle)?.hint} — tự động căn độ dài câu dịch khớp thời lượng gốc để lồng tiếng không bị dồn chữ.
           </p>
         </div>
+    </>
+  );
 
+  const section3And4 = (
+    <>
         {/* Section 3: Voice Dubbing & BGM Mix */}
         <div className="rounded-xl bg-slate-50/70 dark:bg-[#0c1021]/70 border border-slate-200 dark:border-slate-400/20 p-4 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1795,9 +1780,45 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
             </div>
           </div>
         </div>
+    </>
+  );
 
-        {/* Footer */}
-        {liveSync ? (
+  const bodyContent = (
+    <>
+      {/* Master Enable Toggle */}
+      <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 px-4 py-3">
+        <div>
+          <div className="text-xs font-bold text-slate-900 dark:text-white">
+            Kích hoạt xử lý Việt hóa / Đa ngôn ngữ khi tải hàng loạt
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+            Áp dụng cho mọi video định dạng MP4 / MKV / WEBM sau khi tải xong từ hàng đợi.
+          </p>
+        </div>
+        <label className="ios-switch shrink-0">
+          <input
+            type="checkbox"
+            checked={draft.enabled}
+            onChange={(e) => updateDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
+          />
+          <span className="ios-slider" />
+        </label>
+      </div>
+
+      {wideLayout ? (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          <div className="xl:col-span-6 space-y-4">{section1And2}</div>
+          <div className="xl:col-span-6 space-y-4">{section3And4}</div>
+        </div>
+      ) : (
+        <>
+          {section1And2}
+          {section3And4}
+        </>
+      )}
+
+      {/* Footer */}
+      {liveSync ? (
           <div className="flex items-center justify-between pt-2 border-t border-slate-200/80 dark:border-slate-400/20">
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
               Mọi thay đổi được tự động lưu và áp dụng ngay

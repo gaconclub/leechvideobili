@@ -40,8 +40,8 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
       id="input-panel"
       className="w-full h-full flex flex-col glass-card rounded-2xl p-4 sm:p-5 space-y-3.5"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1 max-w-2xl">
+      <div className="flex flex-wrap items-start justify-between gap-2.5">
+        <div className="space-y-1 min-w-0 flex-1">
           <h1 className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white">
             Tải video đa nền tảng hàng loạt
           </h1>
@@ -50,11 +50,11 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setRawText(SAMPLE_URLS)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-500/10 dark:bg-violet-500/15 hover:bg-violet-500/20 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-semibold transition whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-violet-500/10 dark:bg-violet-500/15 hover:bg-violet-500/20 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-semibold transition whitespace-nowrap cursor-pointer"
           >
             <ClipboardPaste className="w-3.5 h-3.5" />
             <span>Dán mẫu thử</span>
@@ -63,7 +63,7 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
             <button
               type="button"
               onClick={() => setRawText('')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-slate-500 hover:text-rose-600 dark:text-slate-300 dark:hover:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 border border-slate-200 dark:border-slate-400/20 transition whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium text-slate-500 hover:text-rose-600 dark:text-slate-300 dark:hover:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 border border-slate-200 dark:border-slate-400/20 transition whitespace-nowrap cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Xóa</span>
@@ -72,7 +72,7 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
         </div>
       </div>
 
-      <form onSubmit={handleSubmit} className="flex-1 flex flex-col space-y-3.5">
+      <form onSubmit={handleSubmit} className="flex-1 flex flex-col space-y-3">
         <textarea
           rows={6}
           value={rawText}
@@ -81,10 +81,10 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
             if (inspectErrors.length > 0) onClearErrors();
           }}
           placeholder={`https://space.bilibili.com/vi/11997177/lists/4423430?type=season\nhttps://www.bilibili.com/video/BV1xx411c7mD\nhttps://www.youtube.com/watch?v=...\nhttps://www.facebook.com/reel/...\nhttps://www.tiktok.com/@user/video/...`}
-          className="w-full flex-1 min-h-[150px] rounded-xl bg-slate-50 dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-400/20 focus:border-cyan-500 dark:focus:border-cyan-400/70 focus:outline-none p-3.5 text-xs sm:text-sm font-mono text-slate-900 dark:text-cyan-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors resize-y"
+          className="w-full flex-1 min-h-[155px] rounded-xl bg-slate-50 dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-400/20 focus:border-cyan-500 dark:focus:border-cyan-400/70 focus:outline-none p-3.5 text-xs sm:text-sm font-mono text-slate-900 dark:text-cyan-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors resize-y"
         />
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-0.5">
           <p
             className={`text-[11px] font-mono tabular-nums ${
               detectedUrls.length > 0
@@ -94,13 +94,13 @@ export const BatchInputPanel: React.FC<BatchInputPanelProps> = ({
           >
             {detectedUrls.length > 0
               ? `${detectedUrls.length} liên kết hợp lệ được nhận diện`
-              : 'Hỗ trợ Facebook (Video, Reels, Watch, Trang), YouTube, Bilibili, TikTok, Douyin, Kuaishou, Xiaohongshu, Xigua...'}
+              : 'Hỗ trợ Facebook, YouTube, Bilibili, TikTok, Douyin, Kuaishou, Xiaohongshu, Xigua...'}
           </p>
 
           <button
             type="submit"
             disabled={detectedUrls.length === 0 || isInspecting}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:brightness-110 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-lg shadow-emerald-500/20 transition whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:brightness-110 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 font-bold text-xs sm:text-sm shadow-lg shadow-emerald-500/20 transition whitespace-nowrap shrink-0 cursor-pointer"
           >
             {isInspecting ? (
               <>
