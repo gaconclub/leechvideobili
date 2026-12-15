@@ -30,6 +30,8 @@ import { BatchLocalizationModal } from './components/BatchLocalizationModal';
 import { UpdateModal, UpdateStatusInfo } from './components/UpdateModal';
 import { StudioPanel } from './components/StudioPanel';
 import { MotionTransferPanel } from './components/studio/MotionTransferPanel';
+import { VideoCopywriterPanel } from './components/VideoCopywriterPanel';
+import { ChannelIntelligenceWorkspace } from './components/channel-intelligence/ChannelIntelligenceWorkspace';
 import { CommandCenterPanel } from './components/CommandCenterPanel';
 import { ProductionMonitorPanel } from './components/ProductionMonitorPanel';
 import { useCommandCenterLive } from './hooks/useCommandCenterLive';
@@ -77,6 +79,8 @@ export default function App() {
   const [mountedDiscovery, setMountedDiscovery] = useState(false);
   const [mountedStudio, setMountedStudio] = useState(false);
   const [mountedVideoToVideo, setMountedVideoToVideo] = useState(false);
+  const [mountedCopywriter, setMountedCopywriter] = useState(false);
+  const [mountedChannelIntelligence, setMountedChannelIntelligence] = useState(false);
   const [mountedCommandCenter, setMountedCommandCenter] = useState(false);
   const [mountedProductionMonitor, setMountedProductionMonitor] = useState(false);
   const [ccSubTabRequest, setCcSubTabRequest] = useState<{
@@ -1506,6 +1510,8 @@ export default function App() {
       if (tab === 'trending') setMountedDiscovery(true);
       if (tab === 'studio') setMountedStudio(true);
       if (tab === 'video_to_video') setMountedVideoToVideo(true);
+      if (tab === 'copywriter') setMountedCopywriter(true);
+      if (tab === 'channel_intelligence') setMountedChannelIntelligence(true);
       if (tab === 'command_center') setMountedCommandCenter(true);
       if (tab === 'production_monitor') setMountedProductionMonitor(true);
       if (tab === 'settings') fetchCapabilities();
@@ -1893,6 +1899,30 @@ export default function App() {
           {mountedVideoToVideo && (
             <div className={activeTab === 'video_to_video' ? 'block' : 'hidden'}>
               <MotionTransferPanel onOpenSettings={() => handleChangeTab('settings')} />
+            </div>
+          )}
+
+          {/* VIEW 3E: SÁNG TẠO TIÊU ĐỀ, MÔ TẢ & HASHTAG */}
+          {mountedCopywriter && (
+            <div className={activeTab === 'copywriter' ? 'block' : 'hidden'}>
+              <VideoCopywriterPanel
+                queueVideos={items}
+                onOpenSettings={() => handleChangeTab('settings')}
+              />
+            </div>
+          )}
+
+          {/* VIEW 3F: AI CHANNEL INTELLIGENCE (V1.0) */}
+          {mountedChannelIntelligence && (
+            <div className={activeTab === 'channel_intelligence' ? 'block' : 'hidden'}>
+              <ChannelIntelligenceWorkspace
+                onOpenGlobalSettings={() => handleChangeTab('settings')}
+                onOpenStudioWithIdea={(ideaPrompt) => {
+                  setMountedStudio(true);
+                  setStudioIncoming({ videos: [], query: ideaPrompt, nonce: Date.now() });
+                  setActiveTab('studio');
+                }}
+              />
             </div>
           )}
 

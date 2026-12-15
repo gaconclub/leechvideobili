@@ -160,6 +160,422 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CiProject": {
+      "title": "CiProject",
+      "description": "AI Channel Intelligence project storing multi-platform channel building goals and lifecycle status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "niche": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["planning", "active", "paused", "archived"] },
+        "targetMarket": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "primaryLanguage": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "platforms": { "type": "array", "description": "Up to 5 platform identifiers (youtube, tiktok, facebook)." },
+        "monthlyBudgetUsd": { "type": "number" },
+        "goals": { "type": "string", "maxLength": 1500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "description",
+        "niche",
+        "status",
+        "targetMarket",
+        "primaryLanguage",
+        "platforms",
+        "monthlyBudgetUsd",
+        "goals",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CiProjectMemory": {
+      "title": "CiProjectMemory",
+      "description": "Structured 4-layer AI Memory entry scoped to a Channel Intelligence project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memoryType": {
+          "type": "string",
+          "enum": ["project_memory", "decision_memory", "performance_memory", "reference_memory"]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "source": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "dataSourceType": {
+          "type": "string",
+          "enum": ["official_api", "public_metadata", "user_input", "estimated", "hypothesis"]
+        },
+        "confidence": { "type": "number" },
+        "version": { "type": "number" },
+        "verifiedStatus": { "type": "string", "enum": ["unverified", "verified", "superseded"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "projectId",
+        "ownerId",
+        "memoryType",
+        "title",
+        "summary",
+        "source",
+        "dataSourceType",
+        "confidence",
+        "version",
+        "verifiedStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CiProjectStrategy": {
+      "title": "CiProjectStrategy",
+      "description": "Versioned channel development strategy with mandatory user approval gate.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "number" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "positioning": { "type": "string", "maxLength": 2000 },
+        "brandDirection": { "type": "string", "maxLength": 1500 },
+        "contentPillars": { "type": "array" },
+        "postingSchedule": { "type": "string", "maxLength": 800 },
+        "roadmap30d": { "type": "string", "maxLength": 1500 },
+        "roadmap60d": { "type": "string", "maxLength": 1500 },
+        "roadmap90d": { "type": "string", "maxLength": 1500 },
+        "kpiTargets": { "type": "array" },
+        "experimentPlan": { "type": "string", "maxLength": 1500 },
+        "approvalStatus": { "type": "string", "enum": ["draft", "pending_approval", "approved", "rejected"] },
+        "approvedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "projectId",
+        "ownerId",
+        "version",
+        "title",
+        "positioning",
+        "brandDirection",
+        "contentPillars",
+        "postingSchedule",
+        "roadmap30d",
+        "roadmap60d",
+        "roadmap90d",
+        "kpiTargets",
+        "experimentPlan",
+        "approvalStatus",
+        "approvedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CiProjectTask": {
+      "title": "CiProjectTask",
+      "description": "Actionable task tracked under a Channel Intelligence project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["todo", "in_progress", "blocked", "done"] },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "dueDate": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "projectId",
+        "ownerId",
+        "title",
+        "description",
+        "status",
+        "priority",
+        "dueDate",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CiAiTask": {
+      "title": "CiAiTask",
+      "description": "Persisted AI Orchestrator task record with structured findings and confidence metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "agent": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "taskType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "mode": { "type": "string", "enum": ["on_demand", "scheduled", "event", "approval", "emergency"] },
+        "status": { "type": "string", "enum": ["PENDING", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"] },
+        "promptSummary": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "summary": { "type": "string", "maxLength": 4000 },
+        "modelUsed": { "type": "string", "maxLength": 80 },
+        "confidenceScore": { "type": "number" },
+        "retryCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "projectId",
+        "agent",
+        "taskType",
+        "mode",
+        "status",
+        "promptSummary",
+        "summary",
+        "modelUsed",
+        "confidenceScore",
+        "retryCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CiRecommendation": {
+      "title": "CiRecommendation",
+      "description": "AI strategic recommendation requiring explicit user approval before execution.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "agent": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "reason": { "type": "string", "maxLength": 1500 },
+        "evidence": { "type": "string", "maxLength": 1500 },
+        "expectedImpact": { "type": "string", "maxLength": 800 },
+        "risk": { "type": "string", "maxLength": 800 },
+        "experimentMethod": { "type": "string", "maxLength": 800 },
+        "measurementMetric": { "type": "string", "maxLength": 400 },
+        "approvalStatus": { "type": "string", "enum": ["draft", "pending_approval", "approved", "rejected"] },
+        "approvedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "projectId",
+        "agent",
+        "title",
+        "reason",
+        "evidence",
+        "expectedImpact",
+        "risk",
+        "experimentMethod",
+        "measurementMetric",
+        "approvalStatus",
+        "approvedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CiSettings": {
+      "title": "CiSettings",
+      "description": "Owner-scoped AI Channel Intelligence configuration (model routing, scheduler, approval guardrails).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dailyAiTaskLimit": { "type": "number" },
+        "monthlyBudgetCapUsd": { "type": "number" },
+        "requireApprovalForPublishing": { "type": "boolean" },
+        "requireApprovalForStrategy": { "type": "boolean" },
+        "chairmanModel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "strategyReasoningModel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "channelAnalysisModel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "classificationModel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "dailyAiTaskLimit",
+        "monthlyBudgetCapUsd",
+        "requireApprovalForPublishing",
+        "requireApprovalForStrategy",
+        "chairmanModel",
+        "strategyReasoningModel",
+        "channelAnalysisModel",
+        "classificationModel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CiAuditLog": {
+      "title": "CiAuditLog",
+      "description": "Append-only audit trail of user approvals, strategy lock-ins, and critical system actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "targetType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "action", "targetType", "targetId", "summary", "createdAt"]
+    },
+    "CiMarketReport": {
+      "title": "CiMarketReport",
+      "description": "Persisted market research report combining live platform signals and 3-scenario RPM estimates.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "keyword": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "niche": { "type": "string", "maxLength": 200 },
+        "market": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "language": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "platforms": { "type": "array" },
+        "executiveSummary": { "type": "string", "maxLength": 3000 },
+        "revenueBaseUsd": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "keyword", "niche", "market", "language", "platforms", "executiveSummary", "revenueBaseUsd", "createdAt", "updatedAt"]
+    },
+    "CiReferenceChannel": {
+      "title": "CiReferenceChannel",
+      "description": "Analyzed and saved reference/competitor channel with 6-criteria weighted score.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["youtube", "tiktok", "facebook", "bilibili"] },
+        "channelUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "channelName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "overallScore": { "type": "number" },
+        "savedToLibrary": { "type": "boolean" },
+        "tags": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "platform", "channelUrl", "channelName", "overallScore", "savedToLibrary", "tags", "notes", "createdAt", "updatedAt"]
+    },
+    "CiTopicOpportunity": {
+      "title": "CiTopicOpportunity",
+      "description": "Discovered niche/topic opportunity with weighted opportunity score and separate competition intensity.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "niche": { "type": "string", "maxLength": 200 },
+        "market": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "trendDurability": { "type": "string", "enum": ["evergreen", "rising_trend", "short_viral", "saturated"] },
+        "opportunityScore": { "type": "number" },
+        "competitionIntensity": { "type": "number" },
+        "status": { "type": "string", "enum": ["new", "shortlisted", "converted_to_project", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "title", "niche", "market", "trendDurability", "opportunityScore", "competitionIntensity", "status", "createdAt", "updatedAt"]
+    },
+    "CiReferenceVideo": {
+      "title": "CiReferenceVideo",
+      "description": "Saved reference video with optional Content Analyst AI hook and storytelling breakdown.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["youtube", "tiktok", "facebook", "bilibili"] },
+        "videoUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "tags": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "platform", "videoUrl", "title", "tags", "notes", "createdAt", "updatedAt"]
+    },
+    "CiContentItem": {
+      "title": "CiContentItem",
+      "description": "Processed video or planned production item in CI-07 Content Library with workflow and approval state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "sourceModule": { "type": "string", "enum": ["ai_plan", "studio", "derivative", "video_to_video", "manual"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "aspectRatio": { "type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"] },
+        "workflowStatus": { "type": "string", "enum": ["idea", "scripting", "in_production", "ready_for_review", "approved", "scheduled", "published", "archived"] },
+        "approvalStatus": { "type": "string", "enum": ["draft", "pending_approval", "approved", "rejected"] },
+        "mediaUrl": { "type": "string", "maxLength": 1000 },
+        "localFileName": { "type": "string", "maxLength": 240 },
+        "tags": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "sourceModule", "title", "aspectRatio", "workflowStatus", "approvalStatus", "mediaUrl", "localFileName", "tags", "notes", "createdAt", "updatedAt"]
+    },
+    "CiSocialAccount": {
+      "title": "CiSocialAccount",
+      "description": "Connected YouTube, TikTok, or Facebook account metadata for CI-08 (OAuth tokens are encrypted server-side only and never stored in Firestore).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["youtube", "tiktok", "facebook"] },
+        "externalAccountId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "handle": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["connected", "expiring_soon", "expired", "revoked", "error"] },
+        "tokenExpiresAt": { "type": "string", "maxLength": 64 },
+        "scopes": { "type": "array" },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "platform", "externalAccountId", "displayName", "handle", "status", "tokenExpiresAt", "scopes", "lastError", "createdAt", "updatedAt"]
+    },
+    "CiPublishJob": {
+      "title": "CiPublishJob",
+      "description": "Multi-platform publishing job in CI-09 with mandatory user confirmation gate and terminal lock after publication.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "contentItemId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "socialAccountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["youtube", "tiktok", "facebook"] },
+        "visibility": { "type": "string", "enum": ["public", "unlisted", "private"] },
+        "publishTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "status": { "type": "string", "enum": ["draft", "awaiting_confirmation", "scheduled", "publishing", "published", "failed", "cancelled"] },
+        "confirmedByUser": { "type": "boolean" },
+        "scheduledAt": { "type": "string", "maxLength": 64 },
+        "externalPostId": { "type": "string", "maxLength": 200 },
+        "externalPostUrl": { "type": "string", "maxLength": 500 },
+        "lastError": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "contentItemId", "socialAccountId", "platform", "visibility", "publishTitle", "status", "confirmedByUser", "scheduledAt", "externalPostId", "externalPostUrl", "lastError", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -174,6 +590,66 @@
     "/users/{userId}/poolSettings/{settingId}": {
       "schema": { "$ref": "#/entities/GeminiPoolSettings" },
       "description": "Owner-private Gemini pool settings document (settingId = 'gemini')."
+    },
+    "/users/{userId}/ciProjects/{projectId}": {
+      "schema": { "$ref": "#/entities/CiProject" },
+      "description": "Owner-private Channel Intelligence projects."
+    },
+    "/users/{userId}/ciProjects/{projectId}/memory/{memoryId}": {
+      "schema": { "$ref": "#/entities/CiProjectMemory" },
+      "description": "4-layer AI memory entries scoped to a Channel Intelligence project."
+    },
+    "/users/{userId}/ciProjects/{projectId}/strategies/{strategyId}": {
+      "schema": { "$ref": "#/entities/CiProjectStrategy" },
+      "description": "Versioned channel development strategies with approval locking."
+    },
+    "/users/{userId}/ciProjects/{projectId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/CiProjectTask" },
+      "description": "Project milestone tasks tracked by Channel Manager."
+    },
+    "/users/{userId}/ciAiTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/CiAiTask" },
+      "description": "Executed AI Orchestrator tasks and structured summaries."
+    },
+    "/users/{userId}/ciRecommendations/{recId}": {
+      "schema": { "$ref": "#/entities/CiRecommendation" },
+      "description": "AI recommendations awaiting user approval or rejection."
+    },
+    "/users/{userId}/ciSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/CiSettings" },
+      "description": "Owner-private AI Channel Intelligence settings (settingId = 'default')."
+    },
+    "/users/{userId}/ciAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/CiAuditLog" },
+      "description": "Append-only audit log for sensitive operations and approvals."
+    },
+    "/users/{userId}/ciMarketReports/{reportId}": {
+      "schema": { "$ref": "#/entities/CiMarketReport" },
+      "description": "Owner-private Market Research reports (CI-02)."
+    },
+    "/users/{userId}/ciReferenceChannels/{channelId}": {
+      "schema": { "$ref": "#/entities/CiReferenceChannel" },
+      "description": "Owner-private analyzed and saved reference channels (CI-03 & CI-06)."
+    },
+    "/users/{userId}/ciTopics/{topicId}": {
+      "schema": { "$ref": "#/entities/CiTopicOpportunity" },
+      "description": "Owner-private discovered niche & topic opportunities (CI-04)."
+    },
+    "/users/{userId}/ciReferenceVideos/{videoId}": {
+      "schema": { "$ref": "#/entities/CiReferenceVideo" },
+      "description": "Owner-private saved reference videos and hook breakdowns (CI-06)."
+    },
+    "/users/{userId}/ciContentItems/{contentId}": {
+      "schema": { "$ref": "#/entities/CiContentItem" },
+      "description": "Owner-private content library items, QA summaries, and approval states (CI-07)."
+    },
+    "/users/{userId}/ciSocialAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/CiSocialAccount" },
+      "description": "Owner-private connected social account metadata without raw OAuth tokens (CI-08)."
+    },
+    "/users/{userId}/ciPublishJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/CiPublishJob" },
+      "description": "Owner-private multi-platform publishing jobs with confirmation and audit metadata (CI-09)."
     }
   }
 }

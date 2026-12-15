@@ -1,0 +1,1832 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ClipboardCopy,
+  Film,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Video,
+  Wand2,
+  XCircle,
+} from 'lucide-react';
+import type {
+  CiAspectRatio,
+  CiContentItem,
+  CiContentPipelineStats,
+  CiContentSourceModule,
+  CiContentWorkflowStatus,
+  CiPlatformCopyVariant,
+  CiPlatformId,
+  CiProject,
+} from '../../types/channelIntelligence';
+import {
+  createCiContentItem,
+  decideCiContentApprovalApi,
+  deleteCiContentItemApi,
+  fetchCiContentItems,
+  fetchCiProjects,
+  generateCiContentPlanApi,
+  packageCiContentMetadataApi,
+  runCiContentQaCheckApi,
+  syncStudioVideosToCiContent,
+  updateCiContentItemApi,
+} from '../../lib/channelIntelligenceDb';
+
+interface ContentLibraryViewProps {
+  initialProjectId?: string | null;
+  initialContentId?: string | null;
+  onClearInitialTarget?: () => void;
+  onOpenStudioWithIdea: (ideaPrompt: string, projectName: string) => void;
+  onDataChanged: () => void;
+}
+
+const WORKFLOW_LABELS: Record<CiContentWorkflowStatus, string> = {
+  idea: 'Ý tưởng',
+  scripting: 'Kịch bản',
+  in_production: 'Đang dựng',
+  ready_for_review: 'Chờ duyệt',
+  approved: 'Đã duyệt',
+  scheduled: 'Đã lên lịch',
+  published: 'Đã đăng',
+  archived: 'Lưu trữ',
+};
+
+const SOURCE_LABELS: Record<CiContentSourceModule, string> = {
+  ai_plan: 'AI Kế hoạch',
+  studio: 'Studio',
+  derivative: 'Video Phái Sinh',
+  video_to_video: 'Video-to-Video',
+  manual: 'Thủ công',
+};
+
+const PLATFORM_LABELS: Record<CiPlatformId, string> = {
+  youtube: 'YouTube',
+  tiktok: 'TikTok',
+  facebook: 'Facebook',
+};
+
+function statusTone(status: CiContentWorkflowStatus): string {
+  switch (status) {
+    case 'approved':
+    case 'scheduled':
+      return 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 border-emerald-500/30';
+    case 'published':
+      return 'text-blue-700 dark:text-blue-300 bg-blue-500/12 border-blue-500/30';
+    case 'ready_for_review':
+      return 'text-orange-700 dark:text-orange-300 bg-orange-500/12 border-orange-500/30';
+    case 'in_production':
+    case 'scripting':
+      return 'text-sky-700 dark:text-sky-300 bg-sky-500/12 border-sky-500/30';
+    default:
+      return 'text-slate-700 dark:text-slate-300 bg-slate-500/10 border-slate-400/30';
+  }
+}
+
+function isPlayableVideoUrl(url: string): boolean {
+  const v = (url || '').trim();
+  if (!v) return false;
+  if (v.startsWith('/api/')) return true;
+  return /\.(mp4|webm|mov)(\?.*)?$/i.test(v);
+}
+
+export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
+  initialProjectId,
+  initialContentId,
+  onClearInitialTarget,
+  onOpenStudioWithIdea,
+  onDataChanged,
+}) => {
+  const [projects, setProjects] = useState<CiProject[]>([]);
+  const [items, setItems] = useState<CiContentItem[]>([]);
+  const [stats, setStats] = useState<CiContentPipelineStats>({
+    total: 0,
+    idea: 0,
+    inProduction: 0,
+    pendingApproval: 0,
+    approved: 0,
+    published: 0,
+  });
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
+
+  // Filters
+  const [filterProject, setFilterProject] = useState<string>(initialProjectId || 'all');
+  const [filterStatus, setFilterStatus] = useState<string>('all');
+  const [filterPlatform, setFilterPlatform] = useState<string>('all');
+  const [filterSource, setFilterSource] = useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Selection & Inspector tab
+  const [selectedId, setSelectedId] = useState<string | null>(initialContentId || null);
+  const [inspectorTab, setInspectorTab] = useState<'production' | 'metadata' | 'qa' | 'approval'>(
+    'production'
+  );
+  const [metadataPlatformTab, setMetadataPlatformTab] = useState<CiPlatformId>('youtube');
+
+  // Action drawers
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [showAiPlanForm, setShowAiPlanForm] = useState(false);
+
+  // Manual create state
+  const [newTitle, setNewTitle] = useState('');
+  const [newProjectId, setNewProjectId] = useState('');
+  const [newSource, setNewSource] = useState<CiContentSourceModule>('studio');
+  const [newAspect, setNewAspect] = useState<CiAspectRatio>('9:16');
+  const [newPlatforms, setNewPlatforms] = useState<CiPlatformId[]>(['youtube', 'tiktok']);
+  const [newMediaUrl, setNewMediaUrl] = useState('');
+  const [newLocalFile, setNewLocalFile] = useState('');
+  const [newHook, setNewHook] = useState('');
+  const [newOutline, setNewOutline] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  // AI Batch Planner state
+  const [planProjectId, setPlanProjectId] = useState('');
+  const [planCount, setPlanCount] = useState(5);
+  const [planAspect, setPlanAspect] = useState<CiAspectRatio>('9:16');
+  const [planFocus, setPlanFocus] = useState('');
+  const [planLanguage, setPlanLanguage] = useState('Tiếng Việt');
+  const [planningAi, setPlanningAi] = useState(false);
+
+  // Sync Studio state
+  const [syncingStudio, setSyncingStudio] = useState(false);
+
+  // Inspector edit buffers
+  const [editTitle, setEditTitle] = useState('');
+  const [editProjectId, setEditProjectId] = useState('');
+  const [editPillar, setEditPillar] = useState('');
+  const [editAspect, setEditAspect] = useState<CiAspectRatio>('9:16');
+  const [editDuration, setEditDuration] = useState('');
+  const [editLanguage, setEditLanguage] = useState('Tiếng Việt');
+  const [editPlatforms, setEditPlatforms] = useState<CiPlatformId[]>(['youtube', 'tiktok']);
+  const [editMediaUrl, setEditMediaUrl] = useState('');
+  const [editLocalFile, setEditLocalFile] = useState('');
+  const [editHook, setEditHook] = useState('');
+  const [editOutline, setEditOutline] = useState('');
+  const [editCta, setEditCta] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [editWorkflow, setEditWorkflow] = useState<CiContentWorkflowStatus>('idea');
+  const [editPlatformCopy, setEditPlatformCopy] = useState<
+    Partial<Record<CiPlatformId, CiPlatformCopyVariant>>
+  >({});
+
+  // Busy flags
+  const [savingItem, setSavingItem] = useState(false);
+  const [packagingAi, setPackagingAi] = useState(false);
+  const [runningQa, setRunningQa] = useState(false);
+  const [decidingApproval, setDecidingApproval] = useState(false);
+  const [rejectReason, setRejectReason] = useState('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      const [projRes, contentRes] = await Promise.all([
+        fetchCiProjects(),
+        fetchCiContentItems({
+          projectId: filterProject,
+          workflowStatus: filterStatus,
+          platform: filterPlatform,
+          sourceModule: filterSource,
+          q: searchQuery,
+        }),
+      ]);
+      const projList = projRes.data || [];
+      setProjects(projList);
+      setItems(contentRes.items);
+      setStats(contentRes.stats);
+      if (!planProjectId && projList.length > 0) {
+        setPlanProjectId(initialProjectId || projList[0].id);
+      }
+      if (!newProjectId && projList.length > 0) {
+        setNewProjectId(initialProjectId || projList[0].id);
+      }
+      setSelectedId((prev) => {
+        if (initialContentId && contentRes.items.some((x) => x.id === initialContentId)) {
+          return initialContentId;
+        }
+        if (prev && contentRes.items.some((x) => x.id === prev)) return prev;
+        return contentRes.items[0]?.id || null;
+      });
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể tải Thư viện nội dung.');
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    filterPlatform,
+    filterProject,
+    filterSource,
+    filterStatus,
+    initialContentId,
+    initialProjectId,
+    newProjectId,
+    planProjectId,
+    searchQuery,
+  ]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (initialProjectId) {
+      setFilterProject(initialProjectId);
+      setPlanProjectId(initialProjectId);
+      setNewProjectId(initialProjectId);
+    }
+    if (initialContentId) {
+      setSelectedId(initialContentId);
+    }
+    if (initialProjectId || initialContentId) {
+      onClearInitialTarget?.();
+    }
+  }, [initialProjectId, initialContentId, onClearInitialTarget]);
+
+  const selectedItem = useMemo(
+    () => items.find((i) => i.id === selectedId) || null,
+    [items, selectedId]
+  );
+
+  useEffect(() => {
+    if (!selectedItem) return;
+    setEditTitle(selectedItem.title);
+    setEditProjectId(selectedItem.projectId || '');
+    setEditPillar(selectedItem.contentPillar || '');
+    setEditAspect(selectedItem.aspectRatio);
+    setEditDuration(selectedItem.durationSec ? String(selectedItem.durationSec) : '');
+    setEditLanguage(selectedItem.language || 'Tiếng Việt');
+    setEditPlatforms(selectedItem.targetPlatforms || ['youtube', 'tiktok']);
+    setEditMediaUrl(selectedItem.mediaUrl || '');
+    setEditLocalFile(selectedItem.localFileName || '');
+    setEditHook(selectedItem.scriptHook || '');
+    setEditOutline(selectedItem.scriptOutline || '');
+    setEditCta(selectedItem.ctaText || '');
+    setEditNotes(selectedItem.notes || '');
+    setEditWorkflow(selectedItem.workflowStatus);
+    setEditPlatformCopy(selectedItem.platformCopy || {});
+    setRejectReason(selectedItem.rejectionReason || '');
+    if (selectedItem.targetPlatforms?.length > 0) {
+      setMetadataPlatformTab(selectedItem.targetPlatforms[0]);
+    }
+  }, [selectedItem]);
+
+  const projectNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    projects.forEach((p) => map.set(p.id, p.name));
+    return map;
+  }, [projects]);
+
+  const togglePlatformInList = (
+    list: CiPlatformId[],
+    setter: React.Dispatch<React.SetStateAction<CiPlatformId[]>>,
+    p: CiPlatformId
+  ) => {
+    if (list.includes(p)) {
+      if (list.length > 1) setter(list.filter((x) => x !== p));
+    } else {
+      setter([...list, p]);
+    }
+  };
+
+  const handleSyncStudio = async () => {
+    setSyncingStudio(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const targetProj = filterProject !== 'all' && filterProject !== 'unassigned' ? filterProject : null;
+      const res = await syncStudioVideosToCiContent(targetProj);
+      if (res.importedCount > 0) {
+        setNoticeMsg(
+          `Đã đồng bộ ${res.importedCount} video mới từ Studio / Video Phái Sinh vào Thư viện CI-07.`
+        );
+      } else {
+        setNoticeMsg(
+          res.totalStudioFound === 0
+            ? 'Hiện chưa có video xuất bản cục bộ nào trong Studio / Video Phái Sinh để đồng bộ.'
+            : `Tất cả ${res.totalStudioFound} video từ Studio đã có trong Thư viện CI-07.`
+        );
+      }
+      await loadAll();
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể đồng bộ video từ Studio.');
+    } finally {
+      setSyncingStudio(false);
+    }
+  };
+
+  const handleCreateManual = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTitle.trim()) return;
+    setCreating(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const created = await createCiContentItem({
+        projectId: newProjectId || null,
+        sourceModule: newSource,
+        title: newTitle.trim(),
+        aspectRatio: newAspect,
+        targetPlatforms: newPlatforms,
+        mediaUrl: newMediaUrl.trim(),
+        localFileName: newLocalFile.trim(),
+        scriptHook: newHook.trim(),
+        scriptOutline: newOutline.trim(),
+        workflowStatus: newMediaUrl.trim() || newLocalFile.trim() ? 'ready_for_review' : 'idea',
+      });
+      setNewTitle('');
+      setNewMediaUrl('');
+      setNewLocalFile('');
+      setNewHook('');
+      setNewOutline('');
+      setShowAddForm(false);
+      setSelectedId(created.id);
+      setNoticeMsg(`Đã thêm "${created.title}" vào Thư viện nội dung CI-07.`);
+      await loadAll();
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể tạo nội dung mới.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleGenerateAiPlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!planProjectId) {
+      setErrorMsg('Vui lòng tạo hoặc chọn một dự án kênh trước khi lập kế hoạch bằng AI.');
+      return;
+    }
+    setPlanningAi(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const created = await generateCiContentPlanApi({
+        projectId: planProjectId,
+        count: planCount,
+        focusTopic: planFocus.trim() || undefined,
+        aspectRatio: planAspect,
+        language: planLanguage,
+      });
+      setShowAiPlanForm(false);
+      setPlanFocus('');
+      if (created[0]) setSelectedId(created[0].id);
+      setNoticeMsg(`AI đã tạo ${created.length} tập video theo chiến lược & trí nhớ dự án.`);
+      await loadAll();
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể lập kế hoạch sản xuất bằng AI.');
+    } finally {
+      setPlanningAi(false);
+    }
+  };
+
+  const handleSaveSelected = async () => {
+    if (!selectedItem) return;
+    setSavingItem(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const updated = await updateCiContentItemApi(selectedItem.id, {
+        projectId: editProjectId || null,
+        title: editTitle,
+        contentPillar: editPillar,
+        aspectRatio: editAspect,
+        durationSec: editDuration ? Number(editDuration) : null,
+        language: editLanguage,
+        targetPlatforms: editPlatforms,
+        mediaUrl: editMediaUrl,
+        localFileName: editLocalFile,
+        scriptHook: editHook,
+        scriptOutline: editOutline,
+        ctaText: editCta,
+        notes: editNotes,
+        workflowStatus:
+          editWorkflow !== 'approved' && editWorkflow !== 'published' ? editWorkflow : undefined,
+        platformCopy: editPlatformCopy,
+      });
+      setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setNoticeMsg('Đã lưu thay đổi nội dung.');
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể lưu thay đổi.');
+    } finally {
+      setSavingItem(false);
+    }
+  };
+
+  const handlePackageMetadata = async () => {
+    if (!selectedItem) return;
+    setPackagingAi(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const updated = await packageCiContentMetadataApi(selectedItem.id, {
+        targetLanguage: editLanguage,
+        platforms: editPlatforms,
+      });
+      setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setEditPlatformCopy(updated.platformCopy || {});
+      setInspectorTab('metadata');
+      setNoticeMsg('AI đã đóng gói xong tiêu đề, mô tả, hashtag & thumbnail cho từng nền tảng.');
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể tạo gói Metadata bằng AI.');
+    } finally {
+      setPackagingAi(false);
+    }
+  };
+
+  const handleRunQaCheck = async () => {
+    if (!selectedItem) return;
+    setRunningQa(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const updated = await runCiContentQaCheckApi(selectedItem.id);
+      setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setInspectorTab('qa');
+      setNoticeMsg(
+        `Hoàn tất kiểm định QA: ${updated.qaReport?.readinessScore ?? 0}/100 (${
+          updated.qaReport?.overallReady ? 'Đạt chuẩn duyệt' : 'Cần bổ sung'
+        }).`
+      );
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể chạy kiểm định QA.');
+    } finally {
+      setRunningQa(false);
+    }
+  };
+
+  const handleApprovalAction = async (action: 'submit_review' | 'approve' | 'reject' | 'reopen') => {
+    if (!selectedItem) return;
+    setDecidingApproval(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const updated = await decideCiContentApprovalApi(selectedItem.id, action, rejectReason);
+      setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      const labels: Record<typeof action, string> = {
+        submit_review: 'Đã gửi nội dung vào hàng đợi chờ phê duyệt.',
+        approve: 'Đã phê duyệt nội dung — sẵn sàng đưa sang Trung tâm Đăng tải (CI-09).',
+        reject: 'Đã trả lại nội dung để chỉnh sửa.',
+        reopen: 'Đã mở lại chế độ chỉnh sửa sản xuất.',
+      };
+      setNoticeMsg(labels[action]);
+      await loadAll();
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể cập nhật trạng thái phê duyệt.');
+    } finally {
+      setDecidingApproval(false);
+    }
+  };
+
+  const handleDeleteItem = async (id: string) => {
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      await deleteCiContentItemApi(id);
+      setNoticeMsg('Đã xóa mục nội dung khỏi Thư viện.');
+      await loadAll();
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể xóa mục nội dung.');
+    }
+  };
+
+  const handleCopyText = (key: string, text: string) => {
+    if (!text) return;
+    void navigator.clipboard?.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1600);
+  };
+
+  const handleSendToStudio = () => {
+    if (!selectedItem) return;
+    const projName = selectedItem.projectId
+      ? projectNameMap.get(selectedItem.projectId) || 'GaConPro Channel'
+      : 'GaConPro Channel';
+    const promptBlock = [
+      `Tiêu đề video: ${editTitle || selectedItem.title}`,
+      editPillar ? `Trụ cột nội dung: ${editPillar}` : '',
+      `Tỷ lệ khung hình: ${editAspect} | Nền tảng: ${editPlatforms.join(', ')}`,
+      editHook ? `Hook 3 giây đầu: ${editHook}` : '',
+      editOutline ? `Dàn ý kịch bản:\n${editOutline}` : '',
+      editCta ? `CTA cuối video: ${editCta}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    onOpenStudioWithIdea(promptBlock, projName);
+  };
+
+  const activeCopy = editPlatformCopy[metadataPlatformTab] || {
+    title: '',
+    description: '',
+    hashtags: [],
+    pinnedComment: '',
+    thumbnailConcept: '',
+  };
+
+  const updateActiveCopyField = (
+    field: keyof CiPlatformCopyVariant,
+    value: string | string[]
+  ) => {
+    setEditPlatformCopy((prev) => ({
+      ...prev,
+      [metadataPlatformTab]: {
+        title: prev[metadataPlatformTab]?.title || '',
+        description: prev[metadataPlatformTab]?.description || '',
+        hashtags: prev[metadataPlatformTab]?.hashtags || [],
+        pinnedComment: prev[metadataPlatformTab]?.pinnedComment || '',
+        thumbnailConcept: prev[metadataPlatformTab]?.thumbnailConcept || '',
+        [field]: value,
+      },
+    }));
+  };
+
+  const isLockedPublished = selectedItem?.workflowStatus === 'published';
+
+  return (
+    <div className="space-y-4">
+      {/* Top KPI Pipeline Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        {[
+          { label: 'Tổng thư viện', value: stats.total, tone: 'text-slate-950 dark:text-white' },
+          { label: 'Ý tưởng / Kịch bản', value: stats.idea, tone: 'text-sky-600 dark:text-sky-400' },
+          { label: 'Đang sản xuất', value: stats.inProduction, tone: 'text-blue-600 dark:text-blue-400' },
+          {
+            label: 'Chờ phê duyệt',
+            value: stats.pendingApproval,
+            tone: 'text-orange-600 dark:text-orange-400',
+          },
+          { label: 'Đã duyệt', value: stats.approved, tone: 'text-emerald-600 dark:text-emerald-400' },
+          { label: 'Đã đăng tải', value: stats.published, tone: 'text-indigo-600 dark:text-indigo-400' },
+        ].map((kpi) => (
+          <div
+            key={kpi.label}
+            className="rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 px-3.5 py-2.5"
+          >
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              {kpi.label}
+            </div>
+            <div className={`text-xl font-extrabold tabular-nums mt-0.5 ${kpi.tone}`}>
+              {String(kpi.value).padStart(2, '0')}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Primary Action & Filter Toolbar */}
+      <div className="rounded-2xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div>
+            <h2 className="text-sm font-extrabold text-slate-950 dark:text-white flex items-center gap-2">
+              <Film className="w-4 h-4 text-orange-500" />
+              <span>CI-07 · Thư viện Nội dung & Xưởng Sản xuất</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Đồng bộ video đã render từ Studio, lập kế hoạch hàng loạt bằng AI, đóng gói Metadata đa nền tảng, kiểm định QA và phê duyệt trước khi đăng.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSyncStudio}
+              disabled={syncingStudio}
+              className="px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 hover:opacity-90 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {syncingStudio ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>Đồng bộ video từ Studio</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowAiPlanForm((v) => !v);
+                setShowAddForm(false);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>AI Lập kế hoạch loạt tập</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowAddForm((v) => !v);
+                setShowAiPlanForm(false);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Thêm video / Ý tưởng</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Inline Filter Row */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 pt-2 border-t border-slate-200/80 dark:border-white/10">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Tìm tiêu đề, hook, file..."
+              className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white"
+            />
+          </div>
+
+          <select
+            value={filterProject}
+            onChange={(e) => setFilterProject(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white"
+          >
+            <option value="all">Tất cả dự án kênh</option>
+            <option value="unassigned">Chưa gán dự án</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={filterStatus}
+            onChange={(e) => setFilterStatus(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white"
+          >
+            <option value="all">Mọi trạng thái</option>
+            {(Object.keys(WORKFLOW_LABELS) as CiContentWorkflowStatus[]).map((st) => (
+              <option key={st} value={st}>
+                {WORKFLOW_LABELS[st]}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={filterPlatform}
+            onChange={(e) => setFilterPlatform(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white"
+          >
+            <option value="all">Mọi nền tảng</option>
+            <option value="youtube">YouTube</option>
+            <option value="tiktok">TikTok</option>
+            <option value="facebook">Facebook</option>
+          </select>
+
+          <select
+            value={filterSource}
+            onChange={(e) => setFilterSource(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white"
+          >
+            <option value="all">Mọi nguồn tạo</option>
+            {(Object.keys(SOURCE_LABELS) as CiContentSourceModule[]).map((src) => (
+              <option key={src} value={src}>
+                {SOURCE_LABELS[src]}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Feedback banners */}
+      {errorMsg && (
+        <div className="rounded-xl bg-red-500/10 border border-red-500/30 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+      {noticeMsg && (
+        <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{noticeMsg}</span>
+        </div>
+      )}
+
+      {/* Drawer 1: AI Batch Content Planner */}
+      {showAiPlanForm && (
+        <form
+          onSubmit={handleGenerateAiPlan}
+          className="rounded-2xl bg-white dark:bg-[#0d1224] border border-blue-500/35 p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-blue-700 dark:text-blue-300 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>AI Lập kế hoạch sản xuất bám sát Chiến lược & 4 lớp Trí nhớ Dự án</span>
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowAiPlanForm(false)}
+              className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              Đóng
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Dự án kênh
+              </label>
+              <select
+                value={planProjectId}
+                onChange={(e) => setPlanProjectId(e.target.value)}
+                required
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+              >
+                <option value="">-- Chọn dự án --</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.niche})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Số tập cần tạo (2–8)
+              </label>
+              <input
+                type="number"
+                min={2}
+                max={8}
+                value={planCount}
+                onChange={(e) => setPlanCount(Number(e.target.value))}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Khung hình
+              </label>
+              <select
+                value={planAspect}
+                onChange={(e) => setPlanAspect(e.target.value as CiAspectRatio)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+              >
+                <option value="9:16">9:16 (Shorts / Reels / TikTok)</option>
+                <option value="16:9">16:9 (YouTube ngang)</option>
+                <option value="1:1">1:1 (Vuông)</option>
+                <option value="4:5">4:5 (Feed dọc)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Ngôn ngữ kịch bản
+              </label>
+              <input
+                type="text"
+                value={planLanguage}
+                onChange={(e) => setPlanLanguage(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+              />
+            </div>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={planFocus}
+              onChange={(e) => setPlanFocus(e.target.value)}
+              placeholder="Trọng tâm đợt nội dung này (tuỳ chọn, ví dụ: Series mẹo tiết kiệm pin / chủ đề mùa hè...)"
+              className="flex-1 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={planningAi || !planProjectId}
+              className="px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {planningAi ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Wand2 className="w-3.5 h-3.5" />
+              )}
+              <span>{planningAi ? 'AI đang lập kế hoạch...' : `Sinh ${planCount} tập video`}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Drawer 2: Manual / Studio Video Registration */}
+      {showAddForm && (
+        <form
+          onSubmit={handleCreateManual}
+          className="rounded-2xl bg-white dark:bg-[#0d1224] border border-orange-500/35 p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-orange-700 dark:text-orange-300">
+              Đăng ký Video đã xử lý hoặc Ý tưởng sản xuất mới
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowAddForm(false)}
+              className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              Đóng
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <div className="md:col-span-2">
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Tiêu đề video *
+              </label>
+              <input
+                type="text"
+                required
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="Ví dụ: 3 cách xử lý ảnh ngược sáng trong 15 giây"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Dự án kênh
+              </label>
+              <select
+                value={newProjectId}
+                onChange={(e) => setNewProjectId(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+              >
+                <option value="">Chưa gán dự án</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Nguồn & Khung hình
+              </label>
+              <div className="flex gap-1.5">
+                <select
+                  value={newSource}
+                  onChange={(e) => setNewSource(e.target.value as CiContentSourceModule)}
+                  className="flex-1 px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                >
+                  {(Object.keys(SOURCE_LABELS) as CiContentSourceModule[]).map((src) => (
+                    <option key={src} value={src}>
+                      {SOURCE_LABELS[src]}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={newAspect}
+                  onChange={(e) => setNewAspect(e.target.value as CiAspectRatio)}
+                  className="w-20 px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                >
+                  <option value="9:16">9:16</option>
+                  <option value="16:9">16:9</option>
+                  <option value="1:1">1:1</option>
+                  <option value="4:5">4:5</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Liên kết Video (/api/... hoặc https://...)
+              </label>
+              <input
+                type="text"
+                value={newMediaUrl}
+                onChange={(e) => setNewMediaUrl(e.target.value)}
+                placeholder="/api/derivative/... hoặc https://..."
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Tên tệp xuất cục bộ
+              </label>
+              <input
+                type="text"
+                value={newLocalFile}
+                onChange={(e) => setNewLocalFile(e.target.value)}
+                placeholder="ep01_final_9x16.mp4"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Nền tảng đăng tải
+              </label>
+              <div className="flex items-center gap-1.5 pt-1">
+                {(['youtube', 'tiktok', 'facebook'] as CiPlatformId[]).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => togglePlatformInList(newPlatforms, setNewPlatforms, p)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                      newPlatforms.includes(p)
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-900 dark:border-white'
+                        : 'bg-slate-50 dark:bg-slate-900 text-slate-500 border-slate-200 dark:border-white/10'
+                    }`}
+                  >
+                    {PLATFORM_LABELS[p]}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <input
+              type="text"
+              value={newHook}
+              onChange={(e) => setNewHook(e.target.value)}
+              placeholder="Câu Hook mở đầu 3 giây..."
+              className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+            />
+            <input
+              type="text"
+              value={newOutline}
+              onChange={(e) => setNewOutline(e.target.value)}
+              placeholder="Ghi chú kịch bản ngắn..."
+              className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+            />
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={creating}
+              className="px-4 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {creating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+              <span>Lưu vào Thư viện</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Main Master-Detail Split Workspace */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        {/* Left List (5 cols) */}
+        <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 overflow-hidden">
+          <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-white/10 flex items-center justify-between">
+            <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+              Danh sách nội dung ({items.length})
+            </span>
+            {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" />}
+          </div>
+
+          {items.length === 0 ? (
+            <div className="p-8 text-center space-y-2.5">
+              <Video className="w-8 h-8 mx-auto text-slate-400" />
+              <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Chưa có nội dung nào phù hợp bộ lọc.
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Hãy bấm &ldquo;Đồng bộ video từ Studio&rdquo;, &ldquo;AI Lập kế hoạch loạt tập&rdquo; hoặc &ldquo;Thêm video / Ý tưởng&rdquo; để bắt đầu.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200/80 dark:divide-white/10 max-h-[680px] overflow-y-auto">
+              {items.map((item) => {
+                const active = item.id === selectedId;
+                const projLabel = item.projectId ? projectNameMap.get(item.projectId) : null;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSelectedId(item.id)}
+                    className={`w-full text-left px-3.5 py-3 transition cursor-pointer ${
+                      active
+                        ? 'bg-orange-500/8 dark:bg-orange-500/12 border-l-4 border-l-orange-500'
+                        : 'hover:bg-slate-50 dark:hover:bg-white/[0.03] border-l-4 border-l-transparent'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="font-bold text-xs text-slate-950 dark:text-white line-clamp-2">
+                        {item.title}
+                      </div>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded border shrink-0 ${statusTone(
+                          item.workflowStatus
+                        )}`}
+                      >
+                        {WORKFLOW_LABELS[item.workflowStatus]}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>{SOURCE_LABELS[item.sourceModule]}</span>
+                      <span>·</span>
+                      <span className="font-mono">{item.aspectRatio}</span>
+                      {item.durationSec && (
+                        <>
+                          <span>·</span>
+                          <span className="tabular-nums">{item.durationSec}s</span>
+                        </>
+                      )}
+                      {item.qaReport && (
+                        <>
+                          <span>·</span>
+                          <span
+                            className={`font-bold tabular-nums ${
+                              item.qaReport.overallReady
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-orange-600 dark:text-orange-400'
+                            }`}
+                          >
+                            QA {item.qaReport.readinessScore}/100
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between mt-1.5 text-[10px] text-slate-400">
+                      <span className="truncate">{projLabel || 'Chưa gán dự án'}</span>
+                      <span className="uppercase font-mono shrink-0">
+                        {item.targetPlatforms.join(' / ')}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Right Inspector (7 cols) */}
+        <div className="lg:col-span-7 rounded-2xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 overflow-hidden">
+          {!selectedItem ? (
+            <div className="p-12 text-center text-xs text-slate-500 dark:text-slate-400">
+              Chọn một mục nội dung bên trái để xem trước video, chỉnh sửa kịch bản, đóng gói Metadata đa nền tảng, chạy QA hoặc phê duyệt.
+            </div>
+          ) : (
+            <div>
+              {/* Inspector Header */}
+              <div className="p-4 border-b border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded border ${statusTone(
+                        selectedItem.workflowStatus
+                      )}`}
+                    >
+                      {WORKFLOW_LABELS[selectedItem.workflowStatus]}
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-500">
+                      {selectedItem.aspectRatio} · {SOURCE_LABELS[selectedItem.sourceModule]}
+                    </span>
+                  </div>
+                  <h3 className="text-sm font-extrabold text-slate-950 dark:text-white mt-1 truncate">
+                    {selectedItem.title}
+                  </h3>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSendToStudio}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 text-slate-800 dark:text-slate-100 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Film className="w-3.5 h-3.5 text-orange-500" />
+                    <span>Mở trong Studio</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePackageMetadata}
+                    disabled={packagingAi || isLockedPublished}
+                    className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    {packagingAi ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>AI Đóng gói Metadata</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRunQaCheck}
+                    disabled={runningQa}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-950 hover:opacity-90 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    {runningQa ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                    )}
+                    <span>Chạy QA</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Inspector Tabs */}
+              <div className="px-4 pt-2 border-b border-slate-200 dark:border-white/10 flex items-center gap-1 overflow-x-auto">
+                {[
+                  { id: 'production' as const, label: 'Sản xuất & Kịch bản' },
+                  { id: 'metadata' as const, label: 'Metadata đa nền tảng' },
+                  {
+                    id: 'qa' as const,
+                    label: selectedItem.qaReport
+                      ? `Kiểm định QA (${selectedItem.qaReport.readinessScore}/100)`
+                      : 'Kiểm định QA',
+                  },
+                  { id: 'approval' as const, label: 'Cổng phê duyệt' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setInspectorTab(tab.id)}
+                    className={`px-3 py-2 text-xs font-bold border-b-2 transition cursor-pointer whitespace-nowrap ${
+                      inspectorTab === tab.id
+                        ? 'border-orange-500 text-orange-600 dark:text-orange-400'
+                        : 'border-transparent text-slate-500 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="p-4 space-y-4">
+                {/* TAB 1: Production, Video Preview & Script */}
+                {inspectorTab === 'production' && (
+                  <div className="space-y-3.5">
+                    {isPlayableVideoUrl(editMediaUrl) && (
+                      <div className="rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+                        <video
+                          key={editMediaUrl}
+                          src={editMediaUrl}
+                          controls
+                          className="w-full max-h-[300px] mx-auto bg-black"
+                        />
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Tiêu đề làm việc
+                        </label>
+                        <input
+                          type="text"
+                          disabled={isLockedPublished}
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Dự án kênh
+                        </label>
+                        <select
+                          disabled={isLockedPublished}
+                          value={editProjectId}
+                          onChange={(e) => setEditProjectId(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        >
+                          <option value="">Chưa gán dự án</option>
+                          {projects.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Trạng thái sản xuất
+                        </label>
+                        <select
+                          disabled={isLockedPublished || selectedItem.workflowStatus === 'approved'}
+                          value={editWorkflow}
+                          onChange={(e) =>
+                            setEditWorkflow(e.target.value as CiContentWorkflowStatus)
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        >
+                          <option value="idea">Ý tưởng</option>
+                          <option value="scripting">Kịch bản</option>
+                          <option value="in_production">Đang dựng</option>
+                          <option value="ready_for_review">Chờ duyệt</option>
+                          <option value="archived">Lưu trữ</option>
+                          {selectedItem.workflowStatus === 'approved' && (
+                            <option value="approved">Đã duyệt (dùng Cổng phê duyệt để mở lại)</option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Liên kết Video (/api/... hoặc https://...)
+                        </label>
+                        <input
+                          type="text"
+                          disabled={isLockedPublished}
+                          value={editMediaUrl}
+                          onChange={(e) => setEditMediaUrl(e.target.value)}
+                          placeholder="/api/derivative/... hoặc https://..."
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Tên tệp xuất cục bộ
+                        </label>
+                        <input
+                          type="text"
+                          disabled={isLockedPublished}
+                          value={editLocalFile}
+                          onChange={(e) => setEditLocalFile(e.target.value)}
+                          placeholder="ep01_render.mp4"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                            Khung hình
+                          </label>
+                          <select
+                            disabled={isLockedPublished}
+                            value={editAspect}
+                            onChange={(e) => setEditAspect(e.target.value as CiAspectRatio)}
+                            className="w-full px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                          >
+                            <option value="9:16">9:16</option>
+                            <option value="16:9">16:9</option>
+                            <option value="1:1">1:1</option>
+                            <option value="4:5">4:5</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                            Giây
+                          </label>
+                          <input
+                            type="number"
+                            disabled={isLockedPublished}
+                            value={editDuration}
+                            onChange={(e) => setEditDuration(e.target.value)}
+                            placeholder="45"
+                            className="w-full px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                            Ngôn ngữ
+                          </label>
+                          <input
+                            type="text"
+                            disabled={isLockedPublished}
+                            value={editLanguage}
+                            onChange={(e) => setEditLanguage(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Nền tảng mục tiêu
+                        </label>
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          {(['youtube', 'tiktok', 'facebook'] as CiPlatformId[]).map((p) => (
+                            <button
+                              key={p}
+                              type="button"
+                              disabled={isLockedPublished}
+                              onClick={() =>
+                                togglePlatformInList(editPlatforms, setEditPlatforms, p)
+                              }
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                                editPlatforms.includes(p)
+                                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-900 dark:border-white'
+                                  : 'bg-slate-50 dark:bg-slate-900 text-slate-500 border-slate-200 dark:border-white/10'
+                              }`}
+                            >
+                              {PLATFORM_LABELS[p]}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                        Hook 3 giây đầu
+                      </label>
+                      <input
+                        type="text"
+                        disabled={isLockedPublished}
+                        value={editHook}
+                        onChange={(e) => setEditHook(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                        Dàn ý kịch bản & Nhịp dựng
+                      </label>
+                      <textarea
+                        rows={4}
+                        disabled={isLockedPublished}
+                        value={editOutline}
+                        onChange={(e) => setEditOutline(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Lời kêu gọi (CTA)
+                        </label>
+                        <input
+                          type="text"
+                          disabled={isLockedPublished}
+                          value={editCta}
+                          onChange={(e) => setEditCta(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Trụ cột nội dung
+                        </label>
+                        <input
+                          type="text"
+                          disabled={isLockedPublished}
+                          value={editPillar}
+                          onChange={(e) => setEditPillar(e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                        Ghi chú sản xuất
+                      </label>
+                      <textarea
+                        rows={2}
+                        disabled={isLockedPublished}
+                        value={editNotes}
+                        onChange={(e) => setEditNotes(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-white/10">
+                      <button
+                        type="button"
+                        disabled={isLockedPublished}
+                        onClick={() => handleDeleteItem(selectedItem.id)}
+                        className="px-3 py-1.5 rounded-lg text-red-600 hover:bg-red-500/10 text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Xóa mục này</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={savingItem || isLockedPublished}
+                        onClick={handleSaveSelected}
+                        className="px-4 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {savingItem ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Save className="w-3.5 h-3.5" />
+                        )}
+                        <span>Lưu thay đổi</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 2: Multi-Platform Metadata Packager */}
+                {inspectorTab === 'metadata' && (
+                  <div className="space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        {(['youtube', 'tiktok', 'facebook'] as CiPlatformId[]).map((p) => {
+                          const hasPack = Boolean(editPlatformCopy[p]?.title);
+                          return (
+                            <button
+                              key={p}
+                              type="button"
+                              onClick={() => setMetadataPlatformTab(p)}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer flex items-center gap-1.5 ${
+                                metadataPlatformTab === p
+                                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-900 dark:border-white'
+                                  : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10'
+                              }`}
+                            >
+                              <span>{PLATFORM_LABELS[p]}</span>
+                              {hasPack && <CheckCircle2 className="w-3 h-3 text-emerald-500" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handlePackageMetadata}
+                        disabled={packagingAi || isLockedPublished}
+                        className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {packagingAi ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>AI Tạo trọn gói Metadata</span>
+                      </button>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                          Tiêu đề tối ưu ({PLATFORM_LABELS[metadataPlatformTab]})
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText('title', activeCopy.title)}
+                          className="text-[11px] font-bold text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedKey === 'title' ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <ClipboardCopy className="w-3 h-3" />
+                          )}
+                          <span>{copiedKey === 'title' ? 'Đã chép' : 'Sao chép'}</span>
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        disabled={isLockedPublished}
+                        value={activeCopy.title}
+                        onChange={(e) => updateActiveCopyField('title', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                          Mô tả / Caption
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText('desc', activeCopy.description)}
+                          className="text-[11px] font-bold text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedKey === 'desc' ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <ClipboardCopy className="w-3 h-3" />
+                          )}
+                          <span>{copiedKey === 'desc' ? 'Đã chép' : 'Sao chép'}</span>
+                        </button>
+                      </div>
+                      <textarea
+                        rows={5}
+                        disabled={isLockedPublished}
+                        value={activeCopy.description}
+                        onChange={(e) => updateActiveCopyField('description', e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                          Hashtags (cách nhau bằng dấu cách)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyText('tags', (activeCopy.hashtags || []).join(' '))
+                          }
+                          className="text-[11px] font-bold text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedKey === 'tags' ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <ClipboardCopy className="w-3 h-3" />
+                          )}
+                          <span>{copiedKey === 'tags' ? 'Đã chép' : 'Sao chép'}</span>
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        disabled={isLockedPublished}
+                        value={(activeCopy.hashtags || []).join(' ')}
+                        onChange={(e) =>
+                          updateActiveCopyField(
+                            'hashtags',
+                            e.target.value
+                              .split(/\s+/)
+                              .map((s) => s.trim())
+                              .filter(Boolean)
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs font-mono"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Bình luận ghim kéo tương tác
+                        </label>
+                        <textarea
+                          rows={2}
+                          disabled={isLockedPublished}
+                          value={activeCopy.pinnedComment}
+                          onChange={(e) => updateActiveCopyField('pinnedComment', e.target.value)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          Ý tưởng Ảnh bìa / Thumbnail
+                        </label>
+                        <textarea
+                          rows={2}
+                          disabled={isLockedPublished}
+                          value={activeCopy.thumbnailConcept}
+                          onChange={(e) =>
+                            updateActiveCopyField('thumbnailConcept', e.target.value)
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end pt-2 border-t border-slate-200 dark:border-white/10">
+                      <button
+                        type="button"
+                        disabled={savingItem || isLockedPublished}
+                        onClick={handleSaveSelected}
+                        className="px-4 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {savingItem ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Save className="w-3.5 h-3.5" />
+                        )}
+                        <span>Lưu gói Metadata</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 3: QA Pre-check */}
+                {inspectorTab === 'qa' && (
+                  <div className="space-y-3.5">
+                    {!selectedItem.qaReport ? (
+                      <div className="rounded-xl border border-dashed border-slate-300 dark:border-white/15 p-6 text-center space-y-2.5">
+                        <ShieldCheck className="w-8 h-8 mx-auto text-blue-500" />
+                        <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                          Chưa có báo cáo kiểm định QA cho video này.
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          Hệ thống sẽ kiểm tra kỹ thuật (tệp đầu ra, khung hình, thời lượng, metadata) kết hợp AI đánh giá rủi ro chính sách và sức hút 3 giây đầu.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleRunQaCheck}
+                          disabled={runningQa}
+                          className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {runningQa ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                          )}
+                          <span>Chạy kiểm định QA ngay</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 p-3.5 flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-[11px] font-semibold text-slate-500">
+                              Điểm sẵn sàng xuất bản
+                            </div>
+                            <div className="text-2xl font-extrabold tabular-nums text-slate-950 dark:text-white">
+                              {selectedItem.qaReport.readinessScore}/100
+                            </div>
+                          </div>
+                          <div className="text-right">
+                            <span
+                              className={`text-xs font-bold px-2.5 py-1 rounded border ${
+                                selectedItem.qaReport.overallReady
+                                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                                  : 'bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/30'
+                              }`}
+                            >
+                              {selectedItem.qaReport.overallReady
+                                ? 'Đạt chuẩn đưa vào phê duyệt'
+                                : 'Cần bổ sung trước khi duyệt'}
+                            </span>
+                            <div className="text-[10px] text-slate-400 mt-1">
+                              Kiểm định lúc{' '}
+                              {new Date(selectedItem.qaReport.checkedAt).toLocaleString('vi-VN')}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="divide-y divide-slate-200 dark:divide-white/10 rounded-xl border border-slate-200 dark:border-white/10 overflow-hidden">
+                          {selectedItem.qaReport.checks.map((chk, idx) => (
+                            <div
+                              key={`${chk.criterion}-${idx}`}
+                              className="p-3 flex items-start justify-between gap-3 bg-white dark:bg-[#0d1224]"
+                            >
+                              <div className="space-y-0.5">
+                                <div className="text-xs font-bold text-slate-900 dark:text-white">
+                                  {chk.criterion}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {chk.note}
+                                </div>
+                              </div>
+                              <span
+                                className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded border shrink-0 ${
+                                  chk.status === 'pass'
+                                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                                    : chk.status === 'fail'
+                                    ? 'bg-red-500/12 text-red-700 dark:text-red-300 border-red-500/30'
+                                    : 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                                }`}
+                              >
+                                {chk.status === 'pass'
+                                  ? 'Đạt'
+                                  : chk.status === 'fail'
+                                  ? 'Chưa đạt'
+                                  : 'Lưu ý'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+
+                        {selectedItem.qaReport.policyWarnings.length > 0 && (
+                          <div className="rounded-xl bg-red-500/8 border border-red-500/25 p-3 space-y-1">
+                            <div className="text-[11px] font-bold text-red-700 dark:text-red-300">
+                              Cảnh báo chính sách cần lưu ý
+                            </div>
+                            <ul className="list-disc pl-4 text-xs text-red-700/90 dark:text-red-200 space-y-0.5">
+                              {selectedItem.qaReport.policyWarnings.map((w, i) => (
+                                <li key={i}>{w}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {selectedItem.qaReport.improvementTips.length > 0 && (
+                          <div className="rounded-xl bg-blue-500/8 border border-blue-500/25 p-3 space-y-1">
+                            <div className="text-[11px] font-bold text-blue-700 dark:text-blue-300">
+                              Gợi ý tối ưu giữ chân người xem
+                            </div>
+                            <ul className="list-disc pl-4 text-xs text-slate-700 dark:text-slate-200 space-y-0.5">
+                              {selectedItem.qaReport.improvementTips.map((t, i) => (
+                                <li key={i}>{t}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* TAB 4: Mandatory Approval Gate */}
+                {inspectorTab === 'approval' && (
+                  <div className="space-y-4">
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 p-4 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                          Trạng thái Cổng phê duyệt bắt buộc
+                        </span>
+                        <span
+                          className={`text-[11px] font-bold px-2.5 py-0.5 rounded border ${statusTone(
+                            selectedItem.workflowStatus
+                          )}`}
+                        >
+                          {WORKFLOW_LABELS[selectedItem.workflowStatus]}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Theo nguyên tắc vận hành an toàn của GaConPro, mọi video phải được người dùng xác nhận phê duyệt và ghi nhật ký kiểm toán trước khi đưa sang Trung tâm Đăng tải (CI-09).
+                      </p>
+                      {selectedItem.approvedAt && (
+                        <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                          Đã phê duyệt lúc:{' '}
+                          {new Date(selectedItem.approvedAt).toLocaleString('vi-VN')}
+                        </div>
+                      )}
+                      {selectedItem.rejectionReason && (
+                        <div className="text-xs text-red-600 dark:text-red-300">
+                          Lý do yêu cầu chỉnh sửa gần nhất: {selectedItem.rejectionReason}
+                        </div>
+                      )}
+                    </div>
+
+                    {!isLockedPublished && (
+                      <div className="space-y-3">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                            Ghi chú phê duyệt / Lý do yêu cầu chỉnh sửa
+                          </label>
+                          <input
+                            type="text"
+                            value={rejectReason}
+                            onChange={(e) => setRejectReason(e.target.value)}
+                            placeholder="Nhập ghi chú nếu muốn yêu cầu chỉnh sửa lại..."
+                            className="w-full px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {selectedItem.approvalStatus !== 'pending_approval' &&
+                            selectedItem.workflowStatus !== 'approved' && (
+                              <button
+                                type="button"
+                                disabled={decidingApproval}
+                                onClick={() => handleApprovalAction('submit_review')}
+                                className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>Gửi vào hàng đợi duyệt</span>
+                              </button>
+                            )}
+
+                          {selectedItem.workflowStatus !== 'approved' && (
+                            <button
+                              type="button"
+                              disabled={decidingApproval}
+                              onClick={() => handleApprovalAction('approve')}
+                              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Phê duyệt sẵn sàng đăng tải</span>
+                            </button>
+                          )}
+
+                          {selectedItem.workflowStatus !== 'approved' && (
+                            <button
+                              type="button"
+                              disabled={decidingApproval}
+                              onClick={() => handleApprovalAction('reject')}
+                              className="px-3.5 py-2 rounded-xl bg-red-600/10 hover:bg-red-600/20 text-red-700 dark:text-red-300 border border-red-500/30 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span>Trả lại chỉnh sửa</span>
+                            </button>
+                          )}
+
+                          {selectedItem.workflowStatus === 'approved' && (
+                            <button
+                              type="button"
+                              disabled={decidingApproval}
+                              onClick={() => handleApprovalAction('reopen')}
+                              className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 text-slate-800 dark:text-slate-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Mở lại chỉnh sửa sản xuất</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

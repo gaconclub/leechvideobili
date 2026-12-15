@@ -1,0 +1,1175 @@
+import fs from 'fs';
+import path from 'path';
+import { Type } from '@google/genai';
+import type {
+  CiContentItem,
+  CiPlatformId,
+  CiPublishAiScheduleAdvice,
+  CiPublishJob,
+  CiPublishLogEntry,
+  CiPublishPreflightCheck,
+  CiPublishVisibility,
+  CiSocialAccount,
+} from '../../src/types/channelIntelligence';
+import { callGeminiStructuredJson } from './aiOrchestratorService';
+import { buildProjectContextBlock, SPECIALIST_AGENT_PROMPTS } from './prompts';
+import { getDecryptedSocialToken } from './socialOAuthService';
+import {
+  addCiMemory,
+  appendCiAuditLog,
+  generateCiId,
+  getCiContentItemById,
+  getCiProjectById,
+  getCiPublishJobById,
+  getCiSocialAccountById,
+  listCiMemories,
+  saveCiPublishJob,
+  updateCiContentItemRecord,
+} from './store';
+
+const VALID_VISIBILITIES = new Set<CiPublishVisibility>(['public', 'unlisted', 'private']);
+
+const PLATFORM_TITLE_LIMITS: Record<CiPlatformId, number> = {
+  youtube: 100,
+  tiktok: 150,
+  facebook: 255,
+};
+
+function makePublishLog(
+  level: CiPublishLogEntry['level'],
+  event: string,
+  message: string
+): CiPublishLogEntry {
+  return {
+    id: generateCiId('plog'),
+    timestamp: new Date().toISOString(),
+    level,
+    event,
+    message,
+  };
+}
+
+function isPrivateOrBlockedHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves a local video media path strictly within allowed GaConPro output roots.
+ * Prevents path traversal outside project media directories.
+ */
+function resolveAllowedLocalVideoFile(mediaUrl: string): string | null {
+  const raw = String(mediaUrl || '').trim();
+  if (!raw) return null;
+
+  const allowedRoots = [
+    path.resolve(process.cwd(), 'data'),
+    path.resolve(process.cwd(), 'tmp'),
+    path.resolve(process.cwd(), 'public', 'uploads'),
+  ];
+
+  // Map known GaConPro relative API preview URLs to local storage safely
+  let candidateRel = '';
+  if (raw.startsWith('/api/derivative/file/')) {
+    candidateRel = path.join('data', 'derivative', decodeURIComponent(raw.replace('/api/derivative/file/', '')));
+  } else if (raw.startsWith('/api/studio/file/')) {
+    candidateRel = path.join('data', 'studio', decodeURIComponent(raw.replace('/api/studio/file/', '')));
+  } else if (raw.startsWith('/uploads/')) {
+    candidateRel = path.join('public', 'uploads', decodeURIComponent(raw.replace('/uploads/', '')));
+  } else if (!/^https?:\/\//i.test(raw) && !raw.startsWith('/api/')) {
+    candidateRel = raw.replace(/^\/+/, '');
+  } else {
+    return null;
+  }
+
+  const resolved = path.resolve(process.cwd(), candidateRel);
+  const insideAllowed = allowedRoots.some(
+    (root) => resolved === root || resolved.startsWith(root + path.sep)
+  );
+  if (!insideAllowed) return null;
+
+  try {
+    const stat = fs.statSync(resolved);
+    if (stat.isFile() && stat.size > 0) {
+      return resolved;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function isValidPublicMediaUrl(mediaUrl: string): boolean {
+  const raw = String(mediaUrl || '').trim();
+  if (!/^https:\/\//i.test(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    return !isPrivateOrBlockedHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function evaluatePublishPreflight(params: {
+  ownerId: string;
+  job: CiPublishJob;
+  content: CiContentItem | null;
+  account: CiSocialAccount | null;
+}): { passed: boolean; checks: CiPublishPreflightCheck[] } {
+  const checks: CiPublishPreflightCheck[] = [];
+  const { job, content, account, ownerId } = params;
+
+  // 1. Linked content approval check
+  if (!content) {
+    checks.push({
+      code: 'CONTENT_APPROVED',
+      label: 'Nội dung CI-07 đã phê duyệt',
+      status: 'fail',
+      detail: 'Không tìm thấy nội dung gốc trong Thư viện video (CI-07).',
+    });
+  } else if (content.approvalStatus !== 'approved') {
+    checks.push({
+      code: 'CONTENT_APPROVED',
+      label: 'Nội dung CI-07 đã phê duyệt',
+      status: 'fail',
+      detail: `Video đang ở trạng thái "${content.approvalStatus}". Phải phê duyệt ở CI-07 trước khi đăng tải.`,
+    });
+  } else {
+    checks.push({
+      code: 'CONTENT_APPROVED',
+      label: 'Nội dung CI-07 đã phê duyệt',
+      status: 'pass',
+      detail: `Video "${content.title.slice(0, 60)}" đã được phê duyệt hợp lệ.`,
+    });
+  }
+
+  // 2. Video media source check
+  const localFile = content ? resolveAllowedLocalVideoFile(content.mediaUrl) : null;
+  const publicUrlOk = content ? isValidPublicMediaUrl(content.mediaUrl) : false;
+  if (localFile) {
+    const sizeMb = (fs.statSync(localFile).size / (1024 * 1024)).toFixed(2);
+    checks.push({
+      code: 'MEDIA_SOURCE',
+      label: 'Tệp video đầu ra sẵn sàng',
+      status: 'pass',
+      detail: `Tệp cục bộ hợp lệ (${sizeMb} MB) sẵn sàng tải lên nền tảng.`,
+    });
+  } else if (publicUrlOk) {
+    checks.push({
+      code: 'MEDIA_SOURCE',
+      label: 'Tệp video đầu ra sẵn sàng',
+      status: 'pass',
+      detail: 'Đường dẫn HTTPS công khai hợp lệ cho video đầu ra.',
+    });
+  } else if (content?.mediaUrl?.startsWith('/api/')) {
+    checks.push({
+      code: 'MEDIA_SOURCE',
+      label: 'Tệp video đầu ra sẵn sàng',
+      status: 'warn',
+      detail:
+        'Video đang liên kết qua route xem trước cục bộ; cần tệp MP4 thực tế trong thư mục xuất bản khi bấm Đăng ngay.',
+    });
+  } else {
+    checks.push({
+      code: 'MEDIA_SOURCE',
+      label: 'Tệp video đầu ra sẵn sàng',
+      status: 'fail',
+      detail: 'Chưa có tệp video MP4 hoặc URL video HTTPS hợp lệ trên mục nội dung CI-07.',
+    });
+  }
+
+  // 3. Social account & OAuth token check
+  if (!account) {
+    checks.push({
+      code: 'ACCOUNT_OAUTH',
+      label: 'Tài khoản MXH & Token OAuth',
+      status: 'fail',
+      detail: 'Không tìm thấy tài khoản đích trong CI-08.',
+    });
+  } else if (account.status === 'expired' || account.status === 'revoked' || account.status === 'error') {
+    checks.push({
+      code: 'ACCOUNT_OAUTH',
+      label: 'Tài khoản MXH & Token OAuth',
+      status: 'fail',
+      detail: `Tài khoản "${account.displayName}" đang ở trạng thái "${account.status}". ${account.lastError || 'Cần kết nối lại OAuth ở CI-08.'}`,
+    });
+  } else {
+    const token = getDecryptedSocialToken(ownerId, account.id);
+    if (!token) {
+      checks.push({
+        code: 'ACCOUNT_OAUTH',
+        label: 'Tài khoản MXH & Token OAuth',
+        status: 'fail',
+        detail: 'Không tìm thấy OAuth access token mã hóa trên máy chủ. Vui lòng kết nối lại tài khoản.',
+      });
+    } else if (account.status === 'expiring_soon') {
+      checks.push({
+        code: 'ACCOUNT_OAUTH',
+        label: 'Tài khoản MXH & Token OAuth',
+        status: 'warn',
+        detail: `Tài khoản "${account.displayName}" sắp hết hạn token — nên làm mới trước giờ đăng.`,
+      });
+    } else {
+      checks.push({
+        code: 'ACCOUNT_OAUTH',
+        label: 'Tài khoản MXH & Token OAuth',
+        status: 'pass',
+        detail: `Kết nối OAuth hoạt động tốt (${account.displayName} · ${account.platform.toUpperCase()}).`,
+      });
+    }
+  }
+
+  // 4. Platform metadata compliance check
+  const maxTitleLen = PLATFORM_TITLE_LIMITS[job.platform];
+  const titleLen = job.publishTitle.trim().length;
+  if (titleLen === 0) {
+    checks.push({
+      code: 'METADATA_TITLE',
+      label: 'Tiêu đề & Metadata nền tảng',
+      status: 'fail',
+      detail: 'Thiếu tiêu đề đăng tải cho bài viết.',
+    });
+  } else if (titleLen > maxTitleLen) {
+    checks.push({
+      code: 'METADATA_TITLE',
+      label: 'Tiêu đề & Metadata nền tảng',
+      status: 'fail',
+      detail: `Tiêu đề dài ${titleLen} ký tự, vượt giới hạn ${maxTitleLen} ký tự của ${job.platform.toUpperCase()}.`,
+    });
+  } else if (!job.publishDescription.trim()) {
+    checks.push({
+      code: 'METADATA_TITLE',
+      label: 'Tiêu đề & Metadata nền tảng',
+      status: 'warn',
+      detail: `Tiêu đề đạt chuẩn (${titleLen}/${maxTitleLen} ký tự), nhưng mô tả đang trống.`,
+    });
+  } else {
+    checks.push({
+      code: 'METADATA_TITLE',
+      label: 'Tiêu đề & Metadata nền tảng',
+      status: 'pass',
+      detail: `Tiêu đề (${titleLen}/${maxTitleLen}), mô tả và ${job.publishHashtags.length} hashtag hợp lệ.`,
+    });
+  }
+
+  // 5. Schedule time validity
+  if (job.scheduledAt) {
+    const ms = Date.parse(job.scheduledAt);
+    if (!Number.isFinite(ms)) {
+      checks.push({
+        code: 'SCHEDULE_TIME',
+        label: 'Thời gian lên lịch',
+        status: 'fail',
+        detail: 'Định dạng thời gian hẹn đăng không hợp lệ.',
+      });
+    } else {
+      checks.push({
+        code: 'SCHEDULE_TIME',
+        label: 'Thời gian lên lịch',
+        status: 'pass',
+        detail: `Đã đặt lịch: ${new Date(ms).toLocaleString('vi-VN')}.`,
+      });
+    }
+  } else {
+    checks.push({
+      code: 'SCHEDULE_TIME',
+      label: 'Thời gian lên lịch',
+      status: 'pass',
+      detail: 'Chế độ đăng thủ công ngay sau khi người dùng xác nhận.',
+    });
+  }
+
+  const passed = checks.every((c) => c.status !== 'fail');
+  return { passed, checks };
+}
+
+export function createPublishJobValidated(params: {
+  ownerId: string;
+  contentItemId: string;
+  socialAccountId: string;
+  visibility?: CiPublishVisibility;
+  publishTitle?: string;
+  publishDescription?: string;
+  publishHashtags?: string[];
+  pinnedComment?: string;
+  scheduledAt?: string | null;
+}): CiPublishJob {
+  const content = getCiContentItemById(params.ownerId, params.contentItemId);
+  if (!content) {
+    throw new Error('Không tìm thấy video trong Thư viện nội dung (CI-07).');
+  }
+  if (content.approvalStatus !== 'approved') {
+    throw new Error(
+      'Chỉ có thể tạo lệnh đăng tải cho video đã được phê duyệt (Approved) tại CI-07.'
+    );
+  }
+
+  const account = getCiSocialAccountById(params.ownerId, params.socialAccountId);
+  if (!account) {
+    throw new Error('Không tìm thấy tài khoản mạng xã hội đích (CI-08).');
+  }
+
+  const variant = content.platformCopy?.[account.platform];
+  const rawTitle = (params.publishTitle || variant?.title || content.title || '').trim();
+  if (!rawTitle) {
+    throw new Error('Vui lòng nhập tiêu đề đăng tải.');
+  }
+  const rawDescription =
+    typeof params.publishDescription === 'string'
+      ? params.publishDescription.trim()
+      : (variant?.description || content.scriptHook || '').trim();
+  const hashtags = Array.isArray(params.publishHashtags)
+    ? params.publishHashtags.map((h) => String(h).trim()).filter(Boolean).slice(0, 20)
+    : Array.isArray(variant?.hashtags)
+      ? variant.hashtags.slice(0, 20)
+      : [];
+  const pinnedComment =
+    typeof params.pinnedComment === 'string'
+      ? params.pinnedComment.trim().slice(0, 500)
+      : (variant?.pinnedComment || '').trim().slice(0, 500);
+
+  const visibility: CiPublishVisibility =
+    params.visibility && VALID_VISIBILITIES.has(params.visibility)
+      ? params.visibility
+      : 'public';
+
+  let scheduledAt: string | null = null;
+  if (params.scheduledAt && String(params.scheduledAt).trim()) {
+    const parsed = Date.parse(String(params.scheduledAt));
+    if (!Number.isFinite(parsed)) {
+      throw new Error('Thời gian hẹn đăng không đúng định dạng ngày giờ.');
+    }
+    scheduledAt = new Date(parsed).toISOString();
+  }
+
+  const nowIso = new Date().toISOString();
+  const job: CiPublishJob = {
+    id: generateCiId('pub'),
+    ownerId: params.ownerId,
+    projectId: content.projectId || account.projectId || null,
+    contentItemId: content.id,
+    contentTitle: content.title,
+    socialAccountId: account.id,
+    socialAccountName: account.displayName,
+    platform: account.platform,
+    visibility,
+    publishTitle: rawTitle.slice(0, 300),
+    publishDescription: rawDescription.slice(0, 5000),
+    publishHashtags: hashtags,
+    pinnedComment,
+    scheduledAt,
+    status: 'awaiting_confirmation',
+    preflightPassed: false,
+    preflightChecks: [],
+    aiAdvice: null,
+    confirmedByUser: false,
+    confirmedAt: null,
+    confirmationNote: '',
+    externalPostId: '',
+    externalPostUrl: '',
+    publishedAt: null,
+    lastError: '',
+    retryCount: 0,
+    publishLogs: [
+      makePublishLog(
+        'info',
+        'JOB_CREATED',
+        `Khởi tạo lệnh đăng tải lên ${account.platform.toUpperCase()} (${account.displayName}) — đang chờ người dùng xác nhận.`
+      ),
+    ],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const preflight = evaluatePublishPreflight({
+    ownerId: params.ownerId,
+    job,
+    content,
+    account,
+  });
+  job.preflightPassed = preflight.passed;
+  job.preflightChecks = preflight.checks;
+
+  saveCiPublishJob(job);
+  appendCiAuditLog({
+    ownerId: params.ownerId,
+    action: 'PUBLISH_JOB_CREATED',
+    targetType: 'publish_job',
+    targetId: job.id,
+    summary: `Tạo lệnh đăng tải "${job.publishTitle.slice(0, 80)}" lên ${job.platform.toUpperCase()} (${account.displayName}).`,
+  });
+  return job;
+}
+
+export function updatePublishJobValidated(
+  ownerId: string,
+  jobId: string,
+  patch: Partial<{
+    visibility: CiPublishVisibility;
+    publishTitle: string;
+    publishDescription: string;
+    publishHashtags: string[];
+    pinnedComment: string;
+    scheduledAt: string | null;
+  }>
+): CiPublishJob {
+  const existing = getCiPublishJobById(ownerId, jobId);
+  if (!existing) {
+    throw new Error('Không tìm thấy lệnh đăng tải.');
+  }
+  if (existing.status === 'published' || existing.status === 'publishing') {
+    throw new Error('Không thể chỉnh sửa lệnh đăng đang chạy hoặc đã xuất bản.');
+  }
+
+  let nextScheduledAt = existing.scheduledAt;
+  if (patch.scheduledAt !== undefined) {
+    if (!patch.scheduledAt) {
+      nextScheduledAt = null;
+    } else {
+      const ms = Date.parse(patch.scheduledAt);
+      if (!Number.isFinite(ms)) {
+        throw new Error('Thời gian hẹn đăng không hợp lệ.');
+      }
+      nextScheduledAt = new Date(ms).toISOString();
+    }
+  }
+
+  // Editing metadata/schedule resets explicit user confirmation so user must re-confirm final payload!
+  const updated: CiPublishJob = {
+    ...existing,
+    visibility:
+      patch.visibility && VALID_VISIBILITIES.has(patch.visibility)
+        ? patch.visibility
+        : existing.visibility,
+    publishTitle:
+      typeof patch.publishTitle === 'string' && patch.publishTitle.trim()
+        ? patch.publishTitle.trim().slice(0, 300)
+        : existing.publishTitle,
+    publishDescription:
+      typeof patch.publishDescription === 'string'
+        ? patch.publishDescription.trim().slice(0, 5000)
+        : existing.publishDescription,
+    publishHashtags: Array.isArray(patch.publishHashtags)
+      ? patch.publishHashtags.map((h) => String(h).trim()).filter(Boolean).slice(0, 20)
+      : existing.publishHashtags,
+    pinnedComment:
+      typeof patch.pinnedComment === 'string'
+        ? patch.pinnedComment.trim().slice(0, 500)
+        : existing.pinnedComment,
+    scheduledAt: nextScheduledAt,
+    confirmedByUser: false,
+    confirmedAt: null,
+    status: existing.status === 'cancelled' ? 'cancelled' : 'awaiting_confirmation',
+    publishLogs: [
+      makePublishLog(
+        'info',
+        'JOB_UPDATED',
+        'Cập nhật metadata/lịch đăng — yêu cầu xác nhận lại trước khi xuất bản.'
+      ),
+      ...existing.publishLogs,
+    ].slice(0, 40),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const content = getCiContentItemById(ownerId, updated.contentItemId);
+  const account = getCiSocialAccountById(ownerId, updated.socialAccountId);
+  const preflight = evaluatePublishPreflight({ ownerId, job: updated, content, account });
+  updated.preflightPassed = preflight.passed;
+  updated.preflightChecks = preflight.checks;
+
+  saveCiPublishJob(updated);
+  return updated;
+}
+
+export function runPublishJobPreflight(ownerId: string, jobId: string): CiPublishJob {
+  const existing = getCiPublishJobById(ownerId, jobId);
+  if (!existing) {
+    throw new Error('Không tìm thấy lệnh đăng tải.');
+  }
+  const content = getCiContentItemById(ownerId, existing.contentItemId);
+  const account = getCiSocialAccountById(ownerId, existing.socialAccountId);
+  const preflight = evaluatePublishPreflight({ ownerId, job: existing, content, account });
+
+  const updated: CiPublishJob = {
+    ...existing,
+    preflightPassed: preflight.passed,
+    preflightChecks: preflight.checks,
+    publishLogs: [
+      makePublishLog(
+        preflight.passed ? 'success' : 'warn',
+        'PREFLIGHT_CHECK',
+        preflight.passed
+          ? 'Kiểm tra tiền xuất bản đạt 100% điều kiện.'
+          : `Kiểm tra tiền xuất bản phát hiện ${preflight.checks.filter((c) => c.status === 'fail').length} lỗi cần khắc phục.`
+      ),
+      ...existing.publishLogs,
+    ].slice(0, 40),
+    updatedAt: new Date().toISOString(),
+  };
+  saveCiPublishJob(updated);
+  return updated;
+}
+
+export async function generatePublishScheduleAdviceWithAi(
+  ownerId: string,
+  jobId: string
+): Promise<CiPublishJob> {
+  const existing = getCiPublishJobById(ownerId, jobId);
+  if (!existing) {
+    throw new Error('Không tìm thấy lệnh đăng tải.');
+  }
+
+  const content = getCiContentItemById(ownerId, existing.contentItemId);
+  const project = existing.projectId ? getCiProjectById(ownerId, existing.projectId) : null;
+  const projectBlock = project
+    ? buildProjectContextBlock(project, listCiMemories(ownerId, project.id))
+    : 'Chưa gắn dự án cụ thể.';
+
+  const nowIso = new Date().toISOString();
+  const prompt = `
+Ngữ cảnh dự án:
+${projectBlock}
+
+Thông tin lệnh đăng tải cần tư vấn:
+- Nền tảng: ${existing.platform.toUpperCase()}
+- Tài khoản đích: ${existing.socialAccountName}
+- Tiêu đề dự kiến: ${existing.publishTitle}
+- Mô tả dự kiến: ${existing.publishDescription || '(trống)'}
+- Hashtag: ${existing.publishHashtags.join(' ') || '(chưa có)'}
+- Tỷ lệ khung hình: ${content?.aspectRatio || '9:16'}
+- Chế độ hiển thị: ${existing.visibility}
+- Thời điểm hiện tại (UTC ISO): ${nowIso}
+
+Hãy tư vấn bằng tiếng Việt:
+1. Khung giờ đăng tối ưu tiếp theo (recommendedWindowIso dạng ISO-8601 trong 72h tới và recommendedWindowLabel dễ hiểu theo giờ VN/thị trường mục tiêu).
+2. Lý do ngắn gọn dựa trên hành vi người xem nền tảng.
+3. 2–4 gợi ý tối ưu tiêu đề/mô tả/hashtag trước khi bấm đăng.
+4. 2–3 điểm kiểm tra chính sách nền tảng cần lưu ý.
+`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      recommendedWindowIso: { type: Type.STRING },
+      recommendedWindowLabel: { type: Type.STRING },
+      rationale: { type: Type.STRING },
+      metadataSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+      policyChecks: { type: Type.ARRAY, items: { type: Type.STRING } },
+    },
+    required: [
+      'recommendedWindowIso',
+      'recommendedWindowLabel',
+      'rationale',
+      'metadataSuggestions',
+      'policyChecks',
+    ],
+  };
+
+  const { data, modelUsed } = await callGeminiStructuredJson<{
+    recommendedWindowIso: string;
+    recommendedWindowLabel: string;
+    rationale: string;
+    metadataSuggestions: string[];
+    policyChecks: string[];
+  }>({
+    ownerId,
+    agent: 'PUBLISHING_MANAGER',
+    systemInstruction: SPECIALIST_AGENT_PROMPTS.PUBLISHING_MANAGER,
+    prompt,
+    responseSchema,
+    label: `CI-09 Schedule Advice: ${existing.platform}`,
+  });
+
+  const validIso = Number.isFinite(Date.parse(data.recommendedWindowIso))
+    ? new Date(data.recommendedWindowIso).toISOString()
+    : new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
+
+  const advice: CiPublishAiScheduleAdvice = {
+    recommendedWindowIso: validIso,
+    recommendedWindowLabel: String(data.recommendedWindowLabel || 'Khung giờ cao điểm tối nay'),
+    rationale: String(data.rationale || ''),
+    metadataSuggestions: Array.isArray(data.metadataSuggestions)
+      ? data.metadataSuggestions.map(String).slice(0, 6)
+      : [],
+    policyChecks: Array.isArray(data.policyChecks) ? data.policyChecks.map(String).slice(0, 6) : [],
+    generatedAt: new Date().toISOString(),
+    modelUsed,
+  };
+
+  const updated: CiPublishJob = {
+    ...existing,
+    aiAdvice: advice,
+    publishLogs: [
+      makePublishLog(
+        'info',
+        'AI_SCHEDULE_ADVICE',
+        `Publishing Manager AI đề xuất khung giờ: ${advice.recommendedWindowLabel}.`
+      ),
+      ...existing.publishLogs,
+    ].slice(0, 40),
+    updatedAt: new Date().toISOString(),
+  };
+  saveCiPublishJob(updated);
+  return updated;
+}
+
+export function confirmPublishJob(params: {
+  ownerId: string;
+  jobId: string;
+  confirmedByUser: boolean;
+  confirmationNote?: string;
+}): CiPublishJob {
+  if (params.confirmedByUser !== true) {
+    throw new Error('Bắt buộc có xác nhận chủ động (confirmedByUser = true) từ người dùng.');
+  }
+
+  const existing = getCiPublishJobById(params.ownerId, params.jobId);
+  if (!existing) {
+    throw new Error('Không tìm thấy lệnh đăng tải.');
+  }
+  if (existing.status === 'published') {
+    throw new Error('Lệnh đăng này đã được xuất bản thành công.');
+  }
+  if (existing.status === 'cancelled') {
+    throw new Error('Lệnh đăng đã bị hủy, không thể xác nhận.');
+  }
+
+  const content = getCiContentItemById(params.ownerId, existing.contentItemId);
+  const account = getCiSocialAccountById(params.ownerId, existing.socialAccountId);
+  const preflight = evaluatePublishPreflight({
+    ownerId: params.ownerId,
+    job: existing,
+    content,
+    account,
+  });
+
+  // Block confirmation if content isn't approved or title is invalid
+  const blockingFails = preflight.checks.filter(
+    (c) => c.status === 'fail' && (c.code === 'CONTENT_APPROVED' || c.code === 'METADATA_TITLE')
+  );
+  if (blockingFails.length > 0) {
+    throw new Error(blockingFails[0].detail);
+  }
+
+  const nowIso = new Date().toISOString();
+  const note = String(params.confirmationNote || 'Người dùng đã kiểm tra và xác nhận đăng tải.').trim().slice(0, 300);
+
+  const updated: CiPublishJob = {
+    ...existing,
+    status: 'scheduled',
+    preflightPassed: preflight.passed,
+    preflightChecks: preflight.checks,
+    confirmedByUser: true,
+    confirmedAt: nowIso,
+    confirmationNote: note,
+    lastError: '',
+    publishLogs: [
+      makePublishLog(
+        'success',
+        'USER_CONFIRMED',
+        `Người dùng đã xác nhận xuất bản (${note}). Sẵn sàng đăng lên ${existing.platform.toUpperCase()}.`
+      ),
+      ...existing.publishLogs,
+    ].slice(0, 40),
+    updatedAt: nowIso,
+  };
+  saveCiPublishJob(updated);
+
+  if (content && content.workflowStatus === 'approved') {
+    updateCiContentItemRecord(params.ownerId, content.id, { workflowStatus: 'scheduled' });
+  }
+
+  if (updated.projectId) {
+    addCiMemory({
+      ownerId: params.ownerId,
+      projectId: updated.projectId,
+      memoryType: 'decision_memory',
+      title: `Xác nhận đăng tải: ${updated.publishTitle.slice(0, 100)}`,
+      summary: `Phê duyệt đăng lên ${updated.platform.toUpperCase()} (${updated.socialAccountName}), chế độ ${updated.visibility}${updated.scheduledAt ? `, hẹn giờ ${updated.scheduledAt}` : ', đăng ngay'}.`,
+      source: `publish_confirm:${updated.id}`,
+      dataSourceType: 'user_input',
+      confidence: 100,
+      verifiedStatus: 'verified',
+    });
+  }
+
+  appendCiAuditLog({
+    ownerId: params.ownerId,
+    action: 'PUBLISH_JOB_CONFIRMED',
+    targetType: 'publish_job',
+    targetId: updated.id,
+    summary: `Người dùng xác nhận lệnh đăng "${updated.publishTitle.slice(0, 80)}" lên ${updated.platform.toUpperCase()}.`,
+  });
+
+  return updated;
+}
+
+export function cancelPublishJob(ownerId: string, jobId: string): CiPublishJob {
+  const existing = getCiPublishJobById(ownerId, jobId);
+  if (!existing) {
+    throw new Error('Không tìm thấy lệnh đăng tải.');
+  }
+  if (existing.status === 'published') {
+    throw new Error('Không thể hủy lệnh đăng đã xuất bản thành công.');
+  }
+  const nowIso = new Date().toISOString();
+  const updated: CiPublishJob = {
+    ...existing,
+    status: 'cancelled',
+    publishLogs: [
+      makePublishLog('warn', 'JOB_CANCELLED', 'Người dùng đã hủy lệnh đăng tải.'),
+      ...existing.publishLogs,
+    ].slice(0, 40),
+    updatedAt: nowIso,
+  };
+  saveCiPublishJob(updated);
+  appendCiAuditLog({
+    ownerId,
+    action: 'PUBLISH_JOB_CANCELLED',
+    targetType: 'publish_job',
+    targetId: updated.id,
+    summary: `Hủy lệnh đăng tải "${updated.publishTitle.slice(0, 80)}".`,
+  });
+  return updated;
+}
+
+async function uploadToYouTubeReal(params: {
+  accessToken: string;
+  localFilePath: string;
+  job: CiPublishJob;
+}): Promise<{ externalPostId: string; externalPostUrl: string }> {
+  const stat = fs.statSync(params.localFilePath);
+  const fullDesc = [
+    params.job.publishDescription,
+    params.job.publishHashtags.length > 0 ? params.job.publishHashtags.join(' ') : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const initRes = await fetch(
+    'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Length': String(stat.size),
+        'X-Upload-Content-Type': 'video/mp4',
+      },
+      body: JSON.stringify({
+        snippet: {
+          title: params.job.publishTitle.slice(0, 100),
+          description: fullDesc.slice(0, 5000),
+          tags: params.job.publishHashtags.map((t) => t.replace(/^#/, '')).slice(0, 15),
+        },
+        status: {
+          privacyStatus: params.job.visibility,
+          selfDeclaredMadeForKids: false,
+        },
+      }),
+      signal: AbortSignal.timeout(25_000),
+    }
+  );
+
+  if (!initRes.ok) {
+    const errText = await initRes.text().catch(() => '');
+    throw new Error(`YouTube API từ chối khởi tạo upload (${initRes.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const uploadUrl = initRes.headers.get('location');
+  if (!uploadUrl) {
+    throw new Error('YouTube API không trả về resumable upload Location header.');
+  }
+
+  const fileBuffer = fs.readFileSync(params.localFilePath);
+  const uploadRes = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${params.accessToken}`,
+      'Content-Type': 'video/mp4',
+      'Content-Length': String(fileBuffer.length),
+    },
+    body: fileBuffer,
+    signal: AbortSignal.timeout(180_000),
+  });
+  const uploadJson: any = await uploadRes.json().catch(() => ({}));
+  if (!uploadRes.ok || !uploadJson.id) {
+    throw new Error(
+      `YouTube upload video thất bại (${uploadRes.status}): ${uploadJson?.error?.message || 'Unknown error'}`
+    );
+  }
+
+  return {
+    externalPostId: String(uploadJson.id),
+    externalPostUrl: `https://www.youtube.com/watch?v=${uploadJson.id}`,
+  };
+}
+
+async function uploadToTikTokReal(params: {
+  accessToken: string;
+  localFilePath: string | null;
+  publicVideoUrl: string | null;
+  job: CiPublishJob;
+}): Promise<{ externalPostId: string; externalPostUrl: string }> {
+  const privacyMap: Record<CiPublishVisibility, string> = {
+    public: 'PUBLIC_TO_EVERYONE',
+    unlisted: 'MUTUAL_FOLLOW_FRIENDS',
+    private: 'SELF_ONLY',
+  };
+  const caption = [params.job.publishTitle, params.job.publishHashtags.join(' ')]
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 150);
+
+  if (params.localFilePath) {
+    const fileBuffer = fs.readFileSync(params.localFilePath);
+    const initRes = await fetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({
+        post_info: {
+          title: caption,
+          privacy_level: privacyMap[params.job.visibility],
+          disable_duet: false,
+          disable_comment: false,
+          disable_stitch: false,
+        },
+        source_info: {
+          source: 'FILE_UPLOAD',
+          video_size: fileBuffer.length,
+          chunk_size: fileBuffer.length,
+          total_chunk_count: 1,
+        },
+      }),
+      signal: AbortSignal.timeout(25_000),
+    });
+    const initJson: any = await initRes.json().catch(() => ({}));
+    if (!initRes.ok || !initJson?.data?.upload_url || !initJson?.data?.publish_id) {
+      throw new Error(
+        `TikTok API từ chối khởi tạo đăng video (${initRes.status}): ${initJson?.error?.message || 'Check scope video.publish'}`
+      );
+    }
+
+    const putRes = await fetch(String(initJson.data.upload_url), {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Content-Length': String(fileBuffer.length),
+        'Content-Range': `bytes 0-${fileBuffer.length - 1}/${fileBuffer.length}`,
+      },
+      body: fileBuffer,
+      signal: AbortSignal.timeout(180_000),
+    });
+    if (!putRes.ok) {
+      throw new Error(`TikTok upload binary video thất bại (HTTP ${putRes.status}).`);
+    }
+
+    return {
+      externalPostId: String(initJson.data.publish_id),
+      externalPostUrl: 'https://www.tiktok.com/creator-center/content',
+    };
+  }
+
+  if (params.publicVideoUrl) {
+    const initRes = await fetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({
+        post_info: {
+          title: caption,
+          privacy_level: privacyMap[params.job.visibility],
+        },
+        source_info: {
+          source: 'PULL_FROM_URL',
+          video_url: params.publicVideoUrl,
+        },
+      }),
+      signal: AbortSignal.timeout(25_000),
+    });
+    const initJson: any = await initRes.json().catch(() => ({}));
+    if (!initRes.ok || !initJson?.data?.publish_id) {
+      throw new Error(
+        `TikTok PULL_FROM_URL thất bại (${initRes.status}): ${initJson?.error?.message || 'Domain chưa được xác minh trên TikTok'}`
+      );
+    }
+    return {
+      externalPostId: String(initJson.data.publish_id),
+      externalPostUrl: 'https://www.tiktok.com/creator-center/content',
+    };
+  }
+
+  throw new Error('Không có tệp video MP4 hoặc URL video công khai hợp lệ để đăng lên TikTok.');
+}
+
+async function uploadToFacebookReal(params: {
+  pageId: string;
+  pageAccessToken: string;
+  localFilePath: string | null;
+  publicVideoUrl: string | null;
+  job: CiPublishJob;
+}): Promise<{ externalPostId: string; externalPostUrl: string }> {
+  const description = [params.job.publishDescription, params.job.publishHashtags.join(' ')]
+    .filter(Boolean)
+    .join('\n\n');
+
+  if (params.publicVideoUrl && !params.localFilePath) {
+    const res = await fetch(
+      `https://graph-video.facebook.com/v21.0/${encodeURIComponent(params.pageId)}/videos`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          access_token: params.pageAccessToken,
+          file_url: params.publicVideoUrl,
+          title: params.job.publishTitle,
+          description,
+          published: params.job.visibility === 'public' ? 'true' : 'false',
+        }),
+        signal: AbortSignal.timeout(60_000),
+      }
+    );
+    const json: any = await res.json().catch(() => ({}));
+    if (!res.ok || !json.id) {
+      throw new Error(
+        `Facebook Graph API từ chối đăng video (${res.status}): ${json?.error?.message || 'Unknown error'}`
+      );
+    }
+    return {
+      externalPostId: String(json.id),
+      externalPostUrl: `https://www.facebook.com/${json.id}`,
+    };
+  }
+
+  if (params.localFilePath) {
+    const form = new FormData();
+    const bytes = fs.readFileSync(params.localFilePath);
+    const blob = new Blob([bytes], { type: 'video/mp4' });
+    form.append('access_token', params.pageAccessToken);
+    form.append('title', params.job.publishTitle);
+    form.append('description', description);
+    form.append('published', params.job.visibility === 'public' ? 'true' : 'false');
+    form.append('source', blob, path.basename(params.localFilePath));
+
+    const res = await fetch(
+      `https://graph-video.facebook.com/v21.0/${encodeURIComponent(params.pageId)}/videos`,
+      {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(180_000),
+      }
+    );
+    const json: any = await res.json().catch(() => ({}));
+    if (!res.ok || !json.id) {
+      throw new Error(
+        `Facebook upload video thất bại (${res.status}): ${json?.error?.message || 'Unknown error'}`
+      );
+    }
+    return {
+      externalPostId: String(json.id),
+      externalPostUrl: `https://www.facebook.com/${json.id}`,
+    };
+  }
+
+  throw new Error('Không tìm thấy tệp video MP4 hoặc URL video công khai hợp lệ để đăng Facebook.');
+}
+
+export async function executePublishJobNow(
+  ownerId: string,
+  jobId: string
+): Promise<CiPublishJob> {
+  const existing = getCiPublishJobById(ownerId, jobId);
+  if (!existing) {
+    throw new Error('Không tìm thấy lệnh đăng tải.');
+  }
+  if (existing.status === 'published') {
+    throw new Error('Lệnh đăng tải này đã hoàn tất xuất bản.');
+  }
+  if (existing.status === 'cancelled') {
+    throw new Error('Lệnh đăng tải đã bị hủy.');
+  }
+  if (!existing.confirmedByUser) {
+    throw new Error(
+      'Cần xác nhận thủ công từ người dùng (cổng phê duyệt bắt buộc) trước khi thực thi đăng tải.'
+    );
+  }
+
+  const content = getCiContentItemById(ownerId, existing.contentItemId);
+  const account = getCiSocialAccountById(ownerId, existing.socialAccountId);
+  const preflight = evaluatePublishPreflight({ ownerId, job: existing, content, account });
+
+  const startIso = new Date().toISOString();
+  const publishingState: CiPublishJob = {
+    ...existing,
+    status: 'publishing',
+    preflightPassed: preflight.passed,
+    preflightChecks: preflight.checks,
+    retryCount: existing.status === 'failed' ? existing.retryCount + 1 : existing.retryCount,
+    publishLogs: [
+      makePublishLog(
+        'info',
+        'PUBLISH_STARTED',
+        `Bắt đầu gửi video lên API chính thức của ${existing.platform.toUpperCase()} (${existing.socialAccountName}).`
+      ),
+      ...existing.publishLogs,
+    ].slice(0, 40),
+    updatedAt: startIso,
+  };
+  saveCiPublishJob(publishingState);
+
+  try {
+    if (!content || content.approvalStatus !== 'approved') {
+      throw new Error('Video gốc trong CI-07 chưa ở trạng thái đã phê duyệt (approved).');
+    }
+    if (!account) {
+      throw new Error('Tài khoản mạng xã hội đích không còn tồn tại trong CI-08.');
+    }
+    if (account.status === 'expired' || account.status === 'revoked' || account.status === 'error') {
+      throw new Error(
+        `Tài khoản "${account.displayName}" đang ở trạng thái "${account.status}". Vui lòng kết nối lại OAuth.`
+      );
+    }
+
+    const token = getDecryptedSocialToken(ownerId, account.id);
+    if (!token?.accessToken) {
+      throw new Error(
+        'Không tìm thấy OAuth access token hợp lệ trên máy chủ. Vui lòng kết nối lại tài khoản ở CI-08.'
+      );
+    }
+
+    const localFilePath = resolveAllowedLocalVideoFile(content.mediaUrl);
+    const publicVideoUrl = isValidPublicMediaUrl(content.mediaUrl) ? content.mediaUrl : null;
+
+    if (!localFilePath && !publicVideoUrl) {
+      throw new Error(
+        'Không tìm thấy tệp video MP4 hợp lệ trong thư mục xuất bản hoặc URL HTTPS công khai trên nội dung CI-07.'
+      );
+    }
+
+    let result: { externalPostId: string; externalPostUrl: string };
+    if (existing.platform === 'youtube') {
+      if (!localFilePath) {
+        throw new Error(
+          'YouTube Data API v3 yêu cầu tệp video MP4 cục bộ đã render từ Studio/Video Phái Sinh để tải lên.'
+        );
+      }
+      result = await uploadToYouTubeReal({
+        accessToken: token.accessToken,
+        localFilePath,
+        job: publishingState,
+      });
+    } else if (existing.platform === 'tiktok') {
+      result = await uploadToTikTokReal({
+        accessToken: token.accessToken,
+        localFilePath,
+        publicVideoUrl,
+        job: publishingState,
+      });
+    } else {
+      if (!token.pageId || !token.pageAccessToken) {
+        throw new Error(
+          'Facebook Graph API yêu cầu kết nối một Facebook Page (pages_manage_posts) có Page Access Token hợp lệ.'
+        );
+      }
+      result = await uploadToFacebookReal({
+        pageId: token.pageId,
+        pageAccessToken: token.pageAccessToken,
+        localFilePath,
+        publicVideoUrl,
+        job: publishingState,
+      });
+    }
+
+    const doneIso = new Date().toISOString();
+    const publishedJob: CiPublishJob = {
+      ...publishingState,
+      status: 'published',
+      externalPostId: result.externalPostId,
+      externalPostUrl: result.externalPostUrl,
+      publishedAt: doneIso,
+      lastError: '',
+      publishLogs: [
+        makePublishLog(
+          'success',
+          'PUBLISH_SUCCEEDED',
+          `Xuất bản thành công! Mã bài đăng: ${result.externalPostId}.`
+        ),
+        ...publishingState.publishLogs,
+      ].slice(0, 40),
+      updatedAt: doneIso,
+    };
+    saveCiPublishJob(publishedJob);
+
+    updateCiContentItemRecord(ownerId, content.id, { workflowStatus: 'published' });
+
+    appendCiAuditLog({
+      ownerId,
+      action: 'PUBLISH_JOB_PUBLISHED',
+      targetType: 'publish_job',
+      targetId: publishedJob.id,
+      summary: `Đăng tải thành công "${publishedJob.publishTitle.slice(0, 80)}" lên ${publishedJob.platform.toUpperCase()} (ID: ${publishedJob.externalPostId}).`,
+    });
+
+    return publishedJob;
+  } catch (err: any) {
+    const errMsg = String(err?.message || 'Lỗi không xác định khi gọi API đăng tải nền tảng.');
+    const failIso = new Date().toISOString();
+    const failedJob: CiPublishJob = {
+      ...publishingState,
+      status: 'failed',
+      lastError: errMsg.slice(0, 1000),
+      publishLogs: [
+        makePublishLog('error', 'PUBLISH_FAILED', errMsg.slice(0, 500)),
+        ...publishingState.publishLogs,
+      ].slice(0, 40),
+      updatedAt: failIso,
+    };
+    saveCiPublishJob(failedJob);
+
+    appendCiAuditLog({
+      ownerId,
+      action: 'PUBLISH_JOB_FAILED',
+      targetType: 'publish_job',
+      targetId: failedJob.id,
+      summary: `Đăng tải thất bại "${failedJob.publishTitle.slice(0, 60)}" lên ${failedJob.platform.toUpperCase()}: ${errMsg.slice(0, 200)}`,
+    });
+
+    return failedJob;
+  }
+}

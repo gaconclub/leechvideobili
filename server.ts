@@ -25,6 +25,12 @@ import {
   normalizeBatchLocalizationConfig,
 } from './server/batchLocalization';
 import {
+  detectLanguageHeuristic,
+  generateVideoMetadataCopy,
+} from './server/videoCopywriter';
+import { createChannelIntelligenceRouter } from './server/channelIntelligence/router';
+import { handleCiSocialOAuthCallback } from './server/channelIntelligence/socialOAuthService';
+import {
   CPU_ENCODE_THREADS,
   detectAvailableHwH264Encoder,
   getHwH264CodecArgs,
@@ -6126,6 +6132,7 @@ async function processYouTubeDownloadJob(
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '50mb' }));
 
   const ALLOWED_IMAGE_PROXY_SUFFIXES = [
@@ -12202,6 +12209,52 @@ async function startServer() {
       }
     }
   });
+
+  // Video Copywriter: instant language detection + Gemini multi-platform title/description/hashtag generator
+  app.post('/api/studio/copywriter/detect-language', (req, res) => {
+    try {
+      const text = String(req.body?.text || '').trim();
+      if (!text) {
+        return res.json({ ok: true, detected: null });
+      }
+      const detected = detectLanguageHeuristic(text);
+      return res.json({ ok: true, detected });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Không thể nhận diện ngôn ngữ' });
+    }
+  });
+
+  app.post('/api/studio/copywriter/generate', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const result = await generateVideoMetadataCopy({
+        inputText: String(body.inputText || ''),
+        extraNotes: typeof body.extraNotes === 'string' ? body.extraNotes : undefined,
+        channelStyle: typeof body.channelStyle === 'string' ? body.channelStyle : undefined,
+        outputLanguage: body.outputLanguage || 'vi',
+        platforms: Array.isArray(body.platforms) ? body.platforms : ['youtube', 'tiktok', 'facebook'],
+        tone: body.tone || 'viral',
+        titleCount: typeof body.titleCount === 'number' ? body.titleCount : 4,
+        includeEmoji: body.includeEmoji !== false,
+        includeCta: body.includeCta !== false,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      const msg = String(err?.message || 'Lỗi tạo tiêu đề, mô tả & hashtag video');
+      const status =
+        msg.includes('Vui lòng nhập') || msg.includes('Vui lòng chọn') || msg.includes('quá dài')
+          ? 400
+          : 500;
+      return res.status(status).json({ error: msg });
+    }
+  });
+
+  // AI Channel Intelligence (Independent V1.0 Module)
+  app.use('/api/v1/channel-intelligence', createChannelIntelligenceRouter());
+  app.get(
+    ['/auth/ci-social/:platform/callback', '/auth/ci-social/:platform/callback/'],
+    handleCiSocialOAuthCallback
+  );
 
   // Ensure unmatched /api/* routes return JSON 404 instead of Vite SPA HTML
   app.use('/api', (_req, res) => {

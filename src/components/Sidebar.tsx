@@ -11,6 +11,8 @@ import {
   Cpu,
   Activity,
   Video,
+  Wand2,
+  Radar,
 } from 'lucide-react';
 import { ServerCapabilitiesStatus } from '../types/bilibili';
 import { APP_VERSION } from '../version';
@@ -21,6 +23,8 @@ export type AppNavTab =
   | 'search'
   | 'studio'
   | 'video_to_video'
+  | 'copywriter'
+  | 'channel_intelligence'
   | 'command_center'
   | 'production_monitor'
   | 'settings'
@@ -189,6 +193,46 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </span>
                   <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-cyan-500/15 dark:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 border border-cyan-400/30 font-semibold whitespace-nowrap">
                     Motion
+                  </span>
+                </button>
+              </li>
+
+              <li>
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('copywriter')}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-medium transition cursor-pointer ${
+                    normalizedTab === 'copywriter'
+                      ? 'bg-gradient-to-r from-violet-600/20 via-indigo-500/15 to-cyan-500/15 dark:from-violet-600/35 dark:to-cyan-500/20 text-slate-900 dark:text-white border border-violet-400/45 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-white/5 border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Wand2 className="w-4 h-4 text-fuchsia-600 dark:text-fuchsia-300 shrink-0" />
+                    <span>Tiêu đề &amp; Hashtag</span>
+                  </span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-fuchsia-500/15 dark:bg-fuchsia-500/20 text-fuchsia-700 dark:text-fuchsia-300 border border-fuchsia-400/30 font-semibold whitespace-nowrap">
+                    SEO
+                  </span>
+                </button>
+              </li>
+
+              <li>
+                <button
+                  type="button"
+                  onClick={() => handleNavClick('channel_intelligence')}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-medium transition cursor-pointer ${
+                    normalizedTab === 'channel_intelligence'
+                      ? 'bg-gradient-to-r from-orange-500/20 via-orange-500/10 to-blue-500/15 dark:from-orange-500/30 dark:to-blue-500/20 text-slate-900 dark:text-white border border-orange-400/50 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-white/5 border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Radar className="w-4 h-4 text-orange-500 dark:text-orange-400 shrink-0" />
+                    <span className="truncate">AI Channel Intelligence</span>
+                  </span>
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-orange-500/15 dark:bg-orange-500/20 text-orange-700 dark:text-orange-300 border border-orange-400/35 font-semibold whitespace-nowrap">
+                    V1.0
                   </span>
                 </button>
               </li>

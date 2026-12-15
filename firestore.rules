@@ -36,7 +36,16 @@ service cloud.firestore {
         get(/databases/$(database)/documents/users/$(userId)).data.uid == userId;
     }
 
-    // ---- Validation Blueprints ----
+    function hasCiProject(userId, projectId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/ciProjects/$(projectId)) &&
+        get(/databases/$(database)/documents/users/$(userId)/ciProjects/$(projectId)).data.ownerId == userId;
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    // ---- Validation Blueprints (Existing Vault) ----
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt']) &&
@@ -104,6 +113,386 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    // ---- Validation Blueprints (AI Channel Intelligence) ----
+    function isValidCiProject(data, userId, projectId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'description', 'niche', 'status',
+          'targetMarket', 'primaryLanguage', 'platforms', 'monthlyBudgetUsd',
+          'goals', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'description', 'niche', 'status',
+          'targetMarket', 'primaryLanguage', 'platforms', 'monthlyBudgetUsd',
+          'goals', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == projectId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.description is string && data.description.size() <= 2000 &&
+        data.niche is string && data.niche.size() <= 200 &&
+        data.status in ['planning', 'active', 'paused', 'archived'] &&
+        data.targetMarket is string && data.targetMarket.size() >= 1 && data.targetMarket.size() <= 100 &&
+        data.primaryLanguage is string && data.primaryLanguage.size() >= 1 && data.primaryLanguage.size() <= 40 &&
+        isValidStringList(data.platforms, 5) &&
+        data.monthlyBudgetUsd is number && data.monthlyBudgetUsd >= 0 && data.monthlyBudgetUsd <= 10000000 &&
+        data.goals is string && data.goals.size() <= 1500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiProjectMemory(data, userId, projectId, memoryId) {
+      return data.keys().hasAll([
+          'id', 'projectId', 'ownerId', 'memoryType', 'title', 'summary',
+          'source', 'dataSourceType', 'confidence', 'version',
+          'verifiedStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'projectId', 'ownerId', 'memoryType', 'title', 'summary',
+          'source', 'dataSourceType', 'confidence', 'version',
+          'verifiedStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == memoryId &&
+        isValidId(data.projectId) && data.projectId == projectId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.memoryType in ['project_memory', 'decision_memory', 'performance_memory', 'reference_memory'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 3000 &&
+        data.source is string && data.source.size() >= 1 && data.source.size() <= 200 &&
+        data.dataSourceType in ['official_api', 'public_metadata', 'user_input', 'estimated', 'hypothesis'] &&
+        data.confidence is number && data.confidence >= 0 && data.confidence <= 100 &&
+        data.version is number && data.version >= 1 && data.version <= 1000 &&
+        data.verifiedStatus in ['unverified', 'verified', 'superseded'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiProjectStrategy(data, userId, projectId, strategyId) {
+      return data.keys().hasAll([
+          'id', 'projectId', 'ownerId', 'version', 'title', 'positioning',
+          'brandDirection', 'contentPillars', 'postingSchedule',
+          'roadmap30d', 'roadmap60d', 'roadmap90d', 'kpiTargets',
+          'experimentPlan', 'approvalStatus', 'approvedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'projectId', 'ownerId', 'version', 'title', 'positioning',
+          'brandDirection', 'contentPillars', 'postingSchedule',
+          'roadmap30d', 'roadmap60d', 'roadmap90d', 'kpiTargets',
+          'experimentPlan', 'approvalStatus', 'approvedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == strategyId &&
+        isValidId(data.projectId) && data.projectId == projectId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.version is number && data.version >= 1 && data.version <= 1000 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.positioning is string && data.positioning.size() <= 2000 &&
+        data.brandDirection is string && data.brandDirection.size() <= 1500 &&
+        isValidStringList(data.contentPillars, 12) &&
+        data.postingSchedule is string && data.postingSchedule.size() <= 800 &&
+        data.roadmap30d is string && data.roadmap30d.size() <= 1500 &&
+        data.roadmap60d is string && data.roadmap60d.size() <= 1500 &&
+        data.roadmap90d is string && data.roadmap90d.size() <= 1500 &&
+        isValidStringList(data.kpiTargets, 12) &&
+        data.experimentPlan is string && data.experimentPlan.size() <= 1500 &&
+        data.approvalStatus in ['draft', 'pending_approval', 'approved', 'rejected'] &&
+        data.approvedAt is string && data.approvedAt.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiProjectTask(data, userId, projectId, taskId) {
+      return data.keys().hasAll([
+          'id', 'projectId', 'ownerId', 'title', 'description',
+          'status', 'priority', 'dueDate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'projectId', 'ownerId', 'title', 'description',
+          'status', 'priority', 'dueDate', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == taskId &&
+        isValidId(data.projectId) && data.projectId == projectId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.description is string && data.description.size() <= 1500 &&
+        data.status in ['todo', 'in_progress', 'blocked', 'done'] &&
+        data.priority in ['low', 'medium', 'high'] &&
+        data.dueDate is string && data.dueDate.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiAiTask(data, userId, taskId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'agent', 'taskType', 'mode', 'status',
+          'promptSummary', 'summary', 'modelUsed', 'confidenceScore',
+          'retryCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'agent', 'taskType', 'mode', 'status',
+          'promptSummary', 'summary', 'modelUsed', 'confidenceScore',
+          'retryCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == taskId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.agent is string && data.agent.size() >= 1 && data.agent.size() <= 64 &&
+        data.taskType is string && data.taskType.size() >= 1 && data.taskType.size() <= 80 &&
+        data.mode in ['on_demand', 'scheduled', 'event', 'approval', 'emergency'] &&
+        data.status in ['PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED'] &&
+        data.promptSummary is string && data.promptSummary.size() >= 1 && data.promptSummary.size() <= 2000 &&
+        data.summary is string && data.summary.size() <= 4000 &&
+        data.modelUsed is string && data.modelUsed.size() <= 80 &&
+        data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+        data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 20 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiRecommendation(data, userId, recId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'agent', 'title', 'reason', 'evidence',
+          'expectedImpact', 'risk', 'experimentMethod', 'measurementMetric',
+          'approvalStatus', 'approvedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'agent', 'title', 'reason', 'evidence',
+          'expectedImpact', 'risk', 'experimentMethod', 'measurementMetric',
+          'approvalStatus', 'approvedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == recId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.agent is string && data.agent.size() >= 1 && data.agent.size() <= 64 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.reason is string && data.reason.size() <= 1500 &&
+        data.evidence is string && data.evidence.size() <= 1500 &&
+        data.expectedImpact is string && data.expectedImpact.size() <= 800 &&
+        data.risk is string && data.risk.size() <= 800 &&
+        data.experimentMethod is string && data.experimentMethod.size() <= 800 &&
+        data.measurementMetric is string && data.measurementMetric.size() <= 400 &&
+        data.approvalStatus in ['draft', 'pending_approval', 'approved', 'rejected'] &&
+        data.approvedAt is string && data.approvedAt.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'dailyAiTaskLimit', 'monthlyBudgetCapUsd',
+          'requireApprovalForPublishing', 'requireApprovalForStrategy',
+          'chairmanModel', 'strategyReasoningModel', 'channelAnalysisModel',
+          'classificationModel', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'dailyAiTaskLimit', 'monthlyBudgetCapUsd',
+          'requireApprovalForPublishing', 'requireApprovalForStrategy',
+          'chairmanModel', 'strategyReasoningModel', 'channelAnalysisModel',
+          'classificationModel', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.dailyAiTaskLimit is number && data.dailyAiTaskLimit >= 1 && data.dailyAiTaskLimit <= 10000 &&
+        data.monthlyBudgetCapUsd is number && data.monthlyBudgetCapUsd >= 0 && data.monthlyBudgetCapUsd <= 1000000 &&
+        data.requireApprovalForPublishing is bool &&
+        data.requireApprovalForStrategy is bool &&
+        data.chairmanModel is string && data.chairmanModel.size() >= 1 && data.chairmanModel.size() <= 80 &&
+        data.strategyReasoningModel is string && data.strategyReasoningModel.size() >= 1 && data.strategyReasoningModel.size() <= 80 &&
+        data.channelAnalysisModel is string && data.channelAnalysisModel.size() >= 1 && data.channelAnalysisModel.size() <= 80 &&
+        data.classificationModel is string && data.classificationModel.size() >= 1 && data.classificationModel.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiAuditLog(data, userId, logId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'action', 'targetType', 'targetId', 'summary', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'action', 'targetType', 'targetId', 'summary', 'createdAt'
+        ]) &&
+        isValidId(data.id) && data.id == logId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 100 &&
+        data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 80 &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCiMarketReport(data, userId, reportId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'keyword', 'niche', 'market', 'language',
+          'platforms', 'executiveSummary', 'revenueBaseUsd', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'keyword', 'niche', 'market', 'language',
+          'platforms', 'executiveSummary', 'revenueBaseUsd', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == reportId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.keyword is string && data.keyword.size() >= 1 && data.keyword.size() <= 200 &&
+        data.niche is string && data.niche.size() <= 200 &&
+        data.market is string && data.market.size() >= 1 && data.market.size() <= 100 &&
+        data.language is string && data.language.size() >= 1 && data.language.size() <= 40 &&
+        isValidStringList(data.platforms, 5) &&
+        data.executiveSummary is string && data.executiveSummary.size() <= 3000 &&
+        data.revenueBaseUsd is number && data.revenueBaseUsd >= 0 && data.revenueBaseUsd <= 100000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiReferenceChannel(data, userId, channelId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'platform', 'channelUrl', 'channelName',
+          'overallScore', 'savedToLibrary', 'tags', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'platform', 'channelUrl', 'channelName',
+          'overallScore', 'savedToLibrary', 'tags', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == channelId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.platform in ['youtube', 'tiktok', 'facebook', 'bilibili'] &&
+        data.channelUrl is string && data.channelUrl.size() >= 1 && data.channelUrl.size() <= 500 &&
+        data.channelName is string && data.channelName.size() >= 1 && data.channelName.size() <= 200 &&
+        data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100 &&
+        data.savedToLibrary is bool &&
+        isValidStringList(data.tags, 20) &&
+        data.notes is string && data.notes.size() <= 2000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiTopicOpportunity(data, userId, topicId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'niche', 'market', 'trendDurability',
+          'opportunityScore', 'competitionIntensity', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'niche', 'market', 'trendDurability',
+          'opportunityScore', 'competitionIntensity', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == topicId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.niche is string && data.niche.size() <= 200 &&
+        data.market is string && data.market.size() >= 1 && data.market.size() <= 100 &&
+        data.trendDurability in ['evergreen', 'rising_trend', 'short_viral', 'saturated'] &&
+        data.opportunityScore is number && data.opportunityScore >= 0 && data.opportunityScore <= 100 &&
+        data.competitionIntensity is number && data.competitionIntensity >= 0 && data.competitionIntensity <= 100 &&
+        data.status in ['new', 'shortlisted', 'converted_to_project', 'rejected'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiReferenceVideo(data, userId, videoId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'platform', 'videoUrl', 'title',
+          'tags', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'platform', 'videoUrl', 'title',
+          'tags', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == videoId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.platform in ['youtube', 'tiktok', 'facebook', 'bilibili'] &&
+        data.videoUrl is string && data.videoUrl.size() >= 1 && data.videoUrl.size() <= 500 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        isValidStringList(data.tags, 20) &&
+        data.notes is string && data.notes.size() <= 2000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiContentItem(data, userId, contentId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'sourceModule', 'title', 'aspectRatio',
+          'workflowStatus', 'approvalStatus', 'mediaUrl', 'localFileName',
+          'tags', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'sourceModule', 'title', 'aspectRatio',
+          'workflowStatus', 'approvalStatus', 'mediaUrl', 'localFileName',
+          'tags', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == contentId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.sourceModule in ['ai_plan', 'studio', 'derivative', 'video_to_video', 'manual'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        data.aspectRatio in ['9:16', '16:9', '1:1', '4:5'] &&
+        data.workflowStatus in ['idea', 'scripting', 'in_production', 'ready_for_review', 'approved', 'scheduled', 'published', 'archived'] &&
+        data.approvalStatus in ['draft', 'pending_approval', 'approved', 'rejected'] &&
+        data.mediaUrl is string && data.mediaUrl.size() <= 1000 &&
+        data.localFileName is string && data.localFileName.size() <= 240 &&
+        isValidStringList(data.tags, 20) &&
+        data.notes is string && data.notes.size() <= 2000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiSocialAccount(data, userId, accountId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'platform', 'externalAccountId',
+          'displayName', 'handle', 'status', 'tokenExpiresAt', 'scopes',
+          'lastError', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'platform', 'externalAccountId',
+          'displayName', 'handle', 'status', 'tokenExpiresAt', 'scopes',
+          'lastError', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == accountId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.platform in ['youtube', 'tiktok', 'facebook'] &&
+        data.externalAccountId is string && data.externalAccountId.size() >= 1 && data.externalAccountId.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 200 &&
+        data.handle is string && data.handle.size() <= 200 &&
+        data.status in ['connected', 'expiring_soon', 'expired', 'revoked', 'error'] &&
+        data.tokenExpiresAt is string && data.tokenExpiresAt.size() <= 64 &&
+        isValidStringList(data.scopes, 20) &&
+        data.lastError is string && data.lastError.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiPublishJob(data, userId, jobId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'contentItemId', 'socialAccountId',
+          'platform', 'visibility', 'publishTitle', 'status', 'confirmedByUser',
+          'scheduledAt', 'externalPostId', 'externalPostUrl', 'lastError',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'contentItemId', 'socialAccountId',
+          'platform', 'visibility', 'publishTitle', 'status', 'confirmedByUser',
+          'scheduledAt', 'externalPostId', 'externalPostUrl', 'lastError',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == jobId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        isValidId(data.contentItemId) &&
+        isValidId(data.socialAccountId) &&
+        data.platform in ['youtube', 'tiktok', 'facebook'] &&
+        data.visibility in ['public', 'unlisted', 'private'] &&
+        data.publishTitle is string && data.publishTitle.size() >= 1 && data.publishTitle.size() <= 300 &&
+        data.status in ['draft', 'awaiting_confirmation', 'scheduled', 'publishing', 'published', 'failed', 'cancelled'] &&
+        data.confirmedByUser is bool &&
+        data.scheduledAt is string && data.scheduledAt.size() <= 64 &&
+        data.externalPostId is string && data.externalPostId.size() <= 200 &&
+        data.externalPostUrl is string && data.externalPostUrl.size() <= 500 &&
+        data.lastError is string && data.lastError.size() <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ---- Users Master Gate Collection ----
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -146,11 +535,8 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           hasUserProfile(userId) && (
-            // Action: Update metadata, enabled flag, API key, or model
             incoming().diff(existing()).affectedKeys().hasOnly(['label', 'apiKey', 'enabled', 'note', 'preferredModel', 'updatedAt']) ||
-            // Action: Promote / demote Chairman role
             incoming().diff(existing()).affectedKeys().hasOnly(['isChairman', 'enabled', 'updatedAt']) ||
-            // Action: Full owner sync update
             incoming().diff(existing()).affectedKeys().hasOnly(['label', 'apiKey', 'enabled', 'isChairman', 'note', 'preferredModel', 'updatedAt'])
           );
         allow delete: if isOwner(userId) &&
@@ -181,14 +567,524 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           hasUserProfile(userId) && (
-            // Action: Update chairman or default env account settings
             incoming().diff(existing()).affectedKeys().hasOnly(['chairmanAccountId', 'envDefaultEnabled', 'envDefaultLabel', 'envDefaultNote', 'updatedAt']) ||
-            // Action: Change chairman only
             incoming().diff(existing()).affectedKeys().hasOnly(['chairmanAccountId', 'updatedAt'])
           );
         allow delete: if isOwner(userId) &&
           isValidId(userId) &&
           settingId == 'gemini' &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence: Projects ----
+      match /ciProjects/{projectId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(projectId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(projectId) &&
+          isValidCiProject(incoming(), userId, projectId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(projectId) &&
+          isValidCiProject(incoming(), userId, projectId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) && (
+            // Action: Update project details
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'niche', 'targetMarket', 'primaryLanguage', 'platforms', 'monthlyBudgetUsd', 'goals', 'status', 'updatedAt']) ||
+            // Action: Transition lifecycle status only
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(projectId) &&
+          hasUserProfile(userId);
+
+        // ---- 4-Layer AI Memory ----
+        match /memory/{memoryId} {
+          allow get: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(memoryId) &&
+            hasCiProject(userId, projectId);
+          allow list: if isOwner(userId) &&
+            resource.data.ownerId == request.auth.uid;
+          allow create: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(memoryId) &&
+            isValidCiProjectMemory(incoming(), userId, projectId, memoryId) &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time &&
+            hasCiProject(userId, projectId);
+          allow update: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(memoryId) &&
+            isValidCiProjectMemory(incoming(), userId, projectId, memoryId) &&
+            incoming().id == existing().id &&
+            incoming().projectId == existing().projectId &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            hasCiProject(userId, projectId) && (
+              // Action: Verify or supersede memory entry
+              incoming().diff(existing()).affectedKeys().hasOnly(['verifiedStatus', 'updatedAt']) ||
+              // Action: Revise memory summary/version
+              incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summary', 'confidence', 'version', 'verifiedStatus', 'updatedAt'])
+            );
+          allow delete: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(memoryId) &&
+            hasCiProject(userId, projectId);
+        }
+
+        // ---- Versioned Channel Strategies (Terminal Lock once Approved) ----
+        match /strategies/{strategyId} {
+          allow get: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(strategyId) &&
+            hasCiProject(userId, projectId);
+          allow list: if isOwner(userId) &&
+            resource.data.ownerId == request.auth.uid;
+          allow create: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(strategyId) &&
+            isValidCiProjectStrategy(incoming(), userId, projectId, strategyId) &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time &&
+            hasCiProject(userId, projectId);
+          allow update: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(strategyId) &&
+            isValidCiProjectStrategy(incoming(), userId, projectId, strategyId) &&
+            existing().approvalStatus != 'approved' &&
+            incoming().id == existing().id &&
+            incoming().projectId == existing().projectId &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().version == existing().version &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            hasCiProject(userId, projectId) && (
+              // Action: Approve or reject strategy
+              incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'approvedAt', 'updatedAt']) ||
+              // Action: Edit draft strategy before approval
+              incoming().diff(existing()).affectedKeys().hasOnly(['title', 'positioning', 'brandDirection', 'contentPillars', 'postingSchedule', 'roadmap30d', 'roadmap60d', 'roadmap90d', 'kpiTargets', 'experimentPlan', 'updatedAt'])
+            );
+          allow delete: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(strategyId) &&
+            existing().approvalStatus != 'approved' &&
+            hasCiProject(userId, projectId);
+        }
+
+        // ---- Project Tasks ----
+        match /tasks/{taskId} {
+          allow get: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(taskId) &&
+            hasCiProject(userId, projectId);
+          allow list: if isOwner(userId) &&
+            resource.data.ownerId == request.auth.uid;
+          allow create: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(taskId) &&
+            isValidCiProjectTask(incoming(), userId, projectId, taskId) &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time &&
+            hasCiProject(userId, projectId);
+          allow update: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(taskId) &&
+            isValidCiProjectTask(incoming(), userId, projectId, taskId) &&
+            incoming().id == existing().id &&
+            incoming().projectId == existing().projectId &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            hasCiProject(userId, projectId) && (
+              // Action: Update status only
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+              // Action: Edit task fields
+              incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'status', 'priority', 'dueDate', 'updatedAt'])
+            );
+          allow delete: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(projectId) &&
+            isValidId(taskId) &&
+            hasCiProject(userId, projectId);
+        }
+      }
+
+      // ---- AI Channel Intelligence: AI Tasks ----
+      match /ciAiTasks/{taskId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(taskId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(taskId) &&
+          isValidCiAiTask(incoming(), userId, taskId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(taskId) &&
+          isValidCiAiTask(incoming(), userId, taskId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) && (
+            // Action: Update task execution status & output
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'summary', 'modelUsed', 'confidenceScore', 'retryCount', 'updatedAt']) ||
+            // Action: Cancel task
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(taskId) &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence: Recommendations ----
+      match /ciRecommendations/{recId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(recId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(recId) &&
+          isValidCiRecommendation(incoming(), userId, recId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(recId) &&
+          isValidCiRecommendation(incoming(), userId, recId) &&
+          existing().approvalStatus != 'approved' &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) && (
+            // Action: Approve or reject recommendation
+            incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'approvedAt', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(recId) &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence: Settings ----
+      match /ciSettings/{settingId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          settingId == 'default' &&
+          hasUserProfile(userId);
+        allow list: if false;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          settingId == 'default' &&
+          isValidCiSettings(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          settingId == 'default' &&
+          isValidCiSettings(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'dailyAiTaskLimit', 'monthlyBudgetCapUsd',
+              'requireApprovalForPublishing', 'requireApprovalForStrategy',
+              'chairmanModel', 'strategyReasoningModel', 'channelAnalysisModel',
+              'classificationModel', 'updatedAt'
+            ])
+          );
+        allow delete: if false;
+      }
+
+      // ---- AI Channel Intelligence: Append-Only Audit Logs ----
+      match /ciAuditLogs/{logId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(logId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(logId) &&
+          isValidCiAuditLog(incoming(), userId, logId) &&
+          incoming().createdAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // ---- AI Channel Intelligence Phase 2: Market Research Reports ----
+      match /ciMarketReports/{reportId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(reportId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(reportId) &&
+          isValidCiMarketReport(incoming(), userId, reportId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(reportId) &&
+          isValidCiMarketReport(incoming(), userId, reportId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['projectId', 'executiveSummary', 'revenueBaseUsd', 'updatedAt']);
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(reportId) &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence Phase 2: Reference Channels ----
+      match /ciReferenceChannels/{channelId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(channelId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(channelId) &&
+          isValidCiReferenceChannel(incoming(), userId, channelId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(channelId) &&
+          isValidCiReferenceChannel(incoming(), userId, channelId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['projectId', 'channelName', 'overallScore', 'savedToLibrary', 'tags', 'notes', 'updatedAt']);
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(channelId) &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence Phase 2: Topic Opportunities ----
+      match /ciTopics/{topicId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(topicId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(topicId) &&
+          isValidCiTopicOpportunity(incoming(), userId, topicId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(topicId) &&
+          isValidCiTopicOpportunity(incoming(), userId, topicId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'opportunityScore', 'competitionIntensity', 'updatedAt']);
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(topicId) &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence Phase 2: Reference Videos ----
+      match /ciReferenceVideos/{videoId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(videoId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(videoId) &&
+          isValidCiReferenceVideo(incoming(), userId, videoId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(videoId) &&
+          isValidCiReferenceVideo(incoming(), userId, videoId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['projectId', 'tags', 'notes', 'updatedAt']);
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(videoId) &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence Phase 3: Content Library (CI-07) ----
+      match /ciContentItems/{contentId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(contentId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(contentId) &&
+          isValidCiContentItem(incoming(), userId, contentId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(contentId) &&
+          isValidCiContentItem(incoming(), userId, contentId) &&
+          existing().workflowStatus != 'published' &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'projectId', 'title', 'aspectRatio', 'workflowStatus', 'approvalStatus',
+            'mediaUrl', 'localFileName', 'tags', 'notes', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(contentId) &&
+          existing().workflowStatus != 'published' &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence Phase 4: Social Accounts (CI-08) ----
+      match /ciSocialAccounts/{accountId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(accountId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(accountId) &&
+          isValidCiSocialAccount(incoming(), userId, accountId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(accountId) &&
+          isValidCiSocialAccount(incoming(), userId, accountId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().platform == existing().platform &&
+          incoming().externalAccountId == existing().externalAccountId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'projectId', 'displayName', 'handle', 'status', 'tokenExpiresAt',
+            'scopes', 'lastError', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(accountId) &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence Phase 4: Publishing Center Jobs (CI-09) ----
+      match /ciPublishJobs/{jobId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(jobId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(jobId) &&
+          isValidCiPublishJob(incoming(), userId, jobId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(jobId) &&
+          isValidCiPublishJob(incoming(), userId, jobId) &&
+          existing().status != 'published' &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().contentItemId == existing().contentItemId &&
+          incoming().socialAccountId == existing().socialAccountId &&
+          incoming().platform == existing().platform &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'projectId', 'visibility', 'publishTitle', 'status', 'confirmedByUser',
+            'scheduledAt', 'externalPostId', 'externalPostUrl', 'lastError', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(jobId) &&
+          existing().status != 'published' &&
           hasUserProfile(userId);
       }
     }
