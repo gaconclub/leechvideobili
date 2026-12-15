@@ -12250,7 +12250,10 @@ async function startServer() {
   });
 
   // AI Channel Intelligence (Independent V1.0 Module)
-  app.use('/api/v1/channel-intelligence', createChannelIntelligenceRouter());
+  app.use(
+    '/api/v1/channel-intelligence',
+    createChannelIntelligenceRouter({ resolveDownloadJobFile: resolveJobFile })
+  );
   app.get(
     ['/auth/ci-social/:platform/callback', '/auth/ci-social/:platform/callback/'],
     handleCiSocialOAuthCallback

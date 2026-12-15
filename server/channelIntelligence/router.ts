@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import express, { type Request, type Response } from 'express';
 import { listStudioLibraryVideos } from '../derivative';
 import type {
@@ -29,10 +31,13 @@ import {
   validateSafeSocialUrl,
 } from './researchService';
 import {
+  analyzeDownloadedVideoAndIngest,
   createContentItemValidated,
   generatePlatformMetadataPackageWithAi,
   generateProjectContentPlanWithAi,
+  resolveCiMediaFilePath,
   runContentPrePublishQaCheck,
+  saveCiLocalMediaBuffer,
   transitionContentApproval,
   updateContentItemValidated,
 } from './productionService';
@@ -47,6 +52,7 @@ import {
   cancelPublishJob,
   confirmPublishJob,
   createPublishJobValidated,
+  directPublishContentToAccounts,
   executePublishJobNow,
   generatePublishScheduleAdviceWithAi,
   runPublishJobPreflight,
@@ -141,8 +147,73 @@ function sendErr(res: Response, status: number, code: string, message: string, d
   });
 }
 
-export function createChannelIntelligenceRouter(): express.Router {
+export interface ChannelIntelligenceRouterDeps {
+  resolveDownloadJobFile?: (jobId: string) => {
+    filePath: string;
+    fileName: string;
+    fileSize: number;
+    contentType: string;
+  } | null;
+}
+
+export function createChannelIntelligenceRouter(
+  deps?: ChannelIntelligenceRouterDeps
+): express.Router {
   const router = express.Router();
+
+  // ---- Local CI Media Streaming (with Range support for HTML5 <video>) ----
+  router.get('/media/:fileName', (req, res) => {
+    const filePath = resolveCiMediaFilePath(req.params.fileName);
+    if (!filePath) {
+      return sendErr(res, 404, 'MEDIA_NOT_FOUND', 'Không tìm thấy tệp media trong thư viện CI-07.');
+    }
+    const stat = fs.statSync(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.m4v': 'video/mp4',
+      '.mov': 'video/quicktime',
+      '.webm': 'video/webm',
+      '.mkv': 'video/x-matroska',
+      '.avi': 'video/x-msvideo',
+      '.mp3': 'audio/mpeg',
+      '.m4a': 'audio/mp4',
+    };
+    const contentType = mimeMap[ext] || 'video/mp4';
+    const rangeHeader = req.headers.range;
+
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+      if (match) {
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(stat.size - 1, Number(match[2])) : stat.size - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && end < stat.size) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Length', String(end - start + 1));
+          res.setHeader('Content-Type', contentType);
+          const stream = fs.createReadStream(filePath, { start, end });
+          stream.on('error', () => {
+            if (!res.headersSent) res.status(500).end();
+            else res.destroy();
+          });
+          stream.pipe(res);
+          return;
+        }
+      }
+    }
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Type', contentType);
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
+    });
+    stream.pipe(res);
+  });
 
   // ---- CI-01: Dashboard Overview ----
   router.get('/dashboard', (req, res) => {
@@ -935,6 +1006,7 @@ export function createChannelIntelligenceRouter(): express.Router {
         scriptOutline: typeof body.scriptOutline === 'string' ? body.scriptOutline : undefined,
         ctaText: typeof body.ctaText === 'string' ? body.ctaText : undefined,
         workflowStatus: body.workflowStatus,
+        platformCopy: body.platformCopy && typeof body.platformCopy === 'object' ? body.platformCopy : undefined,
         tags: Array.isArray(body.tags) ? body.tags : undefined,
         notes: typeof body.notes === 'string' ? body.notes : undefined,
       });
@@ -942,6 +1014,73 @@ export function createChannelIntelligenceRouter(): express.Router {
     } catch (err: any) {
       const msg = String(err?.message || 'Không thể tạo mục nội dung.');
       return sendErr(res, 400, 'CONTENT_CREATE_ERROR', msg);
+    }
+  });
+
+  // Upload a local video file from user's computer into data/ci_media for preview & direct publishing
+  router.post(
+    '/content/upload-local-video',
+    express.raw({ type: '*/*', limit: '250mb' }),
+    async (req, res) => {
+      try {
+        resolveOwnerId(req);
+        const rawHeaderName = String(req.headers['x-file-name'] || 'local_video.mp4');
+        let decodedName = 'local_video.mp4';
+        try {
+          decodedName = decodeURIComponent(rawHeaderName);
+        } catch {
+          decodedName = rawHeaderName;
+        }
+        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
+        if (buf.length === 0) {
+          return sendErr(res, 400, 'EMPTY_VIDEO', 'Không nhận được dữ liệu tệp video tải lên.');
+        }
+        const saved = await saveCiLocalMediaBuffer(buf, decodedName);
+        return res.status(201).json({ ok: true, data: saved });
+      } catch (err: any) {
+        return sendErr(res, 400, 'UPLOAD_VIDEO_ERROR', err?.message || 'Không thể lưu tệp video cục bộ.');
+      }
+    }
+  );
+
+  // Automatically ingest a completed batch-download job, analyze keyframes with Gemini, and add to CI-07
+  router.post('/content/ingest-download-job', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const jobId = String(body.jobId || '').trim();
+      if (!jobId) {
+        return sendErr(res, 400, 'INVALID_JOB_ID', 'Thiếu mã jobId để phân tích video tải xuống.');
+      }
+      const jobFile = deps?.resolveDownloadJobFile ? deps.resolveDownloadJobFile(jobId) : null;
+      if (!jobFile) {
+        return sendErr(
+          res,
+          404,
+          'DOWNLOAD_FILE_NOT_FOUND',
+          'Không tìm thấy tệp video tải xuống trên máy chủ để đưa vào Thư viện CI-07.'
+        );
+      }
+
+      const item = await analyzeDownloadedVideoAndIngest({
+        ownerId,
+        jobId,
+        sourceFilePath: jobFile.filePath,
+        originalFileName:
+          typeof body.fileName === 'string' && body.fileName.trim()
+            ? body.fileName.trim()
+            : jobFile.fileName,
+        projectId: typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null,
+        sourceUrl: typeof body.sourceUrl === 'string' ? body.sourceUrl : undefined,
+        rawTitle: typeof body.rawTitle === 'string' ? body.rawTitle : undefined,
+        channelName: typeof body.channelName === 'string' ? body.channelName : undefined,
+        targetLanguage: typeof body.targetLanguage === 'string' ? body.targetLanguage : undefined,
+        targetPlatforms: Array.isArray(body.targetPlatforms) ? body.targetPlatforms : undefined,
+      });
+      return res.status(201).json({ ok: true, data: item });
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể phân tích và nhập video vào CI-07.');
+      return sendErr(res, 500, 'INGEST_DOWNLOAD_ERROR', msg);
     }
   });
 
@@ -1017,6 +1156,33 @@ export function createChannelIntelligenceRouter(): express.Router {
       const msg = String(err?.message || 'Không thể chuyển trạng thái phê duyệt.');
       const status = msg.includes('Không tìm thấy') ? 404 : 400;
       return sendErr(res, status, 'CONTENT_APPROVAL_ERROR', msg);
+    }
+  });
+
+  // Direct publish directly from CI-07 (skips script/QA/approval gates for downloaded/ready videos)
+  router.post('/content/:id/direct-publish', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const result = await directPublishContentToAccounts({
+        ownerId,
+        contentId: req.params.id,
+        socialAccountIds: Array.isArray(body.socialAccountIds) ? body.socialAccountIds : [],
+        visibility: body.visibility,
+        publishTitle: typeof body.publishTitle === 'string' ? body.publishTitle : undefined,
+        publishDescription:
+          typeof body.publishDescription === 'string' ? body.publishDescription : undefined,
+        publishHashtags: Array.isArray(body.publishHashtags) ? body.publishHashtags : undefined,
+        pinnedComment: typeof body.pinnedComment === 'string' ? body.pinnedComment : undefined,
+        scheduledAt:
+          typeof body.scheduledAt === 'string' ? body.scheduledAt : body.scheduledAt ?? null,
+        executeNow: body.executeNow !== false,
+      });
+      return sendOk(res, result);
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể đăng video trực tiếp lên nền tảng.');
+      const status = msg.includes('Không tìm thấy') ? 404 : 400;
+      return sendErr(res, status, 'DIRECT_PUBLISH_ERROR', msg);
     }
   });
 

@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.81",
+    "version": "1.0.82",
     "date": "15/12/2026",
-    "title": "refactor(channel-intelligence): optimize screen mounting and state updates",
+    "title": "feat[server]: add batch download integration to channel intelligence module",
     "changes": [
-      "refactor(channel-intelligence): optimize screen mounting and state updates"
+      "feat[server]: add batch download integration to channel intelligence module"
     ]
   },
   {

@@ -527,6 +527,7 @@ export type CiContentSourceModule =
   | 'studio'
   | 'derivative'
   | 'video_to_video'
+  | 'batch_download'
   | 'manual';
 
 export type CiContentWorkflowStatus =

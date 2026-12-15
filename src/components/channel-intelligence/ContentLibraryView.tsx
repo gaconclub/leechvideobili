@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
   ClipboardCopy,
+  ExternalLink,
   Film,
+  FolderOpen,
   Loader2,
   Plus,
   RefreshCw,
@@ -15,6 +17,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   Video,
   Wand2,
   XCircle,
@@ -28,18 +31,24 @@ import type {
   CiPlatformCopyVariant,
   CiPlatformId,
   CiProject,
+  CiPublishJob,
+  CiPublishVisibility,
+  CiSocialAccount,
 } from '../../types/channelIntelligence';
 import {
   createCiContentItem,
   decideCiContentApprovalApi,
   deleteCiContentItemApi,
+  directPublishCiContentApi,
   fetchCiContentItems,
   fetchCiProjects,
+  fetchCiSocialAccounts,
   generateCiContentPlanApi,
   packageCiContentMetadataApi,
   runCiContentQaCheckApi,
   syncStudioVideosToCiContent,
   updateCiContentItemApi,
+  uploadLocalVideoForCiContent,
 } from '../../lib/channelIntelligenceDb';
 
 interface ContentLibraryViewProps {
@@ -66,6 +75,7 @@ const SOURCE_LABELS: Record<CiContentSourceModule, string> = {
   studio: 'Studio',
   derivative: 'Video Phái Sinh',
   video_to_video: 'Video-to-Video',
+  batch_download: 'Tải xuống Hàng loạt',
   manual: 'Thủ công',
 };
 
@@ -175,10 +185,24 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   const [editOutline, setEditOutline] = useState('');
   const [editCta, setEditCta] = useState('');
   const [editNotes, setEditNotes] = useState('');
+  const [editTagsText, setEditTagsText] = useState('');
   const [editWorkflow, setEditWorkflow] = useState<CiContentWorkflowStatus>('idea');
   const [editPlatformCopy, setEditPlatformCopy] = useState<
     Partial<Record<CiPlatformId, CiPlatformCopyVariant>>
   >({});
+
+  // Local file upload & direct publish state
+  const editFileInputRef = useRef<HTMLInputElement | null>(null);
+  const newFileInputRef = useRef<HTMLInputElement | null>(null);
+  const directPublishBoxRef = useRef<HTMLDivElement | null>(null);
+  const [uploadingLocalVideo, setUploadingLocalVideo] = useState(false);
+  const [socialAccounts, setSocialAccounts] = useState<CiSocialAccount[]>([]);
+  const [selectedDirectAccountIds, setSelectedDirectAccountIds] = useState<string[]>([]);
+  const [directVisibility, setDirectVisibility] = useState<CiPublishVisibility>('public');
+  const [directScheduleMode, setDirectScheduleMode] = useState<'now' | 'scheduled'>('now');
+  const [directScheduleLocal, setDirectScheduleLocal] = useState('');
+  const [directPublishing, setDirectPublishing] = useState(false);
+  const [directPublishResults, setDirectPublishResults] = useState<CiPublishJob[]>([]);
 
   // Busy flags
   const [savingItem, setSavingItem] = useState(false);
@@ -192,7 +216,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
     setLoading(true);
     setErrorMsg('');
     try {
-      const [projRes, contentRes] = await Promise.all([
+      const [projRes, contentRes, accList] = await Promise.all([
         fetchCiProjects(),
         fetchCiContentItems({
           projectId: filterProject,
@@ -201,11 +225,13 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
           sourceModule: filterSource,
           q: searchQuery,
         }),
+        fetchCiSocialAccounts().catch(() => [] as CiSocialAccount[]),
       ]);
       const projList = projRes.data || [];
       setProjects(projList);
       setItems(contentRes.items);
       setStats(contentRes.stats);
+      setSocialAccounts(accList);
       if (!planProjectId && projList.length > 0) {
         setPlanProjectId(initialProjectId || projList[0].id);
       }
@@ -238,6 +264,14 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
 
   useEffect(() => {
     loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    const onIngested = () => {
+      void loadAll();
+    };
+    window.addEventListener('ci:content-ingested', onIngested);
+    return () => window.removeEventListener('ci:content-ingested', onIngested);
   }, [loadAll]);
 
   useEffect(() => {
@@ -275,9 +309,11 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
     setEditOutline(selectedItem.scriptOutline || '');
     setEditCta(selectedItem.ctaText || '');
     setEditNotes(selectedItem.notes || '');
+    setEditTagsText((selectedItem.tags || []).join(' '));
     setEditWorkflow(selectedItem.workflowStatus);
     setEditPlatformCopy(selectedItem.platformCopy || {});
     setRejectReason(selectedItem.rejectionReason || '');
+    setDirectPublishResults([]);
     if (selectedItem.targetPlatforms?.length > 0) {
       setMetadataPlatformTab(selectedItem.targetPlatforms[0]);
     }
@@ -394,12 +430,21 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
     }
   };
 
+  const parseHashtagText = (raw: string): string[] =>
+    raw
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .map((t) => (t.startsWith('#') ? t : `#${t}`))
+      .slice(0, 20);
+
   const handleSaveSelected = async () => {
     if (!selectedItem) return;
     setSavingItem(true);
     setErrorMsg('');
     setNoticeMsg('');
     try {
+      const parsedTags = parseHashtagText(editTagsText);
       const updated = await updateCiContentItemApi(selectedItem.id, {
         projectId: editProjectId || null,
         title: editTitle,
@@ -413,6 +458,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
         scriptHook: editHook,
         scriptOutline: editOutline,
         ctaText: editCta,
+        tags: parsedTags,
         notes: editNotes,
         workflowStatus:
           editWorkflow !== 'approved' && editWorkflow !== 'published' ? editWorkflow : undefined,
@@ -425,6 +471,134 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
       setErrorMsg(err?.message || 'Không thể lưu thay đổi.');
     } finally {
       setSavingItem(false);
+    }
+  };
+
+  const handlePickLocalVideoForSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !selectedItem) return;
+    setUploadingLocalVideo(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const uploaded = await uploadLocalVideoForCiContent(file);
+      setEditMediaUrl(uploaded.mediaUrl);
+      setEditLocalFile(uploaded.localFileName);
+      if (uploaded.durationSec) setEditDuration(String(uploaded.durationSec));
+      setEditAspect(uploaded.aspectRatio);
+      const updated = await updateCiContentItemApi(selectedItem.id, {
+        mediaUrl: uploaded.mediaUrl,
+        localFileName: uploaded.localFileName,
+        durationSec: uploaded.durationSec ?? (editDuration ? Number(editDuration) : null),
+        aspectRatio: uploaded.aspectRatio,
+      });
+      setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setNoticeMsg(`Đã thay thế bằng tệp video từ máy tính: "${uploaded.localFileName}".`);
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể tải lên tệp video từ máy tính.');
+    } finally {
+      setUploadingLocalVideo(false);
+    }
+  };
+
+  const handlePickLocalVideoForNew = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingLocalVideo(true);
+    setErrorMsg('');
+    try {
+      const uploaded = await uploadLocalVideoForCiContent(file);
+      setNewMediaUrl(uploaded.mediaUrl);
+      setNewLocalFile(uploaded.localFileName);
+      setNewAspect(uploaded.aspectRatio);
+      if (!newTitle.trim()) {
+        setNewTitle(uploaded.localFileName.replace(/\.[^.]+$/, ''));
+      }
+      setNoticeMsg(`Đã chọn tệp video "${uploaded.localFileName}".`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể tải lên tệp video từ máy tính.');
+    } finally {
+      setUploadingLocalVideo(false);
+    }
+  };
+
+  const handleDirectPublishSelected = async () => {
+    if (!selectedItem) return;
+    if (selectedDirectAccountIds.length === 0) {
+      setErrorMsg('Vui lòng chọn ít nhất 1 tài khoản mạng xã hội để đăng tải.');
+      return;
+    }
+    setDirectPublishing(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    setDirectPublishResults([]);
+    try {
+      const parsedTags = parseHashtagText(editTagsText);
+      const saved = await updateCiContentItemApi(selectedItem.id, {
+        projectId: editProjectId || null,
+        title: editTitle,
+        contentPillar: editPillar,
+        aspectRatio: editAspect,
+        durationSec: editDuration ? Number(editDuration) : null,
+        language: editLanguage,
+        targetPlatforms: editPlatforms,
+        mediaUrl: editMediaUrl,
+        localFileName: editLocalFile,
+        scriptHook: editHook,
+        scriptOutline: editOutline,
+        ctaText: editCta,
+        tags: parsedTags,
+        notes: editNotes,
+        workflowStatus:
+          editWorkflow !== 'approved' && editWorkflow !== 'published' ? editWorkflow : undefined,
+        platformCopy: editPlatformCopy,
+      });
+
+      const scheduledIso =
+        directScheduleMode === 'scheduled' && directScheduleLocal
+          ? new Date(directScheduleLocal).toISOString()
+          : null;
+
+      const res = await directPublishCiContentApi(saved.id, {
+        socialAccountIds: selectedDirectAccountIds,
+        visibility: directVisibility,
+        publishTitle: editTitle.trim() || saved.title,
+        publishDescription: editNotes.trim() || saved.notes || saved.scriptOutline || undefined,
+        publishHashtags: parsedTags.length > 0 ? parsedTags : undefined,
+        pinnedComment: editCta.trim() || undefined,
+        scheduledAt: scheduledIso,
+        executeNow: directScheduleMode === 'now',
+      });
+
+      setItems((prev) => prev.map((x) => (x.id === res.content.id ? res.content : x)));
+      setDirectPublishResults(res.jobs);
+      const publishedCount = res.jobs.filter((j) => j.status === 'published').length;
+      const scheduledCount = res.jobs.filter((j) => j.status === 'scheduled').length;
+      const failedCount = res.jobs.filter((j) => j.status === 'failed').length;
+      if (publishedCount > 0 || scheduledCount > 0) {
+        setNoticeMsg(
+          [
+            publishedCount > 0 ? `Đã đăng ngay lên ${publishedCount} tài khoản` : '',
+            scheduledCount > 0 ? `Đã lên lịch ${scheduledCount} tài khoản` : '',
+            failedCount > 0 ? `${failedCount} tài khoản gặp lỗi` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        );
+      } else if (failedCount > 0) {
+        setErrorMsg(
+          res.jobs[0]?.lastError || 'Đăng tải thất bại. Vui lòng kiểm tra trạng thái OAuth tài khoản trong CI-08.'
+        );
+      }
+      await loadAll();
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể thực hiện đăng video trực tiếp.');
+    } finally {
+      setDirectPublishing(false);
     }
   };
 
@@ -910,13 +1084,36 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                 Liên kết Video (/api/... hoặc https://...)
               </label>
-              <input
-                type="text"
-                value={newMediaUrl}
-                onChange={(e) => setNewMediaUrl(e.target.value)}
-                placeholder="/api/derivative/... hoặc https://..."
-                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newMediaUrl}
+                  onChange={(e) => setNewMediaUrl(e.target.value)}
+                  placeholder="/api/v1/channel-intelligence/media/... hoặc https://..."
+                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                />
+                <input
+                  ref={newFileInputRef}
+                  type="file"
+                  accept="video/*"
+                  onChange={handlePickLocalVideoForNew}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={uploadingLocalVideo}
+                  onClick={() => newFileInputRef.current?.click()}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                  title="Chọn video từ máy tính"
+                >
+                  {uploadingLocalVideo ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderOpen className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-300" />
+                  )}
+                  <span>Chọn tệp</span>
+                </button>
+              </div>
             </div>
             <div>
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
@@ -1097,6 +1294,24 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {!isLockedPublished && Boolean(editMediaUrl.trim() || selectedItem.mediaUrl) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectorTab('production');
+                        setTimeout(() => {
+                          directPublishBoxRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'nearest',
+                          });
+                        }, 60);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Đăng ngay</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleSendToStudio}
@@ -1237,14 +1452,37 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                         <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                           Liên kết Video (/api/... hoặc https://...)
                         </label>
-                        <input
-                          type="text"
-                          disabled={isLockedPublished}
-                          value={editMediaUrl}
-                          onChange={(e) => setEditMediaUrl(e.target.value)}
-                          placeholder="/api/derivative/... hoặc https://..."
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
-                        />
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            disabled={isLockedPublished}
+                            value={editMediaUrl}
+                            onChange={(e) => setEditMediaUrl(e.target.value)}
+                            placeholder="/api/v1/channel-intelligence/media/... hoặc https://..."
+                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
+                          />
+                          <input
+                            ref={editFileInputRef}
+                            type="file"
+                            accept="video/*"
+                            onChange={handlePickLocalVideoForSelected}
+                            className="hidden"
+                          />
+                          <button
+                            type="button"
+                            disabled={isLockedPublished || uploadingLocalVideo}
+                            onClick={() => editFileInputRef.current?.click()}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-45"
+                            title="Chọn hoặc thay thế bằng tệp video khác trên máy tính"
+                          >
+                            {uploadingLocalVideo ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Upload className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-300" />
+                            )}
+                            <span>Đổi tệp máy tính</span>
+                          </button>
+                        </div>
                       </div>
 
                       <div>
@@ -1386,16 +1624,202 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
 
                     <div>
                       <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                        Ghi chú sản xuất
+                        Hashtags (cách nhau bằng dấu cách)
+                      </label>
+                      <input
+                        type="text"
+                        disabled={isLockedPublished}
+                        value={editTagsText}
+                        onChange={(e) => setEditTagsText(e.target.value)}
+                        placeholder="#trending #review #shorts"
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs font-mono"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                        Mô tả video &amp; Ghi chú sản xuất
                       </label>
                       <textarea
-                        rows={2}
+                        rows={3}
                         disabled={isLockedPublished}
                         value={editNotes}
                         onChange={(e) => setEditNotes(e.target.value)}
+                        placeholder="Mô tả nội dung video để đăng lên nền tảng..."
                         className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs"
                       />
                     </div>
+
+                    {!isLockedPublished && Boolean(editMediaUrl.trim() || selectedItem.mediaUrl) && (
+                      <div
+                        ref={directPublishBoxRef}
+                        className="rounded-xl bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08] border border-emerald-500/30 p-3.5 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-extrabold text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5">
+                              <Send className="w-3.5 h-3.5" />
+                              <span>Đăng ngay lên nền tảng (Không cần qua Kịch bản / QA / Phê duyệt)</span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                              Sau khi kiểm tra &amp; chỉnh sửa tiêu đề, mô tả, hashtag và tệp video ở trên, chọn tài khoản đích để đăng trực tiếp.
+                            </p>
+                          </div>
+                        </div>
+
+                        {socialAccounts.filter((a) => a.status !== 'revoked' && a.status !== 'expired').length === 0 ? (
+                          <div className="rounded-lg bg-white/80 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-white/10 px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300">
+                            Chưa có tài khoản mạng xã hội nào đang hoạt động. Hãy vào <strong>CI-08 · Tài khoản Mạng xã hội</strong> để kết nối YouTube, TikTok hoặc Facebook Page trước khi đăng tải.
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            <div className="flex flex-wrap gap-1.5">
+                              {socialAccounts
+                                .filter((a) => a.status !== 'revoked' && a.status !== 'expired')
+                                .map((acc) => {
+                                  const checked = selectedDirectAccountIds.includes(acc.id);
+                                  return (
+                                    <button
+                                      key={acc.id}
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedDirectAccountIds((prev) =>
+                                          prev.includes(acc.id)
+                                            ? prev.filter((id) => id !== acc.id)
+                                            : [...prev, acc.id]
+                                        )
+                                      }
+                                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer flex items-center gap-1.5 ${
+                                        checked
+                                          ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-800 dark:text-emerald-100'
+                                          : 'bg-white dark:bg-[#0c1021] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300'
+                                      }`}
+                                    >
+                                      <span className="uppercase font-mono text-[10px] opacity-75">
+                                        {acc.platform}
+                                      </span>
+                                      <span>{acc.displayName}</span>
+                                    </button>
+                                  );
+                                })}
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <select
+                                value={directVisibility}
+                                onChange={(e) =>
+                                  setDirectVisibility(e.target.value as CiPublishVisibility)
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-white/10 text-xs"
+                              >
+                                <option value="public">Công khai (Public)</option>
+                                <option value="unlisted">Không công khai (Unlisted)</option>
+                                <option value="private">Riêng tư (Private)</option>
+                              </select>
+
+                              <select
+                                value={directScheduleMode}
+                                onChange={(e) =>
+                                  setDirectScheduleMode(e.target.value as 'now' | 'scheduled')
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-white/10 text-xs"
+                              >
+                                <option value="now">Đăng ngay lập tức</option>
+                                <option value="scheduled">Hẹn giờ đăng</option>
+                              </select>
+
+                              {directScheduleMode === 'scheduled' ? (
+                                <input
+                                  type="datetime-local"
+                                  value={directScheduleLocal}
+                                  onChange={(e) => setDirectScheduleLocal(e.target.value)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-white/10 text-xs"
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    directPublishing || selectedDirectAccountIds.length === 0
+                                  }
+                                  onClick={handleDirectPublishSelected}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-45"
+                                >
+                                  {directPublishing ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Send className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>
+                                    {directPublishing
+                                      ? 'Đang đăng video...'
+                                      : `Đăng ngay (${selectedDirectAccountIds.length})`}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+
+                            {directScheduleMode === 'scheduled' && (
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    directPublishing ||
+                                    selectedDirectAccountIds.length === 0 ||
+                                    !directScheduleLocal
+                                  }
+                                  onClick={handleDirectPublishSelected}
+                                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45"
+                                >
+                                  {directPublishing ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Send className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Xác nhận hẹn lịch đăng ({selectedDirectAccountIds.length})</span>
+                                </button>
+                              </div>
+                            )}
+
+                            {directPublishResults.length > 0 && (
+                              <div className="space-y-1.5 pt-1">
+                                {directPublishResults.map((job) => (
+                                  <div
+                                    key={job.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/90 dark:bg-[#0c1021] border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-[11px]"
+                                  >
+                                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                      [{job.platform.toUpperCase()}] {job.socialAccountName}
+                                    </span>
+                                    {job.status === 'published' ? (
+                                      <a
+                                        href={job.externalPostUrl || '#'}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-emerald-600 dark:text-emerald-300 font-bold inline-flex items-center gap-1 hover:underline"
+                                      >
+                                        <span>Đã đăng thành công</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    ) : job.status === 'scheduled' ? (
+                                      <span className="text-cyan-600 dark:text-cyan-300 font-semibold">
+                                        Đã hẹn đăng lúc{' '}
+                                        {job.scheduledAt
+                                          ? new Date(job.scheduledAt).toLocaleString('vi-VN')
+                                          : ''}
+                                      </span>
+                                    ) : (
+                                      <span className="text-rose-600 dark:text-rose-300">
+                                        {job.lastError || 'Đăng tải thất bại'}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-white/10">
                       <button

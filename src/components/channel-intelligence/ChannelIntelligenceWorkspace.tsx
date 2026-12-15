@@ -78,7 +78,14 @@ export interface CiBatchDownloadBridge {
   onToggleLocalization: () => void;
   onBatchDownloadUrls: (
     urls: string[],
-    opts?: { subfolder?: string; autoStart?: boolean; openDownloadTab?: boolean }
+    opts?: {
+      subfolder?: string;
+      projectId?: string | null;
+      channelName?: string;
+      targetLanguage?: string;
+      autoStart?: boolean;
+      openDownloadTab?: boolean;
+    }
   ) => Promise<{ addedCount: number; errorCount: number }>;
   onStartSingle: (id: string) => void;
   onPauseItem: (id: string) => void;
@@ -245,6 +252,14 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
     } finally {
       setTickingScheduler(false);
     }
+  }, [loadDashboard]);
+
+  useEffect(() => {
+    const onIngested = () => {
+      void loadDashboard();
+    };
+    window.addEventListener('ci:content-ingested', onIngested);
+    return () => window.removeEventListener('ci:content-ingested', onIngested);
   }, [loadDashboard]);
 
   const activeGroup = useMemo(

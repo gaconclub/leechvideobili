@@ -52,6 +52,7 @@ import {
 import { APP_VERSION } from './version';
 import { onFirebaseUserChanged } from './lib/firebaseFirestore';
 import { hydrateServerGeminiPoolFromCloud } from './lib/geminiAccountCloudSync';
+import { ingestDownloadJobToCiContent } from './lib/channelIntelligenceDb';
 
 async function parseJsonSafe<T = any>(res: Response): Promise<T> {
   const text = await res.text();
@@ -700,7 +701,12 @@ export default function App() {
     }).catch(() => {});
   };
 
-  const triggerBrowserFileDownload = async (itemId: string, jobId: string, targetName: string) => {
+  const triggerBrowserFileDownload = async (
+    itemId: string,
+    jobId: string,
+    targetName: string,
+    skipAck = false
+  ) => {
     try {
       const info = await fetchJobFileInfo(jobId);
       const blob = await downloadBlobInChunks(
@@ -719,7 +725,9 @@ export default function App() {
       a.remove();
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
 
-      notifyServerJobSaved(jobId);
+      if (!skipAck) {
+        notifyServerJobSaved(jobId);
+      }
 
       setItems((prev) =>
         prev.map((it) =>
@@ -917,16 +925,65 @@ export default function App() {
           }
 
           if (jobData.status === 'completed') {
+            const fallbackTitle = (item.partTitle ? `${item.title} - ${item.partTitle}` : item.title)
+              .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+              .trim();
+            const cleanBvid = item.bvid?.replace(/^(?:bili_|yt_|fb_)/i, '') || '';
+            const fallbackBase = cleanBvid
+              ? `[${cleanBvid}]${fallbackTitle || 'video'}`
+              : fallbackTitle || 'video';
+            const targetName =
+              jobData.fileName || item.fileName || `${fallbackBase}.${item.selectedFormat}`;
+
+            let ingestPromise: Promise<void> = Promise.resolve();
+            if (item.ciMeta) {
+              setItems((prev) =>
+                prev.map((it) =>
+                  it.id === item.id ? { ...it, ciIngestStatus: 'analyzing', ciIngestError: undefined } : it
+                )
+              );
+              ingestPromise = ingestDownloadJobToCiContent({
+                jobId,
+                fileName: targetName,
+                projectId: item.ciMeta.projectId || null,
+                sourceUrl: item.sourceUrl,
+                rawTitle: item.partTitle ? `${item.title} - ${item.partTitle}` : item.title,
+                channelName: item.ciMeta.channelName,
+                targetLanguage: item.ciMeta.targetLanguage || 'Tiếng Việt',
+              })
+                .then((createdItem) => {
+                  setItems((prev) =>
+                    prev.map((it) =>
+                      it.id === item.id
+                        ? {
+                            ...it,
+                            ciIngestStatus: 'done',
+                            ciContentId: createdItem.id,
+                            ciIngestError: undefined,
+                          }
+                        : it
+                    )
+                  );
+                  window.dispatchEvent(
+                    new CustomEvent('ci:content-ingested', { detail: createdItem })
+                  );
+                })
+                .catch((ingestErr: any) => {
+                  setItems((prev) =>
+                    prev.map((it) =>
+                      it.id === item.id
+                        ? {
+                            ...it,
+                            ciIngestStatus: 'error',
+                            ciIngestError: ingestErr?.message || 'Không thể đưa vào CI-07',
+                          }
+                        : it
+                    )
+                  );
+                });
+            }
+
             if (autoSaveRef.current) {
-              const fallbackTitle = (item.partTitle ? `${item.title} - ${item.partTitle}` : item.title)
-                .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
-                .trim();
-              const cleanBvid = item.bvid?.replace(/^(?:bili_|yt_|fb_)/i, '') || '';
-              const fallbackBase = cleanBvid
-                ? `[${cleanBvid}]${fallbackTitle || 'video'}`
-                : fallbackTitle || 'video';
-              const targetName =
-                jobData.fileName || item.fileName || `${fallbackBase}.${item.selectedFormat}`;
               const fileUrl = `/api/bilibili/jobs/${jobId}/file`;
 
               if (dirHandleRef.current) {
@@ -953,6 +1010,7 @@ export default function App() {
                       }
                     );
                     await writable.close();
+                    await ingestPromise;
                     notifyServerJobSaved(jobId);
                   } catch (writeErr) {
                     await writable.abort().catch(() => {});
@@ -964,6 +1022,7 @@ export default function App() {
                     )
                   );
                 } catch (saveErr: any) {
+                  await ingestPromise;
                   setItems((prev) =>
                     prev.map((it) =>
                       it.id === item.id
@@ -977,8 +1036,14 @@ export default function App() {
                   );
                 }
               } else {
-                await triggerBrowserFileDownload(item.id, jobId, targetName);
+                await triggerBrowserFileDownload(item.id, jobId, targetName, Boolean(item.ciMeta));
+                if (item.ciMeta) {
+                  await ingestPromise;
+                  notifyServerJobSaved(jobId);
+                }
               }
+            } else {
+              await ingestPromise;
             }
             break;
           }
@@ -1123,7 +1188,14 @@ export default function App() {
 
   const handleBatchDownloadFromChannel = async (
     rawUrls: string[],
-    opts?: { subfolder?: string; autoStart?: boolean; openDownloadTab?: boolean }
+    opts?: {
+      subfolder?: string;
+      projectId?: string | null;
+      channelName?: string;
+      targetLanguage?: string;
+      autoStart?: boolean;
+      openDownloadTab?: boolean;
+    }
   ): Promise<{ addedCount: number; errorCount: number }> => {
     const cleanUrls = Array.from(
       new Set(rawUrls.map((u) => String(u || '').trim()).filter((u) => /^https?:\/\//i.test(u)))
@@ -1170,6 +1242,12 @@ export default function App() {
             selected: true,
             status: autoStart ? 'queued' : 'idle',
             progress: 0,
+            ciMeta: {
+              projectId: opts?.projectId ?? null,
+              channelName: opts?.channelName,
+              targetLanguage: opts?.targetLanguage || 'Tiếng Việt',
+              subfolder: opts?.subfolder,
+            },
           }));
           collectedItems.push(...newItems);
           if (Array.isArray(data.errors) && data.errors.length > 0) {
