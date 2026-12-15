@@ -353,6 +353,47 @@ export default function App() {
     localStorage.setItem('bilibatch_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('gaconpro_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const handleToggleSidebarCollapse = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('gaconpro_sidebar_collapsed', String(next));
+      } catch {
+        // ignore storage failure
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        handleToggleSidebarCollapse();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToggleSidebarCollapse]);
+
   useEffect(() => {
     // Luôn dọn sạch hàng đợi từ phiên cũ để phiên làm việc mới bắt đầu từ đầu
     try {
@@ -1761,6 +1802,8 @@ export default function App() {
           (acc, s) => acc + s.tasks.filter((t) => t.status === 'LOI').length,
           0
         )}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={handleToggleSidebarCollapse}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
