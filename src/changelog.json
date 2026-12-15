@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.80",
+    "date": "15/12/2026",
+    "title": "feat(channel): add Bilibili public channel scraper and SESSDATA support",
+    "changes": [
+      "feat(channel): add Bilibili public channel scraper and SESSDATA support"
+    ]
+  },
+  {
     "version": "1.0.79",
     "date": "14/12/2026",
     "title": "feat(localization): optimize OCR scan performance and improve modal accessibility",

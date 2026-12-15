@@ -154,7 +154,7 @@ export const CiSettingsView: React.FC<CiSettingsViewProps> = ({
             type="button"
             onClick={handleSave}
             disabled={saving}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 disabled:opacity-50 text-white text-xs font-bold shadow-sm shadow-indigo-500/20 flex items-center gap-1.5 cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 disabled:opacity-50 text-emerald-700 dark:text-emerald-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
             <span>Lưu cấu hình</span>
@@ -197,7 +197,7 @@ export const CiSettingsView: React.FC<CiSettingsViewProps> = ({
               type="button"
               onClick={handleCloudSignInAndSync}
               disabled={syncingCloud}
-              className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 disabled:opacity-50 text-white text-xs font-bold shadow-sm shadow-indigo-500/20 flex items-center gap-1.5 cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 disabled:opacity-50 text-cyan-800 dark:text-cyan-100 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer"
             >
               {syncingCloud ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cloud className="w-3.5 h-3.5" />}
               <span>{cloudUserEmail ? 'Đồng bộ dữ liệu đám mây ngay' : 'Kết nối Google Cloud Sync'}</span>

@@ -152,11 +152,11 @@ const PerformanceTrendChart: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <div className="flex items-center gap-4">
           <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 font-medium">
-            <span className="w-2.5 h-2.5 rounded-sm bg-indigo-600 inline-block" />
+            <span className="w-2.5 h-2.5 rounded-sm bg-indigo-500/80 inline-block" />
             Lượt xem (cột)
           </span>
           <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 font-medium">
-            <span className="w-3 h-0.5 bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 inline-block" />
+            <span className="w-3 h-0.5 bg-cyan-500 inline-block" />
             Tương tác % (đường)
           </span>
         </div>
@@ -587,29 +587,29 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Mode Switcher */}
-            <div className="inline-flex rounded-xl border border-slate-200/80 dark:border-slate-400/20 bg-slate-100/80 dark:bg-slate-900/60 p-1">
+            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-400/20 bg-slate-100/90 dark:bg-[#0c1021] p-1">
               <button
                 type="button"
                 onClick={() => setViewMode('channels')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
                   viewMode === 'channels'
-                    ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
+                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                <Flame className="w-3.5 h-3.5" />
+                <Flame className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
                 <span>Chi tiết từng kênh &amp; Đề xuất</span>
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('overview')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
                   viewMode === 'overview'
-                    ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
+                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                <BarChart3 className="w-3.5 h-3.5" />
+                <BarChart3 className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
                 <span>Tổng quan KPI &amp; AI Học hỏi</span>
               </button>
             </div>
@@ -620,19 +620,19 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
                   type="button"
                   onClick={handleSyncLiveApi}
                   disabled={syncingApi}
-                  className="px-3 py-2 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer disabled:opacity-50"
+                  className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0c1021]/90 hover:bg-slate-200/80 dark:hover:bg-white/10 border border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer disabled:opacity-50"
                 >
                   {syncingApi ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <RefreshCw className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
                   )}
                   <span>{syncingApi ? 'Đang đồng bộ...' : 'Đồng bộ API thật'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowRecordForm((v) => !v)}
-                  className="px-3 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-3 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Ghi nhận số liệu</span>
@@ -671,16 +671,16 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
               </select>
             </div>
 
-            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-400/20 bg-slate-50 dark:bg-slate-900/70 p-0.5">
+            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-400/20 bg-slate-100/90 dark:bg-[#0c1021] p-0.5">
               {PERIOD_OPTIONS.map((opt) => (
                 <button
                   key={opt.days}
                   type="button"
                   onClick={() => setPeriodDays(opt.days)}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  className={`px-3 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
                     periodDays === opt.days
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-cyan-400/35 shadow-sm'
+                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {opt.label}
@@ -1011,7 +1011,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
             <button
               type="submit"
               disabled={savingSnapshot}
-              className="px-4 py-2 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+              className="px-4 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50 shrink-0"
             >
               {savingSnapshot ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
               <span>{savingSnapshot ? 'Đang lưu...' : 'Lưu bản ghi thực tế'}</span>
@@ -1138,10 +1138,10 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
                       <div
                         className={`h-full rounded-full ${
                           plat === 'youtube'
-                            ? 'bg-rose-600'
+                            ? 'bg-rose-500/75'
                             : plat === 'tiktok'
-                            ? 'bg-gradient-to-r from-violet-500 to-cyan-500'
-                            : 'bg-indigo-600'
+                            ? 'bg-cyan-500/75'
+                            : 'bg-indigo-500/75'
                         }`}
                         style={{ width: `${stat.views > 0 ? Math.max(4, pctWidth) : 0}%` }}
                       />
@@ -1262,7 +1262,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
             <button
               type="button"
               onClick={() => setShowRecordForm(true)}
-              className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold cursor-pointer"
+              className="px-3.5 py-1.5 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold transition cursor-pointer"
             >
               Ghi nhận số liệu đầu tiên
             </button>
@@ -1343,7 +1343,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
                               type="button"
                               disabled={deletingId === s.id}
                               onClick={() => handleDeleteSnapshot(s.id)}
-                              className="px-2 py-1 rounded bg-rose-600 text-white text-[11px] font-bold cursor-pointer"
+                              className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-700 dark:text-rose-200 text-[11px] font-bold transition cursor-pointer"
                             >
                               {deletingId === s.id ? '...' : 'Xóa'}
                             </button>
@@ -1401,7 +1401,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
             type="button"
             onClick={handleRunPerformanceAi}
             disabled={runningAi || !summary || summary.snapshotCount === 0}
-            className="px-4 py-2 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 disabled:opacity-50 text-violet-700 dark:text-violet-200 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
           >
             {runningAi ? (
               <>

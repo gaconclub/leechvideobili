@@ -624,7 +624,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 setShowAiPlanForm((v) => !v);
                 setShowAddForm(false);
               }}
-              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>AI Lập kế hoạch loạt tập</span>
@@ -636,7 +636,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 setShowAddForm((v) => !v);
                 setShowAiPlanForm(false);
               }}
-              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Thêm video / Ý tưởng</span>
@@ -813,7 +813,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
             <button
               type="submit"
               disabled={planningAi || !planProjectId}
-              className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-4 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50"
             >
               {planningAi ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -939,10 +939,10 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                     key={p}
                     type="button"
                     onClick={() => togglePlatformInList(newPlatforms, setNewPlatforms, p)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
                       newPlatforms.includes(p)
-                        ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-transparent shadow-sm shadow-indigo-500/20'
-                        : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-indigo-400/40'
+                        ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-700 dark:text-cyan-200'
+                        : 'bg-slate-100/80 dark:bg-[#0c1021]/90 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-400/20 hover:border-slate-300 dark:hover:border-slate-400/35'
                     }`}
                   >
                     {PLATFORM_LABELS[p]}
@@ -971,7 +971,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
             <button
               type="submit"
               disabled={creating}
-              className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-4 py-1.5 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
             >
               {creating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
               <span>Lưu vào Thư viện</span>
@@ -1099,16 +1099,16 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                   <button
                     type="button"
                     onClick={handleSendToStudio}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 text-slate-800 dark:text-slate-100 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-[#0c1021]/90 hover:bg-slate-200/80 dark:hover:bg-white/10 border border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
                   >
-                    <Film className="w-3.5 h-3.5 text-violet-500" />
+                    <Film className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
                     <span>Mở trong Studio</span>
                   </button>
                   <button
                     type="button"
                     onClick={handlePackageMetadata}
                     disabled={packagingAi || isLockedPublished}
-                    className="px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    className="px-2.5 py-1.5 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
                   >
                     {packagingAi ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1121,7 +1121,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                     type="button"
                     onClick={handleRunQaCheck}
                     disabled={runningQa}
-                    className="px-2.5 py-1.5 rounded-lg bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                    className="px-2.5 py-1.5 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/22 border border-cyan-500/35 text-cyan-700 dark:text-cyan-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
                   >
                     {runningQa ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1317,10 +1317,10 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                               onClick={() =>
                                 togglePlatformInList(editPlatforms, setEditPlatforms, p)
                               }
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
                                 editPlatforms.includes(p)
-                                  ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-transparent shadow-sm shadow-indigo-500/20'
-                                  : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-indigo-400/40'
+                                  ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-700 dark:text-cyan-200'
+                                  : 'bg-slate-100/80 dark:bg-[#0c1021]/90 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-400/20 hover:border-slate-300 dark:hover:border-slate-400/35'
                               }`}
                             >
                               {PLATFORM_LABELS[p]}
@@ -1411,7 +1411,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                         type="button"
                         disabled={savingItem || isLockedPublished}
                         onClick={handleSaveSelected}
-                        className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="px-4 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                       >
                         {savingItem ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1436,10 +1436,10 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                               key={p}
                               type="button"
                               onClick={() => setMetadataPlatformTab(p)}
-                              className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer flex items-center gap-1.5 ${
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 ${
                                 metadataPlatformTab === p
-                                  ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-transparent shadow-sm shadow-indigo-500/20'
-                                  : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-indigo-400/40'
+                                  ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-700 dark:text-cyan-200'
+                                  : 'bg-slate-100/80 dark:bg-[#0c1021]/90 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-400/20 hover:border-slate-300 dark:hover:border-slate-400/35'
                               }`}
                             >
                               <span>{PLATFORM_LABELS[p]}</span>
@@ -1453,7 +1453,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                         type="button"
                         onClick={handlePackageMetadata}
                         disabled={packagingAi || isLockedPublished}
-                        className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="px-3 py-1.5 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                       >
                         {packagingAi ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1589,7 +1589,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                         type="button"
                         disabled={savingItem || isLockedPublished}
                         onClick={handleSaveSelected}
-                        className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="px-4 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                       >
                         {savingItem ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1618,7 +1618,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                           type="button"
                           onClick={handleRunQaCheck}
                           disabled={runningQa}
-                          className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                          className="px-4 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer"
                         >
                           {runningQa ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1775,7 +1775,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                                 type="button"
                                 disabled={decidingApproval}
                                 onClick={() => handleApprovalAction('submit_review')}
-                                className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                className="px-3.5 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                               >
                                 <Send className="w-3.5 h-3.5" />
                                 <span>Gửi vào hàng đợi duyệt</span>
@@ -1787,7 +1787,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                               type="button"
                               disabled={decidingApproval}
                               onClick={() => handleApprovalAction('approve')}
-                              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
                               <span>Phê duyệt sẵn sàng đăng tải</span>

@@ -11,12 +11,15 @@ import {
   FolderOpen,
   FolderPlus,
   GitCompare,
+  Image as ImageIcon,
+  Languages,
   Loader2,
   Pause,
   Play,
   RefreshCw,
   Search,
   SearchCheck,
+  Sliders,
   Trash2,
   X,
 } from 'lucide-react';
@@ -27,7 +30,15 @@ import type {
   CiSignalVideo,
   CiVideoFolder,
 } from '../../types/channelIntelligence';
-import type { OutputFormat, QueueVideoItem, WatermarkMode } from '../../types/bilibili';
+import {
+  BATCH_DUB_LANGUAGES,
+  OUTPUT_FORMATS,
+  RESOLUTION_PRESETS,
+  WATERMARK_PRESETS,
+  type OutputFormat,
+  type QueueVideoItem,
+  type WatermarkMode,
+} from '../../types/bilibili';
 import {
   addCiReferenceVideo,
   analyzeCiChannel,
@@ -42,6 +53,8 @@ import {
   updateCiVideoFolderApi,
 } from '../../lib/channelIntelligenceDb';
 import type { CiBatchDownloadBridge } from './ChannelIntelligenceWorkspace';
+import { VideoTransformEditor } from '../VideoTransformModal';
+import { BatchLocalizationEditor } from '../BatchLocalizationModal';
 
 interface ChannelAnalyzerViewProps {
   initialChannelId?: string | null;
@@ -140,6 +153,9 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   const [scanLimit, setScanLimit] = useState<number>(100);
   const [downloadingBatch, setDownloadingBatch] = useState(false);
   const [localSubfolder, setLocalSubfolder] = useState('');
+  const [activeBatchConfigPanel, setActiveBatchConfigPanel] = useState<
+    'none' | 'output' | 'transform' | 'localization'
+  >('none');
 
   // Save to Folder / Project Modal
   const [showSaveFolderModal, setShowSaveFolderModal] = useState(false);
@@ -594,7 +610,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
             type="button"
             disabled={compareIds.length < 2 || comparing}
             onClick={() => void handleRunCompare()}
-            className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white/10 hover:bg-violet-600 dark:hover:bg-violet-600 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition"
+            className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#0c1021]/90 hover:bg-cyan-500/15 border border-slate-200 dark:border-slate-400/20 hover:border-cyan-500/40 disabled:opacity-45 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition"
           >
             {comparing ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -614,7 +630,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
               type="text"
               value={channelUrl}
               onChange={(e) => setChannelUrl(e.target.value)}
-              placeholder="https://www.youtube.com/@handle/videos hoặc link kênh..."
+              placeholder="https://www.youtube.com/@handle/videos, space.bilibili.com/... hoặc link kênh..."
               className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500/40"
             />
           </div>
@@ -662,7 +678,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
             <button
               type="submit"
               disabled={analyzing}
-              className="py-2 px-4 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-500 hover:brightness-110 disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
+              className="py-2 px-4 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 disabled:opacity-60 text-cyan-800 dark:text-cyan-100 text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
             >
               {analyzing ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -774,7 +790,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveTab('folders')}
-                  className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-[#0c1021]/90 hover:bg-slate-200/80 dark:hover:bg-white/10 border border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <FolderOpen className="w-3.5 h-3.5" />
                   <span>Xem {folders.length} thư mục video đã lưu</span>
@@ -853,7 +869,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                           type="button"
                           disabled={pushingMemory}
                           onClick={() => void handlePushMemory()}
-                          className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          className="px-3 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer"
                         >
                           <Brain className="w-3.5 h-3.5" />
                           <span>Ghi Trí nhớ</span>
@@ -865,17 +881,17 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
               )}
 
               {/* Clean Sub-Tabs Bar */}
-              <div className="px-4 py-2 border-b border-slate-200/80 dark:border-slate-400/15 overflow-x-auto bg-slate-50/70 dark:bg-white/[0.02]">
+              <div className="px-4 py-2 border-b border-slate-200/80 dark:border-slate-400/15 overflow-x-auto bg-slate-50/70 dark:bg-[#0c1021]/60">
                 <div className="flex items-center gap-1 min-w-max">
                   {analyzerTabs.map((t) => (
                     <button
                       key={t.id}
                       type="button"
                       onClick={() => setActiveTab(t.id)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap cursor-pointer ${
                         activeTab === t.id
-                          ? 'bg-violet-600 text-white shadow-sm'
-                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/8'
+                          ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
+                          : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
                       {t.label}
@@ -926,97 +942,463 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       </div>
 
                       {/* Download Settings Row (Mirrors GaConPro Batch Download Tab) */}
-                      {batchDownloadBridge && (
-                        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-12 gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-400/10 items-center">
-                          <div className="lg:col-span-2">
-                            <select
-                              value={batchDownloadBridge.globalQn}
-                              onChange={(e) => batchDownloadBridge.onChangeQn(Number(e.target.value))}
-                              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
-                              title="Chất lượng tải"
-                            >
-                              <option value={120}>4K / Cao nhất</option>
-                              <option value={112}>1080P60 / HD+</option>
-                              <option value={80}>1080P HD</option>
-                              <option value={64}>720P</option>
-                              <option value={32}>480P</option>
-                            </select>
-                          </div>
+                      {batchDownloadBridge && (() => {
+                        const locLangMeta =
+                          BATCH_DUB_LANGUAGES.find(
+                            (l) => l.code === batchDownloadBridge.batchLocalization.targetLanguage
+                          ) || BATCH_DUB_LANGUAGES[0];
+                        const isTransformActive =
+                          Math.abs(batchDownloadBridge.videoTransform.speed - 1) > 0.01 ||
+                          batchDownloadBridge.videoTransform.mirror !== 'none' ||
+                          batchDownloadBridge.videoTransform.zoomPercent !== 100;
 
-                          <div className="lg:col-span-2">
-                            <select
-                              value={batchDownloadBridge.globalFormat}
-                              onChange={(e) =>
-                                batchDownloadBridge.onChangeFormat(e.target.value as OutputFormat)
-                              }
-                              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
-                              title="Định dạng đầu ra"
-                            >
-                              <option value="mp4">Video MP4</option>
-                              <option value="mp3">Âm thanh MP3</option>
-                            </select>
-                          </div>
+                        return (
+                          <div className="space-y-3 pt-2 border-t border-slate-200/70 dark:border-slate-400/10">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-12 gap-2 items-center">
+                              <div className="lg:col-span-2">
+                                <select
+                                  value={batchDownloadBridge.globalQn}
+                                  onChange={(e) =>
+                                    batchDownloadBridge.onChangeQn(Number(e.target.value))
+                                  }
+                                  className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                                  title="Chất lượng tải"
+                                >
+                                  {RESOLUTION_PRESETS.map((opt) => (
+                                    <option key={opt.qn} value={opt.qn}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
 
-                          <div className="lg:col-span-2">
-                            <select
-                              value={batchDownloadBridge.globalWatermark}
-                              onChange={(e) =>
-                                batchDownloadBridge.onChangeWatermark(
-                                  e.target.value as WatermarkMode
-                                )
-                              }
-                              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
-                              title="Chế độ xóa logo"
-                            >
-                              <option value="none">Giữ gốc</option>
-                              <option value="crop">Cắt viền logo</option>
-                              <option value="delogo">Làm mờ logo</option>
-                            </select>
-                          </div>
+                              <div className="lg:col-span-2">
+                                <select
+                                  value={batchDownloadBridge.globalFormat}
+                                  onChange={(e) =>
+                                    batchDownloadBridge.onChangeFormat(e.target.value as OutputFormat)
+                                  }
+                                  className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                                  title="Định dạng đầu ra"
+                                >
+                                  {OUTPUT_FORMATS.map((fmt) => (
+                                    <option key={fmt.value} value={fmt.value}>
+                                      {fmt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
 
-                          <div className="col-span-2 sm:col-span-2 lg:col-span-3">
-                            <input
-                              type="text"
-                              value={localSubfolder}
-                              onChange={(e) => setLocalSubfolder(e.target.value)}
-                              placeholder="Tên thư mục lưu file..."
-                              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
-                            />
-                          </div>
+                              <div className="lg:col-span-2">
+                                <select
+                                  value={batchDownloadBridge.globalWatermark}
+                                  onChange={(e) =>
+                                    batchDownloadBridge.onChangeWatermark(
+                                      e.target.value as WatermarkMode
+                                    )
+                                  }
+                                  className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                                  title="Chế độ xóa logo"
+                                >
+                                  {WATERMARK_PRESETS.map((wm) => (
+                                    <option key={wm.value} value={wm.value}>
+                                      {wm.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
 
-                          <div className="col-span-2 sm:col-span-4 lg:col-span-3 flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={
-                                downloadingBatch ||
-                                batchDownloadBridge.isInspecting ||
-                                selectedVideoUrls.length === 0
-                              }
-                              onClick={() =>
-                                void handleBatchDownloadVideos(selectedVideoUrls, localSubfolder, false)
-                              }
-                              className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-                            >
-                              {downloadingBatch || batchDownloadBridge.isInspecting ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <Download className="w-3.5 h-3.5" />
-                              )}
-                              <span>Tải ({selectedVideoUrls.length})</span>
-                            </button>
+                              <div className="col-span-2 sm:col-span-2 lg:col-span-3">
+                                <input
+                                  type="text"
+                                  value={localSubfolder}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setLocalSubfolder(val);
+                                    batchDownloadBridge.onChangeSubfolder(val);
+                                  }}
+                                  placeholder="Tên thư mục lưu file..."
+                                  className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                                />
+                              </div>
 
-                            <button
-                              type="button"
-                              onClick={openSaveFolderDialog}
-                              className="py-1.5 px-2.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                              title="Lưu danh sách video vào Thư mục hoặc Dự án riêng"
-                            >
-                              <FolderPlus className="w-3.5 h-3.5" />
-                              <span>Lưu thư mục</span>
-                            </button>
+                              <div className="col-span-2 sm:col-span-4 lg:col-span-3 flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    downloadingBatch ||
+                                    batchDownloadBridge.isInspecting ||
+                                    selectedVideoUrls.length === 0
+                                  }
+                                  onClick={() =>
+                                    void handleBatchDownloadVideos(
+                                      selectedVideoUrls,
+                                      localSubfolder,
+                                      false
+                                    )
+                                  }
+                                  className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 disabled:opacity-45 text-emerald-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                                >
+                                  {downloadingBatch || batchDownloadBridge.isInspecting ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Download className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Tải ({selectedVideoUrls.length})</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={openSaveFolderDialog}
+                                  className="py-1.5 px-2.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-800 dark:text-cyan-100 text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                                  title="Lưu danh sách video vào Thư mục hoặc Dự án riêng"
+                                >
+                                  <FolderPlus className="w-3.5 h-3.5" />
+                                  <span>Lưu thư mục</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* 3 Advanced Processing Options Bar: Đầu ra & Lưu trữ | Biến đổi khung hình | Sub · Dịch · Lồng tiếng */}
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setActiveBatchConfigPanel((prev) =>
+                                    prev === 'output' ? 'none' : 'output'
+                                  )
+                                }
+                                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                                  activeBatchConfigPanel === 'output'
+                                    ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-cyan-500/45 shadow-sm'
+                                    : 'bg-white/75 dark:bg-[#0c1021]/80 text-slate-700 dark:text-slate-300 border-slate-200/80 dark:border-slate-700/80 hover:border-cyan-500/35'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <FolderOpen className="w-3.5 h-3.5 shrink-0 text-cyan-600 dark:text-cyan-300" />
+                                  <span className="truncate">Đầu ra &amp; Lưu trữ</span>
+                                </span>
+                                <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400 shrink-0">
+                                  {batchDownloadBridge.folderName
+                                    ? `Ổ đĩa: ${batchDownloadBridge.folderName}`
+                                    : batchDownloadBridge.autoSave
+                                    ? `Tự lưu · ${batchDownloadBridge.concurrency} luồng`
+                                    : `${batchDownloadBridge.concurrency} luồng`}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setActiveBatchConfigPanel((prev) =>
+                                    prev === 'transform' ? 'none' : 'transform'
+                                  )
+                                }
+                                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                                  activeBatchConfigPanel === 'transform'
+                                    ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-violet-500/45 shadow-sm'
+                                    : 'bg-white/75 dark:bg-[#0c1021]/80 text-slate-700 dark:text-slate-300 border-slate-200/80 dark:border-slate-700/80 hover:border-violet-500/35'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <Sliders
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      isTransformActive
+                                        ? 'text-violet-600 dark:text-violet-300'
+                                        : 'text-slate-400 dark:text-slate-500'
+                                    }`}
+                                  />
+                                  <span className="truncate">Biến đổi khung hình</span>
+                                </span>
+                                <span
+                                  className={`text-[11px] shrink-0 ${
+                                    isTransformActive
+                                      ? 'font-semibold text-violet-600 dark:text-violet-300'
+                                      : 'font-normal text-slate-500 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {isTransformActive
+                                    ? `${batchDownloadBridge.videoTransform.speed}x · ${batchDownloadBridge.videoTransform.zoomPercent}%`
+                                    : 'Mặc định'}
+                                </span>
+                              </button>
+
+                              <div
+                                role="button"
+                                tabIndex={0}
+                                onClick={() =>
+                                  setActiveBatchConfigPanel((prev) =>
+                                    prev === 'localization' ? 'none' : 'localization'
+                                  )
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setActiveBatchConfigPanel((prev) =>
+                                      prev === 'localization' ? 'none' : 'localization'
+                                    );
+                                  }
+                                }}
+                                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                                  activeBatchConfigPanel === 'localization'
+                                    ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-emerald-500/45 shadow-sm'
+                                    : 'bg-white/75 dark:bg-[#0c1021]/80 text-slate-700 dark:text-slate-300 border-slate-200/80 dark:border-slate-700/80 hover:border-emerald-500/35'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <Languages
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      batchDownloadBridge.batchLocalization.enabled
+                                        ? 'text-emerald-600 dark:text-emerald-300'
+                                        : 'text-slate-400 dark:text-slate-500'
+                                    }`}
+                                  />
+                                  <span className="truncate">
+                                    Sub · Dịch · Lồng tiếng
+                                    {batchDownloadBridge.batchLocalization.enabled
+                                      ? ` · ${locLangMeta.short}`
+                                      : ''}
+                                  </span>
+                                </span>
+                                <label
+                                  className="ios-switch shrink-0"
+                                  title="Bật / Tắt tự động xóa sub, dịch & lồng tiếng AI khi tải"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={batchDownloadBridge.batchLocalization.enabled}
+                                    onChange={batchDownloadBridge.onToggleLocalization}
+                                  />
+                                  <span className="ios-slider" />
+                                </label>
+                              </div>
+                            </div>
+
+                            {/* Expanded Panel 1: Đầu ra & Lưu trữ */}
+                            {activeBatchConfigPanel === 'output' && (
+                              <div className="rounded-xl bg-white dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-700/80 p-3.5 space-y-3 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-slate-900 dark:text-white">
+                                    Cấu hình Đầu ra, Lưu trữ &amp; Logo thương hiệu
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveBatchConfigPanel('none')}
+                                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                                    title="Thu gọn"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                  <div className="space-y-2.5">
+                                    <div>
+                                      <label
+                                        htmlFor="ci-batch-concurrency"
+                                        className="block text-slate-500 dark:text-slate-400 mb-1"
+                                      >
+                                        Số luồng tải đồng thời
+                                      </label>
+                                      <select
+                                        id="ci-batch-concurrency"
+                                        value={batchDownloadBridge.concurrency}
+                                        onChange={(e) =>
+                                          batchDownloadBridge.onChangeConcurrency(
+                                            Number(e.target.value)
+                                          )
+                                        }
+                                        className="w-full rounded-xl bg-slate-50 dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 px-3 py-2 text-xs font-medium font-mono tabular-nums text-slate-900 dark:text-white focus:outline-none cursor-pointer"
+                                      >
+                                        <option value={1}>1 luồng</option>
+                                        <option value={2}>2 luồng</option>
+                                        <option value={3}>3 luồng</option>
+                                      </select>
+                                    </div>
+
+                                    <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 px-3 py-2">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <ImageIcon className="w-4 h-4 text-cyan-600 dark:text-cyan-300 shrink-0" />
+                                        <span className="font-medium text-slate-700 dark:text-slate-200 truncate">
+                                          Logo thương hiệu
+                                        </span>
+                                        {batchDownloadBridge.customLogo.dataUrl && (
+                                          <span
+                                            className={`text-[11px] font-semibold ${
+                                              batchDownloadBridge.customLogo.enabled
+                                                ? 'text-emerald-600 dark:text-emerald-300'
+                                                : 'text-slate-400 dark:text-slate-500'
+                                            }`}
+                                          >
+                                            ·{' '}
+                                            {batchDownloadBridge.customLogo.enabled
+                                              ? 'Đang bật'
+                                              : 'Đang tắt'}
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        {batchDownloadBridge.customLogo.dataUrl && (
+                                          <label
+                                            className="ios-switch"
+                                            title="Bật / Tắt chèn logo thương hiệu"
+                                          >
+                                            <input
+                                              type="checkbox"
+                                              checked={batchDownloadBridge.customLogo.enabled}
+                                              onChange={batchDownloadBridge.onToggleCustomLogo}
+                                            />
+                                            <span className="ios-slider" />
+                                          </label>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={batchDownloadBridge.onOpenLogoModal}
+                                          className="px-2.5 py-1 rounded-lg bg-white dark:bg-white/10 hover:bg-slate-100 dark:hover:bg-white/15 border border-slate-200 dark:border-white/10 text-cyan-700 dark:text-cyan-300 font-semibold transition cursor-pointer whitespace-nowrap"
+                                        >
+                                          {batchDownloadBridge.customLogo.dataUrl
+                                            ? 'Chỉnh sửa logo'
+                                            : 'Chèn logo riêng'}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="rounded-xl bg-slate-50 dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 p-3 space-y-2.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <label className="inline-flex items-center gap-2 cursor-pointer font-semibold text-slate-900 dark:text-white select-none">
+                                        <input
+                                          type="checkbox"
+                                          checked={batchDownloadBridge.autoSave}
+                                          onChange={(e) =>
+                                            batchDownloadBridge.onToggleAutoSave(e.target.checked)
+                                          }
+                                          className="w-4 h-4 rounded accent-emerald-500 cursor-pointer"
+                                        />
+                                        <span>Tự động lưu về máy</span>
+                                      </label>
+                                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                        Lưu trực tiếp · Hỗ trợ ZIP
+                                      </span>
+                                    </div>
+
+                                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                                      <span className="text-slate-500 dark:text-slate-400 shrink-0">
+                                        Thư mục
+                                      </span>
+                                      <input
+                                        type="text"
+                                        value={localSubfolder}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setLocalSubfolder(val);
+                                          batchDownloadBridge.onChangeSubfolder(val);
+                                        }}
+                                        placeholder="BiliBatch_Downloads"
+                                        className="flex-1 min-w-0 rounded-lg bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 px-2.5 py-1.5 text-slate-900 dark:text-white font-medium font-mono focus:border-emerald-400 focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={batchDownloadBridge.onPickFolder}
+                                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-white/10 hover:bg-slate-100 dark:hover:bg-white/15 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-100 font-medium shrink-0 cursor-pointer whitespace-nowrap"
+                                      >
+                                        <FolderOpen className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-300" />
+                                        <span>
+                                          {batchDownloadBridge.folderName
+                                            ? `Ổ đĩa: ${batchDownloadBridge.folderName}`
+                                            : 'Chọn thư mục'}
+                                        </span>
+                                      </button>
+                                      {batchDownloadBridge.folderName && (
+                                        <button
+                                          type="button"
+                                          onClick={batchDownloadBridge.onClearFolder}
+                                          title="Bỏ chọn thư mục trên máy"
+                                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                                        >
+                                          <X className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    {batchDownloadBridge.folderNotice ? (
+                                      <p className="text-[11px] text-amber-600 dark:text-amber-300">
+                                        {batchDownloadBridge.folderNotice}
+                                      </p>
+                                    ) : (
+                                      <p className="text-[11px] text-emerald-700 dark:text-emerald-300/90 truncate">
+                                        {batchDownloadBridge.folderName
+                                          ? `Đang lưu vào: ${batchDownloadBridge.folderName}${
+                                              localSubfolder ? `/${localSubfolder}` : ''
+                                            }`
+                                          : `Xuất theo thư mục "${
+                                              localSubfolder || 'BiliBatch_Downloads'
+                                            }"`}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Expanded Panel 2: Biến đổi khung hình */}
+                            {activeBatchConfigPanel === 'transform' && (
+                              <div className="rounded-xl bg-white dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-700/80 p-3.5 space-y-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                                    Biến đổi khung hình (Tốc độ, Lật gương, Phóng to / Thu nhỏ)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveBatchConfigPanel('none')}
+                                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                                    title="Thu gọn"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                                <VideoTransformEditor
+                                  config={batchDownloadBridge.videoTransform}
+                                  onChange={batchDownloadBridge.onChangeVideoTransform}
+                                  onReset={batchDownloadBridge.onResetTransform}
+                                  showResetButton
+                                  wideLayout
+                                />
+                              </div>
+                            )}
+
+                            {/* Expanded Panel 3: Sub · Dịch · Lồng tiếng (capped height with slide bar) */}
+                            {activeBatchConfigPanel === 'localization' && (
+                              <div className="rounded-xl bg-white dark:bg-[#0c1021]/95 border border-slate-200 dark:border-slate-700/80 p-3.5 space-y-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                                    Xóa Sub · Dịch · Lồng tiếng AI (Đồng bộ thời gian thực với bộ tải)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveBatchConfigPanel('none')}
+                                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                                    title="Thu gọn"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                                <div className="max-h-[65vh] overflow-y-auto pr-2 [scrollbar-gutter:stable] config-slidebar">
+                                  <BatchLocalizationEditor
+                                    config={batchDownloadBridge.batchLocalization}
+                                    active={activeBatchConfigPanel === 'localization'}
+                                    liveSync
+                                    wideLayout={false}
+                                    onChange={batchDownloadBridge.onChangeBatchLocalization}
+                                  />
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </div>
 
                     {/* Filter & Quick Select Row */}
@@ -1170,6 +1552,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                           src={v.thumbnailUrl}
                                           alt=""
                                           loading="lazy"
+                                          referrerPolicy="no-referrer"
                                           className="w-16 h-9 rounded-md object-cover bg-slate-200 dark:bg-slate-800 shrink-0"
                                         />
                                       ) : (
@@ -1272,7 +1655,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                                 false
                                               )
                                             }
-                                            className="px-2 py-1 rounded-lg bg-emerald-600/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                                            className="px-2 py-1 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/22 border border-emerald-500/35 text-emerald-700 dark:text-emerald-200 font-semibold inline-flex items-center gap-1 cursor-pointer transition"
                                             title="Tải video này ngay"
                                           >
                                             <Download className="w-3.5 h-3.5" />
@@ -1284,7 +1667,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                         type="button"
                                         disabled={savingVideoId === v.id}
                                         onClick={() => void handleSaveSampleVideo(v)}
-                                        className="p-1.5 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-violet-600 hover:text-white text-slate-600 dark:text-slate-300 cursor-pointer transition"
+                                        className="p-1.5 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-violet-500/15 hover:text-violet-600 dark:hover:text-violet-300 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 cursor-pointer transition"
                                         title="Lưu vào Thư viện mẫu CI-06"
                                       >
                                         <BookmarkPlus className="w-3.5 h-3.5" />
@@ -1334,7 +1717,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         <button
                           type="button"
                           onClick={openSaveFolderDialog}
-                          className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-800 dark:text-cyan-100 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
                         >
                           <FolderPlus className="w-3.5 h-3.5" />
                           <span>Lưu video kênh hiện tại vào thư mục</span>
@@ -1442,7 +1825,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                           false
                                         );
                                       }}
-                                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                                      className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 disabled:opacity-45 text-emerald-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                                     >
                                       <Download className="w-3.5 h-3.5" />
                                       <span>
@@ -1540,7 +1923,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                                       false
                                                     )
                                                   }
-                                                  className="p-1.5 rounded-lg bg-emerald-600/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white cursor-pointer"
+                                                  className="p-1.5 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/22 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 transition cursor-pointer"
                                                   title="Tải video này"
                                                 >
                                                   <Download className="w-3.5 h-3.5" />
@@ -1640,7 +2023,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                             </div>
                             <div className="h-1.5 rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
                               <div
-                                className="h-full bg-gradient-to-r from-violet-600 to-cyan-500 rounded-full"
+                                className="h-full bg-cyan-500/75 rounded-full"
                                 style={{ width: `${Math.min(100, Math.max(0, row.v))}%` }}
                               />
                             </div>
@@ -1781,7 +2164,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                   selectedChannel.channelName
                                 )
                               }
-                              className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                              className="px-2.5 py-1 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition cursor-pointer"
                             >
                               <Clapperboard className="w-3 h-3" />
                               <span>Mở Studio</span>
@@ -2066,10 +2449,10 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSaveFolderMode('new')}
-                  className={`py-2 px-3 rounded-xl text-xs font-semibold border cursor-pointer ${
+                  className={`py-2 px-3 rounded-xl text-xs font-semibold border transition cursor-pointer ${
                     saveFolderMode === 'new'
-                      ? 'bg-violet-600 text-white border-violet-600'
-                      : 'bg-slate-50 dark:bg-white/5 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                      ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-700 dark:text-cyan-200'
+                      : 'bg-slate-100/80 dark:bg-[#0c1021]/90 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-400/20 hover:border-slate-300 dark:hover:border-slate-400/35'
                   }`}
                 >
                   Tạo thư mục mới
@@ -2077,10 +2460,10 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSaveFolderMode('existing')}
-                  className={`py-2 px-3 rounded-xl text-xs font-semibold border cursor-pointer ${
+                  className={`py-2 px-3 rounded-xl text-xs font-semibold border transition cursor-pointer ${
                     saveFolderMode === 'existing'
-                      ? 'bg-violet-600 text-white border-violet-600'
-                      : 'bg-slate-50 dark:bg-white/5 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                      ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-700 dark:text-cyan-200'
+                      : 'bg-slate-100/80 dark:bg-[#0c1021]/90 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-400/20 hover:border-slate-300 dark:hover:border-slate-400/35'
                   }`}
                 >
                   Thêm vào thư mục sẵn có
@@ -2163,7 +2546,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
               <button
                 type="submit"
                 disabled={savingFolder}
-                className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:brightness-110 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 disabled:opacity-50 text-cyan-800 dark:text-cyan-100 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
               >
                 {savingFolder ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />

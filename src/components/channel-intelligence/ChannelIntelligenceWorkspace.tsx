@@ -22,8 +22,11 @@ import {
   type CiScreenId,
 } from '../../types/channelIntelligence';
 import type {
+  BatchLocalizationConfig,
+  CustomLogoConfig,
   OutputFormat,
   QueueVideoItem,
+  VideoTransformConfig,
   WatermarkMode,
 } from '../../types/bilibili';
 import {
@@ -51,11 +54,28 @@ export interface CiBatchDownloadBridge {
   globalQn: number;
   globalFormat: OutputFormat;
   globalWatermark: WatermarkMode;
+  concurrency: number;
+  autoSave: boolean;
+  folderName: string;
   subfolderName: string;
+  folderNotice: string;
+  customLogo: CustomLogoConfig;
+  videoTransform: VideoTransformConfig;
+  batchLocalization: BatchLocalizationConfig;
   onChangeQn: (qn: number) => void;
   onChangeFormat: (fmt: OutputFormat) => void;
   onChangeWatermark: (wm: WatermarkMode) => void;
+  onChangeConcurrency: (n: number) => void;
+  onToggleAutoSave: (val: boolean) => void;
   onChangeSubfolder: (name: string) => void;
+  onPickFolder: () => void;
+  onClearFolder: () => void;
+  onOpenLogoModal: () => void;
+  onToggleCustomLogo: () => void;
+  onChangeVideoTransform: (cfg: VideoTransformConfig) => void;
+  onResetTransform: () => void;
+  onChangeBatchLocalization: (cfg: BatchLocalizationConfig) => void;
+  onToggleLocalization: () => void;
   onBatchDownloadUrls: (
     urls: string[],
     opts?: { subfolder?: string; autoStart?: boolean; openDownloadTab?: boolean }
@@ -242,8 +262,8 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
         {/* Tier 1: Compact Identity + 4 Workflow Pillar Tabs */}
         <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-600 via-indigo-600 to-cyan-500 flex items-center justify-center shadow-md shadow-violet-600/20 shrink-0">
-              <Radar className="w-4 h-4 text-white" />
+            <div className="w-9 h-9 rounded-xl bg-violet-500/15 border border-violet-400/35 flex items-center justify-center shrink-0">
+              <Radar className="w-4 h-4 text-violet-600 dark:text-violet-300" />
             </div>
             <div className="min-w-0">
               <h1 className="font-display font-bold text-base tracking-tight text-slate-900 dark:text-white truncate">
@@ -266,14 +286,14 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
                   onClick={() => handleSelectGroup(group)}
                   className={`px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 border ${
                     isGroupActive
-                      ? 'bg-gradient-to-r from-violet-600/15 via-indigo-500/10 to-cyan-500/10 dark:from-violet-600/35 dark:to-cyan-500/15 text-slate-900 dark:text-white border-violet-400/45 shadow-sm'
+                      ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
                       : 'bg-transparent text-slate-600 dark:text-slate-300 border-transparent hover:bg-slate-100/80 dark:hover:bg-white/5'
                   }`}
                 >
                   <Icon
                     className={`w-3.5 h-3.5 shrink-0 ${
                       isGroupActive
-                        ? 'text-violet-600 dark:text-violet-300'
+                        ? 'text-cyan-600 dark:text-cyan-300'
                         : 'text-slate-400 dark:text-slate-400'
                     }`}
                   />
@@ -309,18 +329,22 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
                   key={screenId}
                   type="button"
                   onClick={() => setActiveScreen(screenId)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 border ${
                     isActive
-                      ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/20'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/8 hover:text-slate-900 dark:hover:text-white'
+                      ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-cyan-400/35 shadow-sm'
+                      : 'border-transparent text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/8 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <Icon
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isActive ? 'text-cyan-600 dark:text-cyan-300' : 'text-slate-400 dark:text-slate-400'
+                    }`}
+                  />
                   <span>{meta.shortLabel}</span>
                   {counter !== null && counter > 0 && (
                     <span
                       className={`font-mono text-[11px] tabular-nums ml-0.5 ${
-                        isActive ? 'text-violet-100' : 'text-slate-400 dark:text-slate-400'
+                        isActive ? 'text-cyan-600 dark:text-cyan-300' : 'text-slate-400 dark:text-slate-400'
                       }`}
                     >
                       ({counter})
