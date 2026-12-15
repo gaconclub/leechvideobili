@@ -13,8 +13,6 @@ import {
   SearchCheck,
   Send,
   Settings,
-  ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 import {
   CI_MENU_ITEMS,
@@ -36,6 +34,7 @@ import { ReferenceLibraryView } from './ReferenceLibraryView';
 import { ContentLibraryView } from './ContentLibraryView';
 import { SocialAccountsView } from './SocialAccountsView';
 import { PublishingCenterView } from './PublishingCenterView';
+import { PerformanceCenterView } from './PerformanceCenterView';
 import { AiControlCenterView } from './AiControlCenterView';
 import { CiSettingsView } from './CiSettingsView';
 
@@ -82,6 +81,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
   const [pendingChannelId, setPendingChannelId] = useState<string | null>(null);
+  const [pendingPerfProjectId, setPendingPerfProjectId] = useState<string | null>(null);
   const [pendingContentTarget, setPendingContentTarget] = useState<{
     projectId?: string;
     contentId?: string;
@@ -131,6 +131,11 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
     setActiveScreen('CI-07');
   }, []);
 
+  const handleOpenPerformanceCenter = useCallback((projectId: string) => {
+    setPendingPerfProjectId(projectId);
+    setActiveScreen('CI-10');
+  }, []);
+
   const handleRunSchedulerTick = useCallback(async () => {
     setTickingScheduler(true);
     try {
@@ -157,7 +162,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
                 AI Channel Intelligence
               </h1>
               <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-orange-500/20 text-orange-300 border border-orange-500/40">
-                V1.0 · Giai đoạn 4
+                V1.0 · Hoàn thiện 12/12
               </span>
               <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/40">
                 Hybrid AI Operation
@@ -182,7 +187,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
           {CI_MENU_ITEMS.map((item) => {
             const Icon = getScreenIcon(item.id);
             const active = activeScreen === item.id;
-            const isReady = item.phase <= 4;
+            const isReady = item.phase <= 5;
             return (
               <button
                 key={item.id}
@@ -259,6 +264,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
           onOpenContentLibrary={handleOpenContentLibrary}
           onOpenSocialAccounts={() => setActiveScreen('CI-08')}
           onOpenPublishingCenter={() => setActiveScreen('CI-09')}
+          onOpenPerformanceCenter={handleOpenPerformanceCenter}
           onProjectsMutated={loadDashboard}
         />
       )}
@@ -295,6 +301,15 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
         />
       )}
 
+      {activeScreen === 'CI-10' && (
+        <PerformanceCenterView
+          initialProjectId={pendingPerfProjectId}
+          onClearInitialProject={() => setPendingPerfProjectId(null)}
+          onNavigateScreen={setActiveScreen}
+          onDataChanged={loadDashboard}
+        />
+      )}
+
       {activeScreen === 'CI-11' && (
         <AiControlCenterView
           onOpenGlobalSettings={onOpenGlobalSettings}
@@ -307,43 +322,6 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
           onOpenGlobalSettings={onOpenGlobalSettings}
           onSynced={loadDashboard}
         />
-      )}
-
-      {/* Clean Phase 5 Ready Module Shell (No Mock Data) */}
-      {activeScreen === 'CI-10' && (
-        <div className="glass-card rounded-2xl p-8 sm:p-10 border border-slate-200/80 dark:border-white/10 text-center space-y-4">
-          <div className="w-12 h-12 mx-auto rounded-2xl bg-blue-600/15 border border-blue-500/30 flex items-center justify-center">
-            <ShieldCheck className="w-6 h-6 text-blue-600 dark:text-blue-400" />
-          </div>
-          <div className="max-w-xl mx-auto space-y-1.5">
-            <div className="inline-flex items-center gap-2 text-[11px] font-bold uppercase px-2.5 py-0.5 rounded bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/25">
-              {activeMeta.id} · Lộ trình Giai đoạn {activeMeta.phase}
-            </div>
-            <h2 className="text-lg font-extrabold text-slate-950 dark:text-white">
-              {activeMeta.label} — {activeMeta.shortLabel}
-            </h2>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-              {activeMeta.description}. Giao diện khung và hạ tầng lưu trữ đã sẵn sàng — sẽ được kích hoạt dữ liệu thật theo đúng lộ trình ở Giai đoạn {activeMeta.phase} (không tạo dữ liệu giả lập).
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setActiveScreen('CI-11')}
-              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Chạy AI chuyên môn ngay trong CI-11</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveScreen('CI-05')}
-              className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 text-xs font-bold cursor-pointer"
-            >
-              Về quản lý Dự án (CI-05)
-            </button>
-          </div>
-        </div>
       )}
     </div>
   );

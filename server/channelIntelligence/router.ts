@@ -50,6 +50,12 @@ import {
   updatePublishJobValidated,
 } from './publishingService';
 import {
+  computePerformanceOverview,
+  recordPerformanceSnapshotValidated,
+  runPerformanceLearningReportWithAi,
+  syncLiveSocialPerformance,
+} from './performanceService';
+import {
   addCiMemory,
   approveCiStrategy,
   createCiProject,
@@ -57,6 +63,7 @@ import {
   decideCiRecommendation,
   deleteCiContentItem,
   deleteCiMarketReport,
+  deleteCiPerformanceSnapshot,
   deleteCiPublishJob,
   deleteCiReferenceChannel,
   deleteCiReferenceVideo,
@@ -1222,6 +1229,121 @@ export function createChannelIntelligenceRouter(): express.Router {
       return sendOk(res, { deleted: true, id: req.params.id });
     } catch (err: any) {
       return sendErr(res, 400, 'PUBLISH_DELETE_ERROR', err?.message || 'Không thể xóa lệnh đăng.');
+    }
+  });
+
+  // =========================================================================
+  // PHASE 5 ROUTES: CI-10 Performance Center & Learning Loop
+  // =========================================================================
+
+  router.get('/performance/overview', (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const overview = computePerformanceOverview({
+        ownerId,
+        projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
+        platform: typeof req.query.platform === 'string' ? req.query.platform : undefined,
+        periodDays: req.query.periodDays ? Number(req.query.periodDays) : 30,
+      });
+      return sendOk(res, overview);
+    } catch (err: any) {
+      return sendErr(
+        res,
+        500,
+        'PERFORMANCE_OVERVIEW_ERROR',
+        err?.message || 'Không thể tải dữ liệu hiệu suất.'
+      );
+    }
+  });
+
+  router.post('/performance/snapshots', (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const snapshot = recordPerformanceSnapshotValidated({
+        ownerId,
+        projectId: typeof body.projectId === 'string' && body.projectId ? body.projectId : null,
+        socialAccountId:
+          typeof body.socialAccountId === 'string' && body.socialAccountId
+            ? body.socialAccountId
+            : null,
+        publishJobId:
+          typeof body.publishJobId === 'string' && body.publishJobId ? body.publishJobId : null,
+        contentItemId:
+          typeof body.contentItemId === 'string' && body.contentItemId ? body.contentItemId : null,
+        platform: body.platform,
+        scope: body.scope,
+        externalId: typeof body.externalId === 'string' ? body.externalId : undefined,
+        title: String(body.title || ''),
+        snapshotDate: typeof body.snapshotDate === 'string' ? body.snapshotDate : undefined,
+        views: body.views,
+        watchTimeHours: body.watchTimeHours,
+        avgRetentionPct: body.avgRetentionPct,
+        ctrPct: body.ctrPct,
+        likes: body.likes,
+        comments: body.comments,
+        shares: body.shares,
+        subscriberDelta: body.subscriberDelta,
+        actualRevenueUsd: body.actualRevenueUsd,
+        notes: typeof body.notes === 'string' ? body.notes : undefined,
+      });
+      return res.status(201).json({ ok: true, data: snapshot });
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể lưu bản ghi hiệu suất.');
+      const status = msg.includes('Không tìm thấy') ? 404 : 400;
+      return sendErr(res, status, 'PERFORMANCE_SNAPSHOT_ERROR', msg);
+    }
+  });
+
+  router.delete('/performance/snapshots/:id', (req, res) => {
+    const ownerId = resolveOwnerId(req);
+    const ok = deleteCiPerformanceSnapshot(ownerId, req.params.id);
+    if (!ok) {
+      return sendErr(res, 404, 'SNAPSHOT_NOT_FOUND', 'Không tìm thấy bản ghi hiệu suất cần xóa.');
+    }
+    return sendOk(res, { deleted: true, id: req.params.id });
+  });
+
+  router.post('/performance/sync', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const result = await syncLiveSocialPerformance({
+        ownerId,
+        projectId: typeof body.projectId === 'string' && body.projectId ? body.projectId : null,
+        accountId: typeof body.accountId === 'string' && body.accountId ? body.accountId : null,
+      });
+      return sendOk(res, result);
+    } catch (err: any) {
+      return sendErr(
+        res,
+        500,
+        'PERFORMANCE_SYNC_ERROR',
+        err?.message || 'Không thể đồng bộ hiệu suất từ API mạng xã hội.'
+      );
+    }
+  });
+
+  router.post('/performance/analyze', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const report = await runPerformanceLearningReportWithAi({
+        ownerId,
+        projectId: typeof body.projectId === 'string' && body.projectId ? body.projectId : null,
+        platform: typeof body.platform === 'string' ? body.platform : undefined,
+        periodDays: body.periodDays ? Number(body.periodDays) : 30,
+        focusQuestion: typeof body.focusQuestion === 'string' ? body.focusQuestion : undefined,
+      });
+      return res.status(201).json({ ok: true, data: report });
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể chạy phân tích Performance Analyst AI.');
+      const status = msg.includes('Chưa có bản ghi')
+        ? 400
+        : msg.includes('Không tìm thấy')
+        ? 404
+        : 500;
+      return sendErr(res, status, 'PERFORMANCE_ANALYZE_ERROR', msg);
     }
   });
 

@@ -493,6 +493,62 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidCiPerformanceSnapshot(data, userId, snapshotId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'socialAccountId', 'publishJobId',
+          'platform', 'scope', 'title', 'snapshotDate', 'views', 'watchTimeHours',
+          'likes', 'comments', 'shares', 'subscriberDelta', 'actualRevenueUsd',
+          'dataSource', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'socialAccountId', 'publishJobId',
+          'platform', 'scope', 'title', 'snapshotDate', 'views', 'watchTimeHours',
+          'likes', 'comments', 'shares', 'subscriberDelta', 'actualRevenueUsd',
+          'dataSource', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == snapshotId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.socialAccountId is string && data.socialAccountId.size() <= 128 &&
+        data.publishJobId is string && data.publishJobId.size() <= 128 &&
+        data.platform in ['youtube', 'tiktok', 'facebook'] &&
+        data.scope in ['channel', 'video'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        data.snapshotDate is string && data.snapshotDate.size() == 10 &&
+        data.snapshotDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.views is number && data.views >= 0 && data.views <= 100000000000 &&
+        data.watchTimeHours is number && data.watchTimeHours >= 0 && data.watchTimeHours <= 1000000000 &&
+        data.likes is number && data.likes >= 0 && data.likes <= 10000000000 &&
+        data.comments is number && data.comments >= 0 && data.comments <= 1000000000 &&
+        data.shares is number && data.shares >= 0 && data.shares <= 1000000000 &&
+        data.subscriberDelta is number && data.subscriberDelta >= -100000000 && data.subscriberDelta <= 1000000000 &&
+        data.actualRevenueUsd is number && data.actualRevenueUsd >= 0 && data.actualRevenueUsd <= 100000000 &&
+        data.dataSource in ['official_api', 'user_input'] &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCiPerformanceReport(data, userId, reportId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'periodDays', 'executiveSummary',
+          'confidenceScore', 'sampleSize', 'modelUsed', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'periodDays', 'executiveSummary',
+          'confidenceScore', 'sampleSize', 'modelUsed', 'createdAt'
+        ]) &&
+        isValidId(data.id) && data.id == reportId &&
+        isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.projectId is string && data.projectId.size() <= 128 &&
+        data.periodDays is number && data.periodDays >= 1 && data.periodDays <= 365 &&
+        data.executiveSummary is string && data.executiveSummary.size() >= 1 && data.executiveSummary.size() <= 3000 &&
+        data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+        data.sampleSize is number && data.sampleSize >= 1 && data.sampleSize <= 100000 &&
+        data.modelUsed is string && data.modelUsed.size() <= 80 &&
+        data.createdAt is timestamp;
+    }
+
     // ---- Users Master Gate Collection ----
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -1085,6 +1141,65 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(jobId) &&
           existing().status != 'published' &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence Phase 5: Performance Snapshots (CI-10) ----
+      match /ciPerformanceSnapshots/{snapshotId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(snapshotId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(snapshotId) &&
+          isValidCiPerformanceSnapshot(incoming(), userId, snapshotId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(snapshotId) &&
+          isValidCiPerformanceSnapshot(incoming(), userId, snapshotId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().platform == existing().platform &&
+          incoming().scope == existing().scope &&
+          incoming().dataSource == existing().dataSource &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasUserProfile(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'projectId', 'title', 'snapshotDate', 'views', 'watchTimeHours',
+            'likes', 'comments', 'shares', 'subscriberDelta', 'actualRevenueUsd',
+            'notes', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(snapshotId) &&
+          hasUserProfile(userId);
+      }
+
+      // ---- AI Channel Intelligence Phase 5: Immutable Performance AI Reports (CI-10) ----
+      match /ciPerformanceReports/{reportId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(reportId) &&
+          hasUserProfile(userId);
+        allow list: if isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(reportId) &&
+          isValidCiPerformanceReport(incoming(), userId, reportId) &&
+          incoming().createdAt == request.time &&
+          hasUserProfile(userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(reportId) &&
           hasUserProfile(userId);
       }
     }

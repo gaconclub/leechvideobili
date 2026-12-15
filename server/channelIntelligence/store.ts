@@ -13,6 +13,8 @@ import type {
   CiMemoryRecord,
   CiMemoryType,
   CiModelRoutingConfig,
+  CiPerformanceInsightReport,
+  CiPerformanceSnapshot,
   CiPlatformId,
   CiProject,
   CiProjectStatus,
@@ -61,6 +63,8 @@ export interface CiBackendStoreDoc {
   socialAccounts: CiSocialAccount[];
   socialTokenVault: Record<string, CiEncryptedSocialTokenRecord>;
   publishJobs: CiPublishJob[];
+  performanceSnapshots: CiPerformanceSnapshot[];
+  performanceReports: CiPerformanceInsightReport[];
 }
 
 export function createDefaultScheduledTasks(): CiScheduledTaskConfig[] {
@@ -174,7 +178,7 @@ export function createDefaultSettings(ownerId: string): CiSystemSettings {
 
 function createEmptyStore(): CiBackendStoreDoc {
   return {
-    version: 4,
+    version: 5,
     projects: [],
     projectTasks: [],
     strategies: [],
@@ -191,6 +195,8 @@ function createEmptyStore(): CiBackendStoreDoc {
     socialAccounts: [],
     socialTokenVault: {},
     publishJobs: [],
+    performanceSnapshots: [],
+    performanceReports: [],
   };
 }
 
@@ -202,7 +208,7 @@ function loadStore(): CiBackendStoreDoc {
     if (fs.existsSync(STORE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
       cachedStore = {
-        version: 4,
+        version: 5,
         projects: Array.isArray(parsed?.projects) ? parsed.projects : [],
         projectTasks: Array.isArray(parsed?.projectTasks) ? parsed.projectTasks : [],
         strategies: Array.isArray(parsed?.strategies) ? parsed.strategies : [],
@@ -225,6 +231,12 @@ function loadStore(): CiBackendStoreDoc {
             ? parsed.socialTokenVault
             : {},
         publishJobs: Array.isArray(parsed?.publishJobs) ? parsed.publishJobs : [],
+        performanceSnapshots: Array.isArray(parsed?.performanceSnapshots)
+          ? parsed.performanceSnapshots
+          : [],
+        performanceReports: Array.isArray(parsed?.performanceReports)
+          ? parsed.performanceReports
+          : [],
       };
       return cachedStore;
     }
@@ -1031,6 +1043,12 @@ export function runScheduledTasksTick(ownerId: string): {
   const scheduledJobCount = store.publishJobs.filter(
     (j) => j.ownerId === ownerId && j.status === 'scheduled'
   ).length;
+  const ownerSnapshotCount = store.performanceSnapshots.filter(
+    (s) => s.ownerId === ownerId
+  ).length;
+  const latestPerfReport = store.performanceReports
+    .filter((r) => r.ownerId === ownerId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 
   settings.scheduledTasks = settings.scheduledTasks.map((sched) => {
     if (!sched.enabled) return sched;
@@ -1046,6 +1064,12 @@ export function runScheduledTasksTick(ownerId: string): {
             : 'Tất cả tài khoản MXH đã kết nối đều ổn định.';
       } else if (sched.taskType === 'check_processing_posts') {
         message = `Đang theo dõi ${scheduledJobCount} bài đã lên lịch, ${failedJobCount} bài lỗi cần xử lý.`;
+      } else if (sched.taskType === 'sync_own_channel_metrics') {
+        message = `Đang lưu trữ ${ownerSnapshotCount} bản ghi hiệu suất thực tế. Dùng nút Đồng bộ API trong CI-10 để kéo số liệu mới nhất.`;
+      } else if (sched.taskType === 'weekly_performance_report') {
+        message = latestPerfReport
+          ? `Báo cáo học hỏi gần nhất tạo ngày ${latestPerfReport.createdAt.slice(0, 10)} (${ownerSnapshotCount} bản ghi hiệu suất).`
+          : `Chưa có báo cáo hiệu suất AI định kỳ (${ownerSnapshotCount} bản ghi hiệu suất hiện có).`;
       }
       return {
         ...sched,
@@ -1770,5 +1794,129 @@ export function deleteCiPublishJob(ownerId: string, jobId: string): boolean {
   saveStore(store);
   return true;
 }
+
+// =========================================================================
+// PHASE 5 STORAGE: CI-10 Performance Snapshots & Insight Reports
+// =========================================================================
+
+export function listCiPerformanceSnapshots(params: {
+  ownerId: string;
+  projectId?: string;
+  platform?: string;
+  scope?: string;
+}): CiPerformanceSnapshot[] {
+  const store = loadStore();
+  return store.performanceSnapshots
+    .filter((s) => {
+      if (s.ownerId !== params.ownerId) return false;
+      if (params.projectId && params.projectId !== 'all' && s.projectId !== params.projectId) {
+        return false;
+      }
+      if (params.platform && params.platform !== 'all' && s.platform !== params.platform) {
+        return false;
+      }
+      if (params.scope && params.scope !== 'all' && s.scope !== params.scope) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const dateCmp = b.snapshotDate.localeCompare(a.snapshotDate);
+      return dateCmp !== 0 ? dateCmp : b.updatedAt.localeCompare(a.updatedAt);
+    });
+}
+
+export function getCiPerformanceSnapshotById(
+  ownerId: string,
+  snapshotId: string
+): CiPerformanceSnapshot | null {
+  const store = loadStore();
+  return (
+    store.performanceSnapshots.find((s) => s.id === snapshotId && s.ownerId === ownerId) || null
+  );
+}
+
+export function saveCiPerformanceSnapshot(
+  snapshot: CiPerformanceSnapshot
+): CiPerformanceSnapshot {
+  const store = loadStore();
+  const idx = store.performanceSnapshots.findIndex(
+    (s) => s.id === snapshot.id && s.ownerId === snapshot.ownerId
+  );
+  if (idx === -1) {
+    store.performanceSnapshots.unshift(snapshot);
+    if (store.performanceSnapshots.length > 5000) {
+      store.performanceSnapshots = store.performanceSnapshots.slice(0, 5000);
+    }
+  } else {
+    store.performanceSnapshots[idx] = snapshot;
+  }
+  saveStore(store);
+  return snapshot;
+}
+
+export function findCiPerformanceSnapshotForDailySync(params: {
+  ownerId: string;
+  platform: CiPlatformId;
+  scope: 'channel' | 'video';
+  externalId: string;
+  snapshotDate: string;
+}): CiPerformanceSnapshot | null {
+  const store = loadStore();
+  return (
+    store.performanceSnapshots.find(
+      (s) =>
+        s.ownerId === params.ownerId &&
+        s.platform === params.platform &&
+        s.scope === params.scope &&
+        s.externalId === params.externalId &&
+        s.snapshotDate === params.snapshotDate &&
+        s.dataSource === 'official_api'
+    ) || null
+  );
+}
+
+export function deleteCiPerformanceSnapshot(ownerId: string, snapshotId: string): boolean {
+  const store = loadStore();
+  const prevLen = store.performanceSnapshots.length;
+  store.performanceSnapshots = store.performanceSnapshots.filter(
+    (s) => !(s.id === snapshotId && s.ownerId === ownerId)
+  );
+  if (store.performanceSnapshots.length === prevLen) return false;
+  saveStore(store);
+  return true;
+}
+
+export function listCiPerformanceReports(params: {
+  ownerId: string;
+  projectId?: string;
+  limit?: number;
+}): CiPerformanceInsightReport[] {
+  const store = loadStore();
+  const max = Math.max(1, Math.min(50, params.limit || 20));
+  return store.performanceReports
+    .filter((r) => {
+      if (r.ownerId !== params.ownerId) return false;
+      if (params.projectId && params.projectId !== 'all' && r.projectId !== params.projectId) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, max);
+}
+
+export function saveCiPerformanceReport(
+  report: CiPerformanceInsightReport
+): CiPerformanceInsightReport {
+  const store = loadStore();
+  store.performanceReports.unshift(report);
+  if (store.performanceReports.length > 200) {
+    store.performanceReports = store.performanceReports.slice(0, 200);
+  }
+  saveStore(store);
+  return report;
+}
+
 
 

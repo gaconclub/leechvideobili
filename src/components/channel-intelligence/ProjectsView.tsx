@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  BarChart3,
   Brain,
   Check,
   CheckCircle2,
@@ -13,7 +14,6 @@ import {
   Plus,
   Search,
   Send,
-  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -24,6 +24,7 @@ import type {
   CiContentItem,
   CiMemoryRecord,
   CiMemoryType,
+  CiPerformanceOverviewResponse,
   CiPlatformId,
   CiProject,
   CiProjectDetailTab,
@@ -37,6 +38,7 @@ import {
   ciApiFetch,
   createCiContentItem,
   fetchCiContentItems,
+  fetchCiPerformanceOverview,
   fetchCiProjectDetail,
   fetchCiProjects,
   fetchCiPublishJobs,
@@ -54,6 +56,7 @@ interface ProjectsViewProps {
   onOpenContentLibrary?: (projectId: string, contentId?: string) => void;
   onOpenSocialAccounts?: () => void;
   onOpenPublishingCenter?: () => void;
+  onOpenPerformanceCenter?: (projectId: string) => void;
   onProjectsMutated?: () => void;
 }
 
@@ -87,6 +90,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   onOpenContentLibrary,
   onOpenSocialAccounts,
   onOpenPublishingCenter,
+  onOpenPerformanceCenter,
   onProjectsMutated,
 }) => {
   const [projects, setProjects] = useState<CiProject[]>([]);
@@ -175,6 +179,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   const [projectContentItems, setProjectContentItems] = useState<CiContentItem[]>([]);
   const [projectAccounts, setProjectAccounts] = useState<CiSocialAccount[]>([]);
   const [projectPublishJobs, setProjectPublishJobs] = useState<CiPublishJob[]>([]);
+  const [projectPerf, setProjectPerf] = useState<CiPerformanceOverviewResponse | null>(null);
   const [generatingContentPlan, setGeneratingContentPlan] = useState(false);
   const [savingStudioItem, setSavingStudioItem] = useState(false);
 
@@ -182,16 +187,18 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
     setDetailLoading(true);
     setErrorMsg('');
     try {
-      const [d, contentRes, accountsData, jobsRes] = await Promise.all([
+      const [d, contentRes, accountsData, jobsRes, perfRes] = await Promise.all([
         fetchCiProjectDetail(projectId),
         fetchCiContentItems({ projectId }),
         fetchCiSocialAccounts({ projectId }),
         fetchCiPublishJobs({ projectId }),
+        fetchCiPerformanceOverview({ projectId, periodDays: 30 }),
       ]);
       setDetail(d);
       setProjectContentItems(contentRes.items);
       setProjectAccounts(accountsData);
       setProjectPublishJobs(jobsRes.items);
+      setProjectPerf(perfRes);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể tải chi tiết dự án.');
     } finally {
@@ -205,6 +212,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
     } else {
       setDetail(null);
       setProjectContentItems([]);
+      setProjectPerf(null);
     }
   }, [selectedProjectId, loadDetail]);
 
@@ -1218,16 +1226,142 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
               </div>
             )}
 
-            {/* TAB 7: ANALYTICS (PHASE 5) */}
+            {/* TAB 7: ANALYTICS (PHASE 5 LIVE PROJECT PERFORMANCE LINKED TO CI-10) */}
             {activeTab === 'analytics' && (
-              <div className="glass-card rounded-2xl p-8 border border-slate-200/80 dark:border-white/10 text-center space-y-2">
-                <ShieldCheck className="w-7 h-7 text-blue-600 dark:text-blue-400 mx-auto" />
-                <h3 className="text-sm font-bold text-slate-950 dark:text-white">
-                  Tab &quot;Analytics&quot; đã sẵn sàng dữ liệu dự án
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
-                  Biểu đồ hiệu suất kênh và từng video theo chu kỳ sẽ đồng bộ từ API chính thức ở Giai đoạn 5 (CI-10 Performance Center).
-                </p>
+              <div className="glass-card rounded-2xl p-5 border border-slate-200/80 dark:border-white/10 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-950 dark:text-white flex items-center gap-2">
+                      <BarChart3 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                      <span>Hiệu suất dự án 30 ngày gần nhất</span>
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Tổng hợp số liệu thực từ CI-10 Performance Center (API chính thức &amp; bản ghi thực tế của dự án).
+                    </p>
+                  </div>
+                  {onOpenPerformanceCenter && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenPerformanceCenter(detail.project.id)}
+                      className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 text-xs font-bold cursor-pointer"
+                    >
+                      Mở đầy đủ trong CI-10
+                    </button>
+                  )}
+                </div>
+
+                {!projectPerf || projectPerf.summary.snapshotCount === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 dark:border-white/15 p-8 text-center space-y-2">
+                    <p className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                      Dự án &ldquo;{detail.project.name}&rdquo; chưa có bản ghi hiệu suất thực tế trong 30 ngày qua.
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Mở CI-10 để đồng bộ từ API tài khoản đã kết nối hoặc ghi nhận số liệu thực tế và chạy Performance Analyst AI.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0c1021]/80 grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-white/10">
+                      <div className="p-3.5">
+                        <div className="text-[11px] text-slate-500 font-semibold">Tổng lượt xem</div>
+                        <div className="text-lg font-extrabold font-mono tabular-nums text-slate-950 dark:text-white mt-0.5">
+                          {projectPerf.summary.totalViews.toLocaleString('vi-VN')}
+                        </div>
+                      </div>
+                      <div className="p-3.5">
+                        <div className="text-[11px] text-slate-500 font-semibold">Tỷ lệ tương tác</div>
+                        <div className="text-lg font-extrabold font-mono tabular-nums text-slate-950 dark:text-white mt-0.5">
+                          {projectPerf.summary.engagementRatePct.toFixed(2)}%
+                        </div>
+                      </div>
+                      <div className="p-3.5">
+                        <div className="text-[11px] text-slate-500 font-semibold">Giữ chân TB</div>
+                        <div className="text-lg font-extrabold font-mono tabular-nums text-slate-950 dark:text-white mt-0.5">
+                          {projectPerf.summary.avgRetentionPct !== null
+                            ? `${projectPerf.summary.avgRetentionPct}%`
+                            : '—'}
+                        </div>
+                      </div>
+                      <div className="p-3.5">
+                        <div className="text-[11px] text-slate-500 font-semibold">Doanh thu thực tế</div>
+                        <div className="text-lg font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
+                          ${projectPerf.summary.totalRevenueUsd.toFixed(2)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {projectPerf.timeSeries.length > 0 && (
+                      <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0c1021]/80 p-3.5 space-y-2">
+                        <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                          Biểu đồ lượt xem theo ngày ({projectPerf.timeSeries.length} mốc)
+                        </div>
+                        <div className="flex items-end gap-1.5 h-24 pt-2">
+                          {(() => {
+                            const maxV = Math.max(1, ...projectPerf.timeSeries.map((pt) => pt.views));
+                            return projectPerf.timeSeries.slice(-14).map((pt) => {
+                              const pct = Math.max(6, Math.round((pt.views / maxV) * 100));
+                              return (
+                                <div
+                                  key={pt.date}
+                                  className="flex-1 flex flex-col items-center justify-end gap-1 h-full"
+                                  title={`${pt.date}: ${pt.views.toLocaleString('vi-VN')} lượt xem`}
+                                >
+                                  <div
+                                    className="w-full max-w-[28px] rounded-t bg-blue-600/85"
+                                    style={{ height: `${pct}%` }}
+                                  />
+                                  <span className="text-[9px] font-mono text-slate-400 truncate">
+                                    {pt.date.slice(5)}
+                                  </span>
+                                </div>
+                              );
+                            });
+                          })()}
+                        </div>
+                      </div>
+                    )}
+
+                    {projectPerf.anomalies.length > 0 && (
+                      <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/60 dark:bg-amber-500/10 p-3.5 space-y-1.5">
+                        <div className="text-xs font-bold text-amber-800 dark:text-amber-300">
+                          Cảnh báo &amp; tín hiệu nổi bật ({projectPerf.anomalies.length})
+                        </div>
+                        {projectPerf.anomalies.slice(0, 3).map((a) => (
+                          <p key={a.id} className="text-xs text-slate-700 dark:text-slate-200">
+                            <span className="font-semibold">{a.title}:</span> {a.detail}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="divide-y divide-slate-200 dark:divide-white/10 rounded-xl border border-slate-200 dark:border-white/10 overflow-hidden">
+                      {projectPerf.snapshots.slice(0, 8).map((snap) => (
+                        <div
+                          key={snap.id}
+                          className="p-3 flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-[#0c1021]/70 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold text-slate-900 dark:text-white truncate">
+                              {snap.title}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono">
+                              {snap.snapshotDate} · {snap.platform.toUpperCase()} ·{' '}
+                              {snap.dataSource === 'official_api' ? 'API chính thức' : 'Nhập thực tế'}
+                            </div>
+                          </div>
+                          <div className="font-mono tabular-nums text-right">
+                            <div className="font-bold text-slate-900 dark:text-white">
+                              {snap.views.toLocaleString('vi-VN')} views
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {snap.avgRetentionPct !== null ? `Giữ chân ${snap.avgRetentionPct}%` : 'Chưa đo giữ chân'} · ${snap.actualRevenueUsd.toFixed(2)}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </>

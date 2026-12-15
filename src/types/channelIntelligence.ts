@@ -690,6 +690,129 @@ export interface CiPublishingStats {
   failed: number;
 }
 
+// =========================================================================
+// PHASE 5 TYPES: CI-10 Performance Center & Learning Loop
+// =========================================================================
+
+export type CiMetricRecordScope = 'channel' | 'video';
+
+export interface CiPerformanceSnapshot {
+  id: string;
+  ownerId: string;
+  projectId: string | null;
+  socialAccountId: string | null;
+  publishJobId: string | null;
+  contentItemId: string | null;
+  platform: CiPlatformId;
+  scope: CiMetricRecordScope;
+  externalId: string;
+  title: string;
+  snapshotDate: string; // YYYY-MM-DD
+  views: number;
+  watchTimeHours: number;
+  avgRetentionPct: number | null;
+  ctrPct: number | null;
+  likes: number;
+  comments: number;
+  shares: number;
+  subscriberDelta: number;
+  actualRevenueUsd: number;
+  dataSource: 'official_api' | 'user_input';
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CiPerformanceAnomaly {
+  id: string;
+  severity: 'high' | 'medium' | 'low';
+  metric: string;
+  title: string;
+  detail: string;
+  detectedValue: number;
+  baselineValue: number;
+  changePct: number | null;
+  relatedSnapshotId?: string;
+  platform: CiPlatformId;
+}
+
+export interface CiPerformanceTimeSeriesPoint {
+  date: string; // YYYY-MM-DD
+  views: number;
+  engagementRatePct: number;
+  avgRetentionPct: number | null;
+  revenueUsd: number;
+  snapshotCount: number;
+}
+
+export interface CiPerformancePeriodSummary {
+  periodDays: number;
+  totalViews: number;
+  totalWatchTimeHours: number;
+  avgRetentionPct: number | null;
+  avgCtrPct: number | null;
+  totalLikes: number;
+  totalComments: number;
+  totalShares: number;
+  netSubscribers: number;
+  totalRevenueUsd: number;
+  engagementRatePct: number;
+  snapshotCount: number;
+  officialApiCount: number;
+  userInputCount: number;
+  viewsDeltaPct: number | null;
+  engagementDeltaPct: number | null;
+  revenueDeltaPct: number | null;
+  byPlatform: Record<
+    CiPlatformId,
+    {
+      views: number;
+      engagementRatePct: number;
+      revenueUsd: number;
+      count: number;
+    }
+  >;
+}
+
+export interface CiPerformanceInsightReport {
+  id: string;
+  ownerId: string;
+  projectId: string | null;
+  periodDays: number;
+  executiveSummary: string;
+  keyWins: string[];
+  underperformers: string[];
+  anomalyExplanations: string[];
+  strategyAdjustments: string[];
+  experimentHypotheses: string[];
+  memoryRecordedIds: string[];
+  recommendationIds: string[];
+  trustMeta: CiDataTrustMeta;
+  modelUsed?: string;
+  createdAt: string;
+}
+
+export interface CiPerformanceOverviewResponse {
+  summary: CiPerformancePeriodSummary;
+  timeSeries: CiPerformanceTimeSeriesPoint[];
+  anomalies: CiPerformanceAnomaly[];
+  snapshots: CiPerformanceSnapshot[];
+  reports: CiPerformanceInsightReport[];
+}
+
+export interface CiLivePerformanceSyncResult {
+  syncedCount: number;
+  syncedSnapshots: CiPerformanceSnapshot[];
+  accountResults: {
+    accountId: string;
+    displayName: string;
+    platform: CiPlatformId;
+    ok: boolean;
+    message: string;
+  }[];
+  syncedAt: string;
+}
+
 export interface CiApiResponse<T = unknown> {
   ok: boolean;
   data?: T;

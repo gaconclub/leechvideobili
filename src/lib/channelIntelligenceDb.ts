@@ -28,9 +28,14 @@ import type {
   CiContentSourceModule,
   CiContentWorkflowStatus,
   CiDashboardOverview,
+  CiLivePerformanceSyncResult,
   CiMarketReport,
   CiMemoryRecord,
+  CiMetricRecordScope,
   CiOAuthProviderReadiness,
+  CiPerformanceInsightReport,
+  CiPerformanceOverviewResponse,
+  CiPerformanceSnapshot,
   CiPlatformId,
   CiProject,
   CiProjectTask,
@@ -295,12 +300,19 @@ export async function fetchCiDashboard() {
   return (await ciApiFetch<CiDashboardOverview>('/dashboard')).data!;
 }
 
-export async function fetchCiProjects(params?: { status?: string; platform?: string; q?: string; page?: number }) {
+export async function fetchCiProjects(params?: {
+  status?: string;
+  platform?: string;
+  q?: string;
+  page?: number;
+  pageSize?: number;
+}) {
   const qs = new URLSearchParams();
   if (params?.status) qs.set('status', params.status);
   if (params?.platform) qs.set('platform', params.platform);
   if (params?.q) qs.set('q', params.q);
   if (params?.page) qs.set('page', String(params.page));
+  if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return ciApiFetch<CiProject[]>(`/projects${suffix}`);
 }
@@ -1037,5 +1049,156 @@ export async function cancelCiPublishJobApi(jobId: string): Promise<CiPublishJob
 export async function deleteCiPublishJobApi(jobId: string): Promise<void> {
   await ciApiFetch(`/publishing/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
 }
+
+// =========================================================================
+// PHASE 5: CI-10 Performance Center Firestore Sync & API Helpers
+// =========================================================================
+
+export async function syncCiPerformanceSnapshotToFirestore(
+  snapshot: CiPerformanceSnapshot
+): Promise<void> {
+  const uid = await ensureUserMasterGateDoc();
+  if (!uid || snapshot.ownerId !== uid) return;
+  const docPath = `users/${uid}/ciPerformanceSnapshots/${snapshot.id}`;
+  try {
+    const ref = doc(db, 'users', uid, 'ciPerformanceSnapshots', snapshot.id);
+    const snap = await getDoc(ref);
+    const mutable = {
+      projectId: snapshot.projectId || '',
+      title: snapshot.title.slice(0, 300),
+      snapshotDate: snapshot.snapshotDate,
+      views: Math.max(0, Math.round(Number(snapshot.views) || 0)),
+      watchTimeHours: Math.max(0, Number(snapshot.watchTimeHours) || 0),
+      likes: Math.max(0, Math.round(Number(snapshot.likes) || 0)),
+      comments: Math.max(0, Math.round(Number(snapshot.comments) || 0)),
+      shares: Math.max(0, Math.round(Number(snapshot.shares) || 0)),
+      subscriberDelta: Math.round(Number(snapshot.subscriberDelta) || 0),
+      actualRevenueUsd: Math.max(0, Number(snapshot.actualRevenueUsd) || 0),
+      notes: (snapshot.notes || '').slice(0, 1000),
+      updatedAt: serverTimestamp(),
+    };
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: snapshot.id,
+        ownerId: uid,
+        socialAccountId: snapshot.socialAccountId || '',
+        publishJobId: snapshot.publishJobId || '',
+        platform: snapshot.platform,
+        scope: snapshot.scope,
+        dataSource: snapshot.dataSource,
+        ...mutable,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, mutable);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function syncCiPerformanceReportToFirestore(
+  report: CiPerformanceInsightReport
+): Promise<void> {
+  const uid = await ensureUserMasterGateDoc();
+  if (!uid || report.ownerId !== uid) return;
+  const docPath = `users/${uid}/ciPerformanceReports/${report.id}`;
+  try {
+    const ref = doc(db, 'users', uid, 'ciPerformanceReports', report.id);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: report.id,
+        ownerId: uid,
+        projectId: report.projectId || '',
+        periodDays: Math.max(1, Math.min(365, Math.round(report.periodDays))),
+        executiveSummary: report.executiveSummary.slice(0, 3000),
+        confidenceScore: Math.max(0, Math.min(100, Math.round(report.trustMeta.confidenceScore))),
+        sampleSize: Math.max(1, Math.round(report.trustMeta.sampleSize)),
+        modelUsed: (report.modelUsed || '').slice(0, 80),
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function fetchCiPerformanceOverview(params?: {
+  projectId?: string;
+  platform?: string;
+  periodDays?: number;
+}): Promise<CiPerformanceOverviewResponse> {
+  const qs = new URLSearchParams();
+  if (params?.projectId && params.projectId !== 'all') qs.set('projectId', params.projectId);
+  if (params?.platform && params.platform !== 'all') qs.set('platform', params.platform);
+  if (params?.periodDays) qs.set('periodDays', String(params.periodDays));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return (await ciApiFetch<CiPerformanceOverviewResponse>(`/performance/overview${suffix}`)).data!;
+}
+
+export async function createCiPerformanceSnapshotApi(payload: {
+  projectId?: string | null;
+  socialAccountId?: string | null;
+  publishJobId?: string | null;
+  contentItemId?: string | null;
+  platform: CiPlatformId;
+  scope: CiMetricRecordScope;
+  externalId?: string;
+  title: string;
+  snapshotDate?: string;
+  views?: number;
+  watchTimeHours?: number;
+  avgRetentionPct?: number | null;
+  ctrPct?: number | null;
+  likes?: number;
+  comments?: number;
+  shares?: number;
+  subscriberDelta?: number;
+  actualRevenueUsd?: number;
+  notes?: string;
+}): Promise<CiPerformanceSnapshot> {
+  const res = await ciApiFetch<CiPerformanceSnapshot>('/performance/snapshots', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (res.data) void syncCiPerformanceSnapshotToFirestore(res.data).catch(() => {});
+  return res.data!;
+}
+
+export async function deleteCiPerformanceSnapshotApi(snapshotId: string): Promise<void> {
+  await ciApiFetch(`/performance/snapshots/${encodeURIComponent(snapshotId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function syncCiLivePerformanceApi(payload?: {
+  projectId?: string | null;
+  accountId?: string | null;
+}): Promise<CiLivePerformanceSyncResult> {
+  const res = await ciApiFetch<CiLivePerformanceSyncResult>('/performance/sync', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+  for (const snap of res.data?.syncedSnapshots || []) {
+    void syncCiPerformanceSnapshotToFirestore(snap).catch(() => {});
+  }
+  return res.data!;
+}
+
+export async function runCiPerformanceAiAnalysisApi(payload?: {
+  projectId?: string | null;
+  platform?: string;
+  periodDays?: number;
+  focusQuestion?: string;
+}): Promise<CiPerformanceInsightReport> {
+  const res = await ciApiFetch<CiPerformanceInsightReport>('/performance/analyze', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+  if (res.data) void syncCiPerformanceReportToFirestore(res.data).catch(() => {});
+  return res.data!;
+}
+
 
 

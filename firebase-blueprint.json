@@ -576,6 +576,51 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "ownerId", "projectId", "contentItemId", "socialAccountId", "platform", "visibility", "publishTitle", "status", "confirmedByUser", "scheduledAt", "externalPostId", "externalPostUrl", "lastError", "createdAt", "updatedAt"]
+    },
+    "CiPerformanceSnapshot": {
+      "title": "CiPerformanceSnapshot",
+      "description": "Real channel or video performance metric snapshot in CI-10 sourced strictly from official_api or verified user_input.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "socialAccountId": { "type": "string", "maxLength": 128 },
+        "publishJobId": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["youtube", "tiktok", "facebook"] },
+        "scope": { "type": "string", "enum": ["channel", "video"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "snapshotDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "views": { "type": "number" },
+        "watchTimeHours": { "type": "number" },
+        "likes": { "type": "number" },
+        "comments": { "type": "number" },
+        "shares": { "type": "number" },
+        "subscriberDelta": { "type": "number" },
+        "actualRevenueUsd": { "type": "number" },
+        "dataSource": { "type": "string", "enum": ["official_api", "user_input"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "socialAccountId", "publishJobId", "platform", "scope", "title", "snapshotDate", "views", "watchTimeHours", "likes", "comments", "shares", "subscriberDelta", "actualRevenueUsd", "dataSource", "notes", "createdAt", "updatedAt"]
+    },
+    "CiPerformanceReport": {
+      "title": "CiPerformanceReport",
+      "description": "Immutable Performance Analyst AI learning report with executive summary and confidence score in CI-10.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "periodDays": { "type": "number" },
+        "executiveSummary": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "confidenceScore": { "type": "number" },
+        "sampleSize": { "type": "number" },
+        "modelUsed": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "periodDays", "executiveSummary", "confidenceScore", "sampleSize", "modelUsed", "createdAt"]
     }
   },
   "firestore": {
@@ -650,6 +695,14 @@
     "/users/{userId}/ciPublishJobs/{jobId}": {
       "schema": { "$ref": "#/entities/CiPublishJob" },
       "description": "Owner-private multi-platform publishing jobs with confirmation and audit metadata (CI-09)."
+    },
+    "/users/{userId}/ciPerformanceSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/CiPerformanceSnapshot" },
+      "description": "Owner-private real channel and video performance snapshots (CI-10)."
+    },
+    "/users/{userId}/ciPerformanceReports/{reportId}": {
+      "schema": { "$ref": "#/entities/CiPerformanceReport" },
+      "description": "Owner-private immutable Performance Analyst AI learning reports (CI-10)."
     }
   }
 }
