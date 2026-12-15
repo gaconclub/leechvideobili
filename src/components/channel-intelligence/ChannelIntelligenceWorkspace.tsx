@@ -311,7 +311,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
                   onClick={() => setActiveScreen(screenId)}
                   className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
                     isActive
-                      ? 'bg-violet-600 text-white shadow-sm'
+                      ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/20'
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/8 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >

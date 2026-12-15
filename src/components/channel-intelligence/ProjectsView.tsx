@@ -552,7 +552,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
 
         {detailLoading || !detail ? (
           <div className="glass-card rounded-2xl p-10 text-center">
-            <Loader2 className="w-6 h-6 animate-spin text-orange-500 mx-auto" />
+            <Loader2 className="w-6 h-6 animate-spin text-violet-500 mx-auto" />
           </div>
         ) : (
           <>
@@ -579,7 +579,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       </div>
                       <div className="flex justify-between py-1.5 border-b border-slate-200/70 dark:border-white/10">
                         <span className="text-slate-500">Ngân sách tháng</span>
-                        <span className="font-bold text-orange-600 dark:text-orange-400">
+                        <span className="font-bold text-violet-600 dark:text-violet-400">
                           ${detail.project.monthlyBudgetUsd}
                         </span>
                       </div>
@@ -625,7 +625,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       <button
                         type="submit"
                         disabled={savingTask || !taskTitle.trim()}
-                        className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                        className="px-3 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
                       >
                         Thêm
                       </button>
@@ -665,7 +665,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   <div className="flex items-center justify-between">
                     <div>
                       <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                        <Brain className="w-4 h-4 text-orange-500" />
+                        <Brain className="w-4 h-4 text-violet-500" />
                         <span>Trí nhớ AI 4 tầng của dự án ({detail.memories.length})</span>
                       </h3>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -710,7 +710,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       <button
                         type="submit"
                         disabled={savingMemory || !memTitle.trim() || !memSummary.trim()}
-                        className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
                       >
                         {savingMemory ? 'Đang lưu...' : 'Lưu vào trí nhớ AI'}
                       </button>
@@ -780,7 +780,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                        <Sparkles className="w-4 h-4 text-orange-500" />
+                        <Sparkles className="w-4 h-4 text-violet-500" />
                         <span>Lập đề xuất chiến lược bằng Strategy Planner AI</span>
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -794,13 +794,13 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       value={strategyReq}
                       onChange={(e) => setStrategyReq(e.target.value)}
                       placeholder="Yêu cầu bổ sung (VD: ưu tiên video ngắn 45-60s, không lộ mặt, hướng tới doanh thu affiliate...)"
-                      className="flex-1 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-white/15 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-orange-500"
+                      className="flex-1 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-white/15 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
                     />
                     <button
                       type="button"
                       onClick={handleGenerateStrategy}
                       disabled={generatingStrategy}
-                      className="px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shrink-0"
+                      className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shrink-0"
                     >
                       {generatingStrategy ? (
                         <>
@@ -901,7 +901,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
 
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                           <div className="rounded-xl p-3 bg-slate-50 dark:bg-[#0c1021]/80 border border-slate-200/70 dark:border-white/10">
-                            <div className="font-bold text-orange-600 dark:text-orange-400 mb-1">Lộ trình 30 ngày</div>
+                            <div className="font-bold text-violet-600 dark:text-violet-400 mb-1">Lộ trình 30 ngày</div>
                             <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{st.roadmap30d}</p>
                           </div>
                           <div className="rounded-xl p-3 bg-slate-50 dark:bg-[#0c1021]/80 border border-slate-200/70 dark:border-white/10">
@@ -952,7 +952,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       type="button"
                       disabled={generatingContentPlan}
                       onClick={handleQuickGeneratePlan}
-                      className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                     >
                       {generatingContentPlan ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -999,7 +999,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300">
                               {item.aspectRatio}
                             </span>
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-orange-500/12 text-orange-700 dark:text-orange-300 border border-orange-500/25">
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-violet-500/12 text-violet-700 dark:text-violet-300 border border-violet-500/25">
                               {item.workflowStatus}
                             </span>
                             {item.qaReport && (
@@ -1036,8 +1036,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
             {activeTab === 'production' && (
               <div className="glass-card rounded-2xl p-5 border border-slate-200/80 dark:border-white/10 space-y-4">
                 <div className="flex items-start gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-orange-500/15 border border-orange-500/30 flex items-center justify-center shrink-0">
-                    <Clapperboard className="w-5 h-5 text-orange-500" />
+                  <div className="w-10 h-10 rounded-xl bg-violet-500/15 border border-violet-500/30 flex items-center justify-center shrink-0">
+                    <Clapperboard className="w-5 h-5 text-violet-500" />
                   </div>
                   <div>
                     <h3 className="text-sm font-bold text-slate-950 dark:text-white">
@@ -1074,7 +1074,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     type="button"
                     disabled={!studioIdeaPrompt.trim() || savingStudioItem}
                     onClick={handleTrackAndOpenStudio}
-                    className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     {savingStudioItem ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1307,7 +1307,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                                   title={`${pt.date}: ${pt.views.toLocaleString('vi-VN')} lượt xem`}
                                 >
                                   <div
-                                    className="w-full max-w-[28px] rounded-t bg-blue-600/85"
+                                    className="w-full max-w-[28px] rounded-t bg-gradient-to-t from-violet-600 to-blue-500"
                                     style={{ height: `${pct}%` }}
                                   />
                                   <span className="text-[9px] font-mono text-slate-400 truncate">
@@ -1376,7 +1376,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
       <div className="glass-card rounded-2xl p-4 sm:p-5 border border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-extrabold text-slate-950 dark:text-white flex items-center gap-2">
-            <FolderKanban className="w-4 h-4 text-orange-500" />
+            <FolderKanban className="w-4 h-4 text-violet-500" />
             <span>Quản lý Dự án Xây dựng Kênh (CI-05)</span>
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -1386,7 +1386,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
         <button
           type="button"
           onClick={() => setShowCreateForm((v) => !v)}
-          className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-bold text-xs shadow-sm transition flex items-center gap-1.5 cursor-pointer"
+          className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white font-bold text-xs shadow-sm transition flex items-center gap-1.5 cursor-pointer"
         >
           {showCreateForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
           <span>{showCreateForm ? 'Đóng biểu mẫu' : 'Tạo dự án mới'}</span>
@@ -1397,7 +1397,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
       {showCreateForm && (
         <form
           onSubmit={handleCreateProject}
-          className="glass-card rounded-2xl p-5 border border-orange-500/35 space-y-4"
+          className="glass-card rounded-2xl p-5 border border-violet-500/35 space-y-4"
         >
           <h3 className="text-sm font-bold text-slate-950 dark:text-white">
             Khởi tạo Dự án Kênh mới
@@ -1481,7 +1481,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     onClick={() => toggleNewPlatform(p.id)}
                     className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 ${
                       active
-                        ? 'bg-blue-600 text-white border-blue-500'
+                        ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-indigo-400/40'
                         : 'bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/10'
                     }`}
                   >
@@ -1531,7 +1531,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
             <button
               type="submit"
               disabled={creating || !newName.trim()}
-              className="px-5 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+              className="px-5 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
             >
               {creating ? 'Đang khởi tạo...' : 'Tạo dự án'}
             </button>
@@ -1592,11 +1592,11 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
       {/* Project Cards */}
       {loadingList ? (
         <div className="glass-card rounded-2xl p-10 text-center">
-          <Loader2 className="w-6 h-6 animate-spin text-orange-500 mx-auto" />
+          <Loader2 className="w-6 h-6 animate-spin text-violet-500 mx-auto" />
         </div>
       ) : projects.length === 0 ? (
         <div className="glass-card rounded-2xl p-10 border border-slate-200/80 dark:border-white/10 text-center space-y-2">
-          <FolderKanban className="w-8 h-8 text-orange-500 mx-auto" />
+          <FolderKanban className="w-8 h-8 text-violet-500 mx-auto" />
           <div className="text-sm font-bold text-slate-900 dark:text-white">
             Chưa có dự án kênh nào
           </div>
@@ -1614,7 +1614,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                 setSelectedProjectId(p.id);
                 setActiveTab('overview');
               }}
-              className="glass-card rounded-2xl p-4 border border-slate-200/80 dark:border-white/10 hover:border-orange-500/50 transition text-left cursor-pointer flex flex-col justify-between gap-3"
+              className="glass-card rounded-2xl p-4 border border-slate-200/80 dark:border-white/10 hover:border-violet-500/50 transition text-left cursor-pointer flex flex-col justify-between gap-3"
             >
               <div className="space-y-2">
                 <div className="flex items-start justify-between gap-2">

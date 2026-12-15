@@ -152,11 +152,11 @@ const PerformanceTrendChart: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <div className="flex items-center gap-4">
           <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 font-medium">
-            <span className="w-2.5 h-2.5 rounded-sm bg-blue-600 inline-block" />
+            <span className="w-2.5 h-2.5 rounded-sm bg-indigo-600 inline-block" />
             Lượt xem (cột)
           </span>
           <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 font-medium">
-            <span className="w-3 h-0.5 bg-orange-500 inline-block" />
+            <span className="w-3 h-0.5 bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 inline-block" />
             Tương tác % (đường)
           </span>
         </div>
@@ -164,7 +164,7 @@ const PerformanceTrendChart: React.FC<{
           <div className="font-mono text-[11px] text-slate-800 dark:text-slate-200 tabular-nums">
             <span className="font-bold">{activePoint.p.date}</span> ·{' '}
             <span>{activePoint.p.views.toLocaleString('vi-VN')} views</span> ·{' '}
-            <span className="text-orange-600 dark:text-orange-400">
+            <span className="text-violet-600 dark:text-violet-400">
               {activePoint.p.engagementRatePct}% tương tác
             </span>
             {activePoint.p.avgRetentionPct !== null && (
@@ -216,7 +216,7 @@ const PerformanceTrendChart: React.FC<{
                   x={width - padRight + 6}
                   y={y + 3}
                   textAnchor="start"
-                  className="fill-orange-500/80 text-[9px] font-mono"
+                  className="fill-cyan-500/85 text-[9px] font-mono"
                 >
                   {eLabel}
                 </text>
@@ -246,8 +246,8 @@ const PerformanceTrendChart: React.FC<{
                   rx={3}
                   className={
                     isActive
-                      ? 'fill-blue-500 transition-colors'
-                      : 'fill-blue-600/80 dark:fill-blue-500/75 transition-colors'
+                      ? 'fill-violet-500 transition-colors'
+                      : 'fill-indigo-600/85 dark:fill-indigo-500/80 transition-colors'
                   }
                 />
                 {showDateLabel && (
@@ -281,7 +281,7 @@ const PerformanceTrendChart: React.FC<{
               cx={c.cx}
               cy={c.engY}
               r={hoveredIdx === c.i ? 4.5 : 3}
-              className="fill-orange-500 stroke-white dark:stroke-slate-900"
+              className="fill-cyan-500 stroke-white dark:stroke-slate-900"
               strokeWidth={1.5}
               onMouseEnter={() => setHoveredIdx(c.i)}
               onMouseLeave={() => setHoveredIdx(null)}
@@ -732,7 +732,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
 
       {/* Per-account Live Sync Transparency Panel */}
       {lastSyncResult && lastSyncResult.accountResults.length > 0 && (
-        <div className="rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 p-3.5 space-y-2">
+        <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-3.5 space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-900 dark:text-white">
               Kết quả đồng bộ API thật ({lastSyncResult.syncedCount} bản ghi mới/cập nhật)
@@ -1011,7 +1011,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
             <button
               type="submit"
               disabled={savingSnapshot}
-              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+              className="px-4 py-2 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
             >
               {savingSnapshot ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
               <span>{savingSnapshot ? 'Đang lưu...' : 'Lưu bản ghi thực tế'}</span>
@@ -1021,7 +1021,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
       )}
 
       {/* 5-Column KPI Summary Strip (Single Elevation, Hairline Dividers) */}
-      <div className="rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-white/10">
+      <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-white/10">
         {loading && !summary ? (
           Array.from({ length: 5 }).map((_, idx) => (
             <div key={idx} className="p-4 space-y-2 animate-pulse">
@@ -1096,10 +1096,10 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
 
       {/* Main Analytics Grid: Trend Chart (8) + Platform & Trust Breakdown (4) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-8 rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 p-4 space-y-3">
+        <div className="lg:col-span-8 glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-              <TrendingUp className="w-4 h-4 text-orange-500" />
+              <TrendingUp className="w-4 h-4 text-violet-500" />
               <span>Xu hướng hiệu suất theo thời gian</span>
             </h3>
             <span className="text-[11px] font-mono text-slate-500 tabular-nums">
@@ -1109,7 +1109,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
           <PerformanceTrendChart points={overview?.timeSeries || []} />
         </div>
 
-        <div className="lg:col-span-4 rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 p-4 flex flex-col justify-between gap-4">
+        <div className="lg:col-span-4 glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 flex flex-col justify-between gap-4">
           <div className="space-y-3">
             <h3 className="text-sm font-bold text-slate-950 dark:text-white">
               Phân bổ theo nền tảng
@@ -1141,7 +1141,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
                             ? 'bg-rose-600'
                             : plat === 'tiktok'
                             ? 'bg-slate-900 dark:bg-white'
-                            : 'bg-blue-600'
+                            : 'bg-indigo-600'
                         }`}
                         style={{ width: `${stat.views > 0 ? Math.max(4, pctWidth) : 0}%` }}
                       />
@@ -1174,7 +1174,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
       </div>
 
       {/* Deterministic Anomaly Alerts */}
-      <div className="rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 p-4 space-y-3">
+      <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-500" />
@@ -1224,7 +1224,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
       </div>
 
       {/* High-Density Snapshots Data Table */}
-      <div className="rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 overflow-hidden">
+      <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
         <div className="p-4 border-b border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-bold text-slate-950 dark:text-white">
@@ -1262,7 +1262,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
             <button
               type="button"
               onClick={() => setShowRecordForm(true)}
-              className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+              className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold cursor-pointer"
             >
               Ghi nhận số liệu đầu tiên
             </button>
@@ -1376,11 +1376,11 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
       </div>
 
       {/* Performance Analyst AI — Continuous Learning Loop */}
-      <div className="rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 p-4 space-y-4">
+      <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-              <Brain className="w-4 h-4 text-orange-500" />
+              <Brain className="w-4 h-4 text-violet-500" />
               <span>Performance Analyst AI · Vòng lặp học hỏi &amp; Tối ưu chiến lược</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
@@ -1401,7 +1401,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
             type="button"
             onClick={handleRunPerformanceAi}
             disabled={runningAi || !summary || summary.snapshotCount === 0}
-            className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="px-4 py-2 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             {runningAi ? (
               <>
@@ -1458,7 +1458,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onNavigateScreen('CI-11')}
-                        className="px-2.5 py-1 rounded-md bg-orange-50 dark:bg-orange-500/15 text-orange-700 dark:text-orange-300 font-semibold hover:underline cursor-pointer"
+                        className="px-2.5 py-1 rounded-md bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300 font-semibold hover:underline cursor-pointer"
                       >
                         +{rep.recommendationIds.length} Đề xuất chờ duyệt (CI-11)
                       </button>

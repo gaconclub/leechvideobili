@@ -161,11 +161,11 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Header + Gemini Pool Health */}
-      <div className="glass-card rounded-2xl p-4 sm:p-5 border border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+      <div className="glass-card rounded-2xl p-4 sm:p-5 border border-slate-200/80 dark:border-slate-400/15 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-extrabold text-slate-950 dark:text-white flex items-center gap-2">
-            <Bot className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-            <span>AI Control Center — Gemini Chủ tịch &amp; 8 AI Chuyên môn (CI-11)</span>
+          <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+            <Bot className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+            <span>Điều phối AI — Gemini Chủ tịch &amp; 8 AI Chuyên môn</span>
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             Chạy độc lập từng AI chuyên môn hoặc để Gemini Chủ tịch điều phối; kết quả có độ tin cậy, nguồn dữ liệu và cổng phê duyệt.
@@ -174,7 +174,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           {roster && (
-            <div className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-[#0c1021] border border-slate-200 dark:border-white/15 text-xs flex items-center gap-2">
+            <div className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-400/20 text-xs flex items-center gap-2">
               <span
                 className={`w-2 h-2 rounded-full ${
                   roster.geminiPool.hasAvailableKey ? 'bg-emerald-500' : 'bg-rose-500'
@@ -189,7 +189,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
             <button
               type="button"
               onClick={onOpenGlobalSettings}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-400/20 cursor-pointer"
             >
               Quản lý Gemini Pool
             </button>
@@ -198,7 +198,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
             type="button"
             onClick={loadAll}
             disabled={loading}
-            className="p-2 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 cursor-pointer"
+            className="p-2 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 cursor-pointer"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -212,8 +212,8 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
           onClick={() => setSubTab('orchestrator')}
           className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
             subTab === 'orchestrator'
-              ? 'bg-slate-950 dark:bg-white text-white dark:text-slate-950'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300'
+              ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/20'
+              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-400/15 hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           <Cpu className="w-3.5 h-3.5" />
@@ -224,8 +224,8 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
           onClick={() => setSubTab('recommendations')}
           className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
             subTab === 'recommendations'
-              ? 'bg-orange-500 text-white'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300'
+              ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/20'
+              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-400/15 hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           <Sparkles className="w-3.5 h-3.5" />
@@ -236,8 +236,8 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
           onClick={() => setSubTab('audit')}
           className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
             subTab === 'audit'
-              ? 'bg-blue-600 text-white'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300'
+              ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/20'
+              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-400/15 hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           <History className="w-3.5 h-3.5" />
@@ -311,14 +311,14 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                   value={instruction}
                   onChange={(e) => setInstruction(e.target.value)}
                   placeholder="VD: Đánh giá cơ hội ngách video ngắn về mẹo AI cho dân văn phòng tại Việt Nam trên YouTube Shorts & TikTok, chỉ rõ rủi ro và lộ trình thử nghiệm 14 ngày..."
-                  className="w-full rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-white/15 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
+                  className="w-full rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-400/20 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
                 />
               </div>
 
               <button
                 type="submit"
                 disabled={running || !instruction.trim()}
-                className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-sm shadow-indigo-500/20 flex items-center justify-center gap-2 cursor-pointer"
               >
                 {running ? (
                   <>
@@ -335,7 +335,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
             </form>
 
             {/* 1 Chairman + 8 Specialist Roster */}
-            <div className="glass-card rounded-2xl p-4 border border-slate-200/80 dark:border-white/10 space-y-2.5">
+            <div className="glass-card rounded-2xl p-4 border border-slate-200/80 dark:border-slate-400/15 space-y-2.5">
               <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Đội ngũ AI ({roster?.agents.length || 9})
               </div>
@@ -349,8 +349,8 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                       onClick={() => setSelectedAgent(a.id)}
                       className={`w-full p-2.5 rounded-xl border text-left transition cursor-pointer ${
                         active
-                          ? 'bg-blue-600/12 border-blue-500/50'
-                          : 'bg-slate-50/80 dark:bg-[#0c1021]/80 border-slate-200/70 dark:border-white/10 hover:border-orange-500/40'
+                          ? 'bg-indigo-500/12 border-indigo-500/50'
+                          : 'bg-slate-50/80 dark:bg-slate-900/60 border-slate-200/70 dark:border-slate-400/15 hover:border-indigo-400/40'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -360,7 +360,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                         <span
                           className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
                             a.tier === 'chairman'
-                              ? 'bg-orange-500/20 text-orange-700 dark:text-orange-300 font-bold'
+                              ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300 font-bold'
                               : 'bg-slate-200/80 dark:bg-white/10 text-slate-600 dark:text-slate-300'
                           }`}
                         >
@@ -380,26 +380,26 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
           {/* Right: Executed Tasks & Structured Reports */}
           <div className="xl:col-span-7 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-2">
-                <ClipboardList className="w-4 h-4 text-orange-500" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <ClipboardList className="w-4 h-4 text-indigo-500 dark:text-indigo-400" />
                 <span>Lịch sử &amp; Kết quả tác vụ AI ({tasks.length})</span>
               </h3>
             </div>
 
             {tasks.length === 0 ? (
-              <div className="glass-card rounded-2xl p-10 text-center border border-slate-200/80 dark:border-white/10 text-xs text-slate-500">
+              <div className="glass-card rounded-2xl p-10 text-center border border-slate-200/80 dark:border-slate-400/15 text-xs text-slate-500 dark:text-slate-400">
                 Chưa có tác vụ AI nào. Chọn Gemini Chủ tịch hoặc 1 trong 8 AI chuyên môn ở cột trái để chạy tác vụ đầu tiên.
               </div>
             ) : (
               tasks.map((task) => (
                 <div
                   key={task.id}
-                  className="glass-card rounded-2xl p-4 border border-slate-200/80 dark:border-white/10 space-y-3"
+                  className="glass-card rounded-2xl p-4 border border-slate-200/80 dark:border-slate-400/15 space-y-3"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-900 dark:bg-white text-white dark:text-slate-900">
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-gradient-to-r from-violet-600 to-indigo-600 text-white">
                           {task.agent}
                         </span>
                         <span
@@ -410,7 +410,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                               ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                               : task.status === 'CANCELLED'
                               ? 'bg-slate-200 dark:bg-white/10 text-slate-500'
-                              : 'bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                              : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
                           }`}
                         >
                           {task.status}
@@ -419,7 +419,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                           <span className="text-[10px] font-mono text-slate-500">{task.modelUsed}</span>
                         )}
                         {task.trustMeta && (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-orange-500/15 text-orange-700 dark:text-orange-300">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-violet-500/15 text-violet-700 dark:text-violet-300">
                             Tin cậy {task.trustMeta.confidenceScore}% · {task.trustMeta.dataSource}
                           </span>
                         )}
@@ -434,7 +434,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                         <button
                           type="button"
                           onClick={() => handleCancelTask(task.id)}
-                          className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-600 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <StopCircle className="w-3.5 h-3.5" />
                           Hủy
@@ -445,7 +445,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                           type="button"
                           disabled={retryingId === task.id}
                           onClick={() => handleRetryTask(task.id)}
-                          className="px-2.5 py-1 rounded-lg bg-blue-600/15 text-blue-700 dark:text-blue-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          className="px-2.5 py-1 rounded-lg bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <RotateCcw className="w-3 h-3" />
                           {retryingId === task.id ? 'Đang chạy...' : 'Chạy lại'}
@@ -495,7 +495,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                       {task.nextActions.map((act, i) => (
                         <span
                           key={i}
-                          className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                          className="px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
                         >
                           {act}
                         </span>
@@ -513,19 +513,19 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
       {subTab === 'recommendations' && (
         <div className="space-y-3">
           {recommendations.length === 0 ? (
-            <div className="glass-card rounded-2xl p-10 text-center border border-slate-200/80 dark:border-white/10 text-xs text-slate-500">
+            <div className="glass-card rounded-2xl p-10 text-center border border-slate-200/80 dark:border-slate-400/15 text-xs text-slate-500">
               Chưa có đề xuất chiến lược nào từ AI. Khi bạn chạy tác vụ điều phối, các đề xuất mới sẽ xuất hiện tại đây để bạn phê duyệt.
             </div>
           ) : (
             recommendations.map((rec) => (
               <div
                 key={rec.id}
-                className="glass-card rounded-2xl p-4 sm:p-5 border border-slate-200/80 dark:border-white/10 space-y-3"
+                className="glass-card rounded-2xl p-4 sm:p-5 border border-slate-200/80 dark:border-slate-400/15 space-y-3"
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
                         {rec.agent}
                       </span>
                       <span
@@ -534,13 +534,13 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                             : rec.approvalStatus === 'rejected'
                             ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                            : 'bg-orange-500/15 text-orange-700 dark:text-orange-300'
+                            : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
                         }`}
                       >
                         {rec.approvalStatus}
                       </span>
                     </div>
-                    <h4 className="text-sm font-extrabold text-slate-950 dark:text-white mt-1.5">
+                    <h4 className="text-sm font-extrabold text-slate-900 dark:text-white mt-1.5">
                       {rec.title}
                     </h4>
                   </div>
@@ -550,7 +550,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDecideRecommendation(rec.id, 'approved')}
-                        className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
                       >
                         <Check className="w-3.5 h-3.5" />
                         Phê duyệt
@@ -597,8 +597,8 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
 
       {/* SUBTAB 3: AUDIT LOGS */}
       {subTab === 'audit' && (
-        <div className="glass-card rounded-2xl p-4 sm:p-5 border border-slate-200/80 dark:border-white/10 space-y-2.5">
-          <h3 className="text-sm font-bold text-slate-950 dark:text-white">
+        <div className="glass-card rounded-2xl p-4 sm:p-5 border border-slate-200/80 dark:border-slate-400/15 space-y-2.5">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
             Nhật ký kiểm toán &amp; phê duyệt (Append-Only)
           </h3>
           {auditLogs.length === 0 ? (
@@ -608,10 +608,10 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
               {auditLogs.map((log) => (
                 <div
                   key={log.id}
-                  className="p-3 rounded-xl bg-slate-50 dark:bg-[#0c1021]/85 border border-slate-200/70 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-400/15 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <div className="flex items-center gap-2 min-w-0">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <CheckCircle2 className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />
                     <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 dark:bg-white/10">
                       {log.action}
                     </span>

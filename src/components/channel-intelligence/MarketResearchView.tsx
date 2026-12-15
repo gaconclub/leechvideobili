@@ -223,7 +223,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
       {/* Research Input Bar */}
       <form
         onSubmit={handleRunResearch}
-        className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4"
+        className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 sm:p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -244,7 +244,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                   onClick={() => togglePlatform(p)}
                   className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                     active
-                      ? 'bg-slate-900 dark:bg-orange-500 text-white'
+                      ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white'
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
@@ -265,7 +265,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
               placeholder="Ví dụ: AI automation tools, kể chuyện lịch sử..."
-              className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
             />
           </div>
 
@@ -278,7 +278,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
               value={niche}
               onChange={(e) => setNiche(e.target.value)}
               placeholder="Faceless Shorts, Review..."
-              className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
             />
           </div>
 
@@ -322,7 +322,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
             <button
               type="submit"
               disabled={running}
-              className="w-full py-2 px-4 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+              className="w-full py-2 px-4 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-60 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
             >
               {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
               <span>{running ? 'Đang phân tích...' : 'Phân tích thị trường'}</span>
@@ -352,7 +352,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
       {/* Main Split Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Saved Reports List */}
-        <div className="lg:col-span-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="lg:col-span-4 glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
               Báo cáo đã lưu ({reports.length})
@@ -378,7 +378,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                     onClick={() => setSelectedId(rep.id)}
                     className={`p-3.5 cursor-pointer transition-colors ${
                       active
-                        ? 'bg-orange-50/70 dark:bg-orange-500/10'
+                        ? 'bg-violet-50/70 dark:bg-violet-500/10'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                     }`}
                   >
@@ -419,11 +419,11 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
         {/* Report Detail Panel */}
         <div className="lg:col-span-8 space-y-4">
           {!selectedReport ? (
-            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+            <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-10 text-center text-sm text-slate-500 dark:text-slate-400">
               Chọn một báo cáo bên trái hoặc khởi chạy phân tích thị trường mới.
             </div>
           ) : (
-            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-6">
+            <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-5 space-y-6">
               {/* Header + Provenance */}
               <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
                 <div className="space-y-1">
@@ -469,7 +469,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                       type="button"
                       onClick={handlePushToMemory}
                       disabled={pushingMemory}
-                      className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                      className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                     >
                       <Brain className="w-3.5 h-3.5" />
                       <span>{pushingMemory ? 'Đang ghi...' : 'Lưu vào Trí nhớ AI'}</span>
@@ -512,7 +512,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                      <DollarSign className="w-4 h-4 text-orange-500" />
+                      <DollarSign className="w-4 h-4 text-violet-500" />
                       <span>Mô phỏng doanh thu 3 kịch bản (Ước tính RPM)</span>
                     </h4>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -558,14 +558,14 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="p-3.5 rounded-lg bg-orange-50/70 dark:bg-orange-500/10 border border-orange-200 dark:border-orange-500/30">
-                      <div className="text-xs text-orange-800 dark:text-orange-300 font-medium">
+                    <div className="p-3.5 rounded-lg bg-violet-50/70 dark:bg-violet-500/10 border border-violet-200 dark:border-violet-500/30">
+                      <div className="text-xs text-violet-800 dark:text-violet-300 font-medium">
                         Kịch bản Cơ sở (Base)
                       </div>
                       <div className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
                         ${liveCalc.base.toLocaleString()}
                       </div>
-                      <div className="text-[11px] font-mono tabular-nums text-orange-700 dark:text-orange-300 mt-0.5">
+                      <div className="text-[11px] font-mono tabular-nums text-violet-700 dark:text-violet-300 mt-0.5">
                         RPM ${selectedReport.revenueEstimate.rpmBaseUsd}
                       </div>
                     </div>
@@ -700,7 +700,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                                   type="button"
                                   disabled={savingVideoUrl === v.url}
                                   onClick={() => void handleSaveSignalVideo(v)}
-                                  className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-orange-500 hover:text-white text-slate-700 dark:text-slate-200 font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                  className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:text-white text-slate-700 dark:text-slate-200 font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
                                 >
                                   <BookmarkPlus className="w-3.5 h-3.5" />
                                   <span>{savingVideoUrl === v.url ? 'Đang lưu...' : 'Lưu mẫu'}</span>

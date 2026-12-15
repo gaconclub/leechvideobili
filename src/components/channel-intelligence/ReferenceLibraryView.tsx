@@ -209,7 +209,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Top Toolbar */}
-      <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+      <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
@@ -226,7 +226,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
               onClick={() => setSubTab('channels')}
               className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 subTab === 'channels'
-                  ? 'bg-slate-900 dark:bg-orange-500 text-white'
+                  ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white'
                   : 'text-slate-600 dark:text-slate-300'
               }`}
             >
@@ -238,7 +238,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
               onClick={() => setSubTab('videos')}
               className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 subTab === 'videos'
-                  ? 'bg-slate-900 dark:bg-orange-500 text-white'
+                  ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white'
                   : 'text-slate-600 dark:text-slate-300'
               }`}
             >
@@ -293,7 +293,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
             <button
               type="submit"
               disabled={addingVideo}
-              className="px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               {addingVideo ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
               <span>Lưu video</span>
@@ -315,7 +315,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
 
       {/* TAB 1: Saved Reference Channels */}
       {subTab === 'channels' && (
-        <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
           {loading ? (
             <div className="p-8 text-center text-xs text-slate-500">Đang tải kênh tham khảo...</div>
           ) : filteredChannels.length === 0 ? (
@@ -349,7 +349,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                       <td className="py-3 px-2 uppercase text-slate-600 dark:text-slate-300">
                         {ch.platform}
                       </td>
-                      <td className="py-3 px-2 text-right font-mono tabular-nums font-bold text-orange-600 dark:text-orange-400">
+                      <td className="py-3 px-2 text-right font-mono tabular-nums font-bold text-violet-600 dark:text-violet-400">
                         {ch.scoreBreakdown.overallScore}/100
                       </td>
                       <td className="py-3 px-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
@@ -360,7 +360,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onOpenChannelInAnalyzer(ch.id)}
-                            className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-semibold cursor-pointer"
+                            className="px-2.5 py-1 rounded-md bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white font-semibold cursor-pointer"
                           >
                             Xem 8 tab (CI-03)
                           </button>
@@ -395,7 +395,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
       {/* TAB 2: Saved Reference Videos + Content Analyst AI Hook Breakdown */}
       {subTab === 'videos' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <div className="lg:col-span-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="lg:col-span-5 glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-sm font-bold text-slate-900 dark:text-white">
               Video tham khảo ({filteredVideos.length})
             </div>
@@ -416,7 +416,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                       onClick={() => setSelectedVideoId(v.id)}
                       className={`p-3.5 cursor-pointer transition-colors ${
                         active
-                          ? 'bg-orange-50/70 dark:bg-orange-500/10'
+                          ? 'bg-violet-50/70 dark:bg-violet-500/10'
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                       }`}
                     >
@@ -464,11 +464,11 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
 
           <div className="lg:col-span-7">
             {!selectedVideo ? (
-              <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-10 text-center text-xs text-slate-500">
+              <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-10 text-center text-xs text-slate-500">
                 Chọn một video tham khảo bên trái để xem chi tiết hoặc chạy phân tích Hook bằng Content Analyst AI.
               </div>
             ) : (
-              <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-5">
+              <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-5 space-y-5">
                 <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
                   <div className="space-y-1 min-w-0 flex-1">
                     <h3 className="text-base font-bold text-slate-900 dark:text-white">
@@ -497,7 +497,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                     type="button"
                     disabled={analyzingHookId === selectedVideo.id}
                     onClick={() => void handleAnalyzeHook(selectedVideo)}
-                    className="px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    className="px-3.5 py-2 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                   >
                     {analyzingHookId === selectedVideo.id ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -580,7 +580,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                                   selectedVideo.channelName
                                 )
                               }
-                              className="px-2.5 py-1 rounded-md bg-slate-900 dark:bg-blue-600 hover:bg-orange-500 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                              className="px-2.5 py-1 rounded-md bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               <Clapperboard className="w-3 h-3" />
                               <span>Studio</span>
@@ -606,7 +606,7 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void handlePushVideoToMemory(selectedVideo.id)}
-                          className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                         >
                           <Brain className="w-3.5 h-3.5" />
                           <span>Lưu vào Trí nhớ Dự án</span>
