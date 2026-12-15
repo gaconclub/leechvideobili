@@ -346,7 +346,7 @@ export const ChairmanCommandPanel: React.FC<ChairmanCommandPanelProps> = ({
           <button
             type="submit"
             disabled={busyAction === 'chairman_analyze'}
-            className="h-10 px-4 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            className="h-10 px-4 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 text-white shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             {busyAction === 'chairman_analyze' ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />

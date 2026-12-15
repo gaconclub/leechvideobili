@@ -541,7 +541,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
               onClick={() => setActiveTab(t.id)}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
                 activeTab === t.id
-                  ? 'bg-slate-950 dark:bg-white text-white dark:text-slate-950 shadow-sm'
+                  ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/25'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-white/10'
               }`}
             >
@@ -831,7 +831,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                         <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-200/70 dark:border-white/10">
                           <div>
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-slate-900 dark:bg-white text-white dark:text-slate-900">
+                              <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-indigo-500/15 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-200 border border-indigo-400/35">
                                 v{st.version}
                               </span>
                               <h4 className="text-sm font-extrabold text-slate-950 dark:text-white">
@@ -967,7 +967,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onOpenContentLibrary(detail.project.id)}
-                        className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 text-xs font-bold cursor-pointer"
+                        className="px-3.5 py-2 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold transition cursor-pointer"
                       >
                         Mở đầy đủ trong CI-07
                       </button>
@@ -1103,7 +1103,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     <button
                       type="button"
                       onClick={onOpenSocialAccounts}
-                      className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 text-xs font-bold cursor-pointer"
+                      className="px-3.5 py-2 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold transition cursor-pointer"
                     >
                       Quản lý kết nối OAuth (CI-08)
                     </button>
@@ -1169,7 +1169,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     <button
                       type="button"
                       onClick={onOpenPublishingCenter}
-                      className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 text-xs font-bold cursor-pointer"
+                      className="px-3.5 py-2 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold transition cursor-pointer"
                     >
                       Mở Trung tâm Đăng tải (CI-09)
                     </button>
@@ -1243,7 +1243,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onOpenPerformanceCenter(detail.project.id)}
-                      className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 text-xs font-bold cursor-pointer"
+                      className="px-3.5 py-2 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold transition cursor-pointer"
                     >
                       Mở đầy đủ trong CI-10
                     </button>

@@ -7,6 +7,7 @@ import type {
   CiChannelComparisonResult,
   CiChannelDeepAnalysis,
   CiChannelObservedMetrics,
+  CiMarketPlatformId,
   CiMarketReport,
   CiPlatformId,
   CiReferenceChannel,
@@ -43,7 +44,7 @@ import {
 // Security: Strict URL Allowlist & Safe Subprocess Runner (Zero Shell Exec)
 // =========================================================================
 
-const ALLOWED_SOCIAL_DOMAINS: { suffix: string; platform: CiPlatformId | 'bilibili' }[] = [
+const ALLOWED_SOCIAL_DOMAINS: { suffix: string; platform: CiMarketPlatformId }[] = [
   { suffix: 'youtube.com', platform: 'youtube' },
   { suffix: 'youtu.be', platform: 'youtube' },
   { suffix: 'tiktok.com', platform: 'tiktok' },
@@ -51,6 +52,8 @@ const ALLOWED_SOCIAL_DOMAINS: { suffix: string; platform: CiPlatformId | 'bilibi
   { suffix: 'fb.watch', platform: 'facebook' },
   { suffix: 'bilibili.com', platform: 'bilibili' },
   { suffix: 'b23.tv', platform: 'bilibili' },
+  { suffix: 'douyin.com', platform: 'douyin' },
+  { suffix: 'iesdouyin.com', platform: 'douyin' },
 ];
 
 function isPrivateOrLoopbackHost(hostname: string): boolean {
@@ -80,7 +83,7 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
 
 export function validateSafeSocialUrl(rawInput: string): {
   safeUrl: string;
-  platform: CiPlatformId | 'bilibili';
+  platform: CiMarketPlatformId;
 } {
   const trimmed = String(rawInput || '').trim();
   if (!trimmed || trimmed.length > 500) {
@@ -91,7 +94,7 @@ export function validateSafeSocialUrl(rawInput: string): {
   try {
     parsed = new URL(withScheme);
   } catch {
-    throw new Error('Định dạng URL không hợp lệ. Vui lòng dán liên kết YouTube, TikTok, Facebook hoặc Bilibili.');
+    throw new Error('Định dạng URL không hợp lệ. Vui lòng dán liên kết YouTube, TikTok, Facebook, BiliBili hoặc Douyin.');
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('Chỉ chấp nhận giao thức HTTP/HTTPS.');
@@ -105,7 +108,7 @@ export function validateSafeSocialUrl(rawInput: string): {
   );
   if (!matched) {
     throw new Error(
-      'Nền tảng chưa nằm trong danh sách hỗ trợ phân tích công khai (YouTube, TikTok, Facebook, Bilibili).'
+      'Nền tảng chưa nằm trong danh sách hỗ trợ phân tích công khai (YouTube, TikTok, Facebook, BiliBili, Douyin).'
     );
   }
   return {
@@ -199,7 +202,7 @@ async function runSafeYtDlpJson(
 
 function extractVideosFromYtDlpPayload(
   rawJson: any,
-  platform: CiPlatformId | 'bilibili',
+  platform: CiMarketPlatformId,
   channelName: string,
   safeUrl: string,
   maxVideos: number
@@ -384,46 +387,117 @@ function computeObservedMetrics(
   };
 }
 
+const MARKET_PLATFORM_LABELS: Record<CiMarketPlatformId, string> = {
+  youtube: 'YouTube',
+  tiktok: 'TikTok',
+  facebook: 'Facebook',
+  bilibili: 'BiliBili',
+  douyin: 'Douyin',
+};
+
+const VALID_MARKET_PLATFORMS: CiMarketPlatformId[] = [
+  'youtube',
+  'tiktok',
+  'facebook',
+  'bilibili',
+  'douyin',
+];
+
 async function gatherLiveMarketSignalVideos(
   keyword: string,
-  platforms: CiPlatformId[]
+  platforms: CiMarketPlatformId[],
+  market?: string
 ): Promise<CiSignalVideo[]> {
   const validPlatforms = platforms.filter((p) =>
-    ['youtube', 'tiktok', 'facebook'].includes(p)
-  ) as CiPlatformId[];
+    VALID_MARKET_PLATFORMS.includes(p)
+  ) as CiMarketPlatformId[];
   if (validPlatforms.length === 0) return [];
-  const searchPlatform: 'all' | 'youtube' | 'tiktok' =
-    validPlatforms.length === 1 && (validPlatforms[0] === 'youtube' || validPlatforms[0] === 'tiktok')
-      ? validPlatforms[0]
-      : 'all';
+
+  const region = /trung quốc|china|cn/i.test(String(market || '')) ? 'CN' : 'GLOBAL';
+  const searchableDirect = new Set(['youtube', 'tiktok', 'bilibili', 'douyin']);
+
+  const mapItemToSignal = (item: any): CiSignalVideo => ({
+    id: item.id,
+    platform: (VALID_MARKET_PLATFORMS.includes(item.platform as CiMarketPlatformId)
+      ? item.platform
+      : 'youtube') as CiMarketPlatformId,
+    title: item.title,
+    author: item.author || 'Unknown',
+    url: item.sourceUrl,
+    thumbnailUrl: item.pic || undefined,
+    views: typeof item.views === 'number' ? item.views : undefined,
+    durationSec: typeof item.duration === 'number' ? item.duration : undefined,
+    publishedAt: item.pubdate ? new Date(item.pubdate * 1000).toISOString() : undefined,
+  });
+
   try {
-    const res = await searchVideosAcrossPlatforms({
-      q: keyword,
-      platform: searchPlatform,
-      duration: 'all',
-      orientation: 'all',
-      sort: 'views',
-      region: 'GLOBAL',
-      page: 1,
-    });
-    const matched = (res.videos || []).filter(
-      (item) =>
-        validPlatforms.includes(item.platform as CiPlatformId) ||
-        (searchPlatform === 'all' && ['youtube', 'tiktok', 'facebook', 'bilibili'].includes(item.platform))
-    );
-    return matched.slice(0, 16).map((item) => ({
-      id: item.id,
-      platform: (['youtube', 'tiktok', 'facebook', 'bilibili'].includes(item.platform)
-        ? item.platform
-        : 'youtube') as CiPlatformId | 'bilibili',
-      title: item.title,
-      author: item.author || 'Unknown',
-      url: item.sourceUrl,
-      thumbnailUrl: item.pic || undefined,
-      views: typeof item.views === 'number' ? item.views : undefined,
-      durationSec: typeof item.duration === 'number' ? item.duration : undefined,
-      publishedAt: item.pubdate ? new Date(item.pubdate * 1000).toISOString() : undefined,
-    }));
+    const collected: CiSignalVideo[] = [];
+    const seenUrls = new Set<string>();
+    const pushUnique = (items: any[]) => {
+      for (const item of items) {
+        if (!item?.sourceUrl) continue;
+        const key = String(item.sourceUrl).trim().toLowerCase();
+        if (seenUrls.has(key)) continue;
+        seenUrls.add(key);
+        collected.push(mapItemToSignal(item));
+      }
+    };
+
+    if (validPlatforms.length === 1 && searchableDirect.has(validPlatforms[0])) {
+      const res = await searchVideosAcrossPlatforms({
+        q: keyword,
+        platform: validPlatforms[0] as 'youtube' | 'tiktok' | 'bilibili' | 'douyin',
+        duration: 'all',
+        orientation: 'all',
+        sort: 'views',
+        region,
+        page: 1,
+      });
+      pushUnique(res.videos || []);
+    } else {
+      const res = await searchVideosAcrossPlatforms({
+        q: keyword,
+        platform: 'all',
+        duration: 'all',
+        orientation: 'all',
+        sort: 'views',
+        region,
+        page: 1,
+      });
+      const matched = (res.videos || []).filter((item) =>
+        validPlatforms.includes(item.platform as CiMarketPlatformId)
+      );
+      pushUnique(matched);
+
+      // Ensure targeted CN platforms (bilibili / douyin) still return live signals if 'all' prioritized others
+      const missingDirect = validPlatforms.filter(
+        (p) =>
+          (p === 'bilibili' || p === 'douyin') &&
+          !collected.some((v) => v.platform === p)
+      );
+      if (missingDirect.length > 0) {
+        const extraResults = await Promise.allSettled(
+          missingDirect.map((p) =>
+            searchVideosAcrossPlatforms({
+              q: keyword,
+              platform: p as 'bilibili' | 'douyin',
+              duration: 'all',
+              orientation: 'all',
+              sort: 'views',
+              region: 'CN',
+              page: 1,
+            })
+          )
+        );
+        for (const r of extraResults) {
+          if (r.status === 'fulfilled') {
+            pushUnique((r.value.videos || []).slice(0, 6));
+          }
+        }
+      }
+    }
+
+    return collected.slice(0, 18);
   } catch (err) {
     console.warn('[CI Research] Live signal search unavailable, continuing with AI synthesis:', err);
     return [];
@@ -440,7 +514,7 @@ export async function runMarketResearch(params: {
   niche?: string;
   market?: string;
   language?: string;
-  platforms?: CiPlatformId[];
+  platforms?: CiMarketPlatformId[];
   projectId?: string | null;
   monthlyTargetViews?: number;
   monthlyProductionBudgetUsd?: number;
@@ -452,12 +526,15 @@ export async function runMarketResearch(params: {
   const niche = String(params.niche || keyword).trim();
   const market = String(params.market || 'Việt Nam').trim();
   const language = String(params.language || 'Tiếng Việt').trim();
-  const platforms: CiPlatformId[] =
-    Array.isArray(params.platforms) && params.platforms.length > 0
-      ? (params.platforms.filter((p) => ['youtube', 'tiktok', 'facebook'].includes(p)) as CiPlatformId[])
-      : ['youtube', 'tiktok'];
+  const filteredPlatforms = Array.isArray(params.platforms)
+    ? (params.platforms.filter((p) =>
+        VALID_MARKET_PLATFORMS.includes(p)
+      ) as CiMarketPlatformId[])
+    : [];
+  const platforms: CiMarketPlatformId[] =
+    filteredPlatforms.length > 0 ? filteredPlatforms : ['youtube', 'tiktok'];
 
-  const signalVideos = await gatherLiveMarketSignalVideos(keyword, platforms);
+  const signalVideos = await gatherLiveMarketSignalVideos(keyword, platforms, market);
 
   const signalBlock =
     signalVideos.length > 0
@@ -465,19 +542,24 @@ export async function runMarketResearch(params: {
           .slice(0, 12)
           .map(
             (v, idx) =>
-              `${idx + 1}. [${v.platform.toUpperCase()}] "${v.title}" — ${v.author} | Views: ${
+              `${idx + 1}. [${(MARKET_PLATFORM_LABELS[v.platform] || v.platform).toUpperCase()}] "${v.title}" — ${v.author} | Views: ${
                 v.views ?? 'N/A'
               } | Duration: ${v.durationSec ?? 'N/A'}s`
           )
           .join('\n')
       : 'Không thu thập được mẫu video trực tiếp từ tìm kiếm; hãy đánh giá thận trọng và gắn rõ nhãn ước tính/giả thuyết.';
 
+  const includesChinaEcosystem =
+    /trung quốc|tiếng trung|china/i.test(`${market} ${language}`) ||
+    platforms.includes('bilibili') ||
+    platforms.includes('douyin');
+
   const prompt = [
     `Hãy lập báo cáo nghiên cứu thị trường nội dung chi tiết bằng tiếng Việt cho:`,
     `- Từ khóa / Chủ đề chính: ${keyword}`,
     `- Ngách: ${niche}`,
     `- Thị trường mục tiêu: ${market} | Ngôn ngữ: ${language}`,
-    `- Nền tảng mục tiêu: ${platforms.join(', ')}`,
+    `- Nền tảng mục tiêu: ${platforms.map((p) => MARKET_PLATFORM_LABELS[p] || p).join(', ')}`,
     `- Mục tiêu lượt xem ước tính/tháng để tính kịch bản RPM: ${params.monthlyTargetViews || 500000}`,
     '',
     `Dữ liệu video tín hiệu thực tế vừa thu thập (${signalVideos.length} video):`,
@@ -486,6 +568,11 @@ export async function runMarketResearch(params: {
     'Yêu cầu bắt buộc:',
     '- Phân biệt rõ đâu là dữ liệu quan sát từ danh sách video trên, đâu là ước tính RPM theo mặt bằng thị trường.',
     '- Đưa ra 3 mức RPM thực tế (rpmLowUsd, rpmBaseUsd, rpmHighUsd) theo USD/1000 lượt xem đủ điều kiện kiếm tiền phù hợp với thị trường và nền tảng chính (không thổi phồng RPM).',
+    ...(includesChinaEcosystem
+      ? [
+          '- Với hệ sinh thái Trung Quốc / BiliBili / Douyin: phân tích sát đặc thù mô hình kiếm tiền thực tế (ví dụ BiliBili: 创作激励, 花火商单, 充电/带货; Douyin: 中视频计划, 星图商单, 橱窗带货/Livestream), quy đổi ước tính tương đương USD/1000 views và nêu rõ rào cản tài khoản/kiểm duyệt nội địa.',
+        ]
+      : []),
     '- Nêu rõ khoảng trống nội dung (contentGaps), rào cản gia nhập và rủi ro chính sách nền tảng.',
   ].join('\n');
 

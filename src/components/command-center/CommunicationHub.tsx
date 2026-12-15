@@ -1921,7 +1921,7 @@ export const CommunicationHub: React.FC<CommunicationHubProps> = ({
                             type="button"
                             disabled={triggeringSceneKey !== null}
                             onClick={() => void handleTriggerSceneVideoNow(sc.sceneId, 'muse')}
-                            className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[10px] font-semibold disabled:opacity-50"
+                            className="px-2 py-0.5 rounded border border-indigo-400/35 bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 text-[10px] font-semibold transition disabled:opacity-50"
                           >
                             {triggeringSceneKey === `${sc.sceneId}:muse` ? '...' : 'Muse'}
                           </button>

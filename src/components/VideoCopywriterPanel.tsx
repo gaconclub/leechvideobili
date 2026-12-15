@@ -1064,7 +1064,7 @@ export const VideoCopywriterPanel: React.FC<VideoCopywriterPanelProps> = ({
                         onClick={() => setActiveResultPlatform(r.platform)}
                         className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 border cursor-pointer ${
                           isActive
-                            ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-transparent shadow-sm'
+                            ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-transparent shadow-sm shadow-indigo-500/25'
                             : 'bg-slate-100/90 dark:bg-[#0c1021]/85 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-400/20 hover:border-violet-500/40'
                         }`}
                       >

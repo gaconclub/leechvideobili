@@ -22,6 +22,7 @@ import {
 import type {
   CiChannelPerformanceDetailResponse,
   CiChannelVideoPerformance,
+  CiMarketPlatformId,
   CiPlatformId,
   CiReferenceChannel,
   CiScreenId,
@@ -48,7 +49,7 @@ type ChannelChoice = {
   sourceType: 'social_account' | 'reference_channel';
   targetId: string;
   name: string;
-  platform: CiPlatformId | 'bilibili';
+  platform: CiMarketPlatformId;
   handle: string;
   subscribers: number | null;
   badge: string;

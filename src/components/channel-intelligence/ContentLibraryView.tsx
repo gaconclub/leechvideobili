@@ -608,7 +608,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
               type="button"
               onClick={handleSyncStudio}
               disabled={syncingStudio}
-              className="px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-950 hover:opacity-90 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-3 py-1.5 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
             >
               {syncingStudio ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -941,8 +941,8 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                     onClick={() => togglePlatformInList(newPlatforms, setNewPlatforms, p)}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
                       newPlatforms.includes(p)
-                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-900 dark:border-white'
-                        : 'bg-slate-50 dark:bg-slate-900 text-slate-500 border-slate-200 dark:border-white/10'
+                        ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-transparent shadow-sm shadow-indigo-500/20'
+                        : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-indigo-400/40'
                     }`}
                   >
                     {PLATFORM_LABELS[p]}
@@ -1121,7 +1121,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                     type="button"
                     onClick={handleRunQaCheck}
                     disabled={runningQa}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-950 hover:opacity-90 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    className="px-2.5 py-1.5 rounded-lg bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
                   >
                     {runningQa ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1319,8 +1319,8 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                               }
                               className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
                                 editPlatforms.includes(p)
-                                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-900 dark:border-white'
-                                  : 'bg-slate-50 dark:bg-slate-900 text-slate-500 border-slate-200 dark:border-white/10'
+                                  ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-transparent shadow-sm shadow-indigo-500/20'
+                                  : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-indigo-400/40'
                               }`}
                             >
                               {PLATFORM_LABELS[p]}
@@ -1438,8 +1438,8 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                               onClick={() => setMetadataPlatformTab(p)}
                               className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer flex items-center gap-1.5 ${
                                 metadataPlatformTab === p
-                                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-900 dark:border-white'
-                                  : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10'
+                                  ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-transparent shadow-sm shadow-indigo-500/20'
+                                  : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-indigo-400/40'
                               }`}
                             >
                               <span>{PLATFORM_LABELS[p]}</span>

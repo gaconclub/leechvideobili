@@ -620,7 +620,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
                   type="button"
                   onClick={handleSyncLiveApi}
                   disabled={syncingApi}
-                  className="px-3 py-2 rounded-xl bg-slate-900 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-100 text-white dark:text-slate-950 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  className="px-3 py-2 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer disabled:opacity-50"
                 >
                   {syncingApi ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1140,7 +1140,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
                           plat === 'youtube'
                             ? 'bg-rose-600'
                             : plat === 'tiktok'
-                            ? 'bg-slate-900 dark:bg-white'
+                            ? 'bg-gradient-to-r from-violet-500 to-cyan-500'
                             : 'bg-indigo-600'
                         }`}
                         style={{ width: `${stat.views > 0 ? Math.max(4, pctWidth) : 0}%` }}

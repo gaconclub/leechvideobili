@@ -11,8 +11,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  CiMarketPlatformId,
   CiMarketReport,
-  CiPlatformId,
   CiProject,
   CiSignalVideo,
 } from '../../types/channelIntelligence';
@@ -43,6 +43,19 @@ function formatDuration(sec?: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+const MARKET_PLATFORMS: { id: CiMarketPlatformId; label: string }[] = [
+  { id: 'youtube', label: 'YouTube' },
+  { id: 'tiktok', label: 'TikTok' },
+  { id: 'facebook', label: 'Facebook' },
+  { id: 'bilibili', label: 'BiliBili' },
+  { id: 'douyin', label: 'Douyin' },
+];
+
+function formatPlatformLabel(platform: string): string {
+  const found = MARKET_PLATFORMS.find((p) => p.id === platform);
+  return found ? found.label : platform;
+}
+
 export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
   onDataChanged,
   onNavigateReferenceLibrary,
@@ -60,7 +73,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
   const [niche, setNiche] = useState('');
   const [market, setMarket] = useState('Việt Nam');
   const [language, setLanguage] = useState('Tiếng Việt');
-  const [platforms, setPlatforms] = useState<CiPlatformId[]>(['youtube', 'tiktok']);
+  const [platforms, setPlatforms] = useState<CiMarketPlatformId[]>(['youtube', 'tiktok']);
   const [monthlyTargetViews, setMonthlyTargetViews] = useState(500000);
   const [monthlyBudgetUsd, setMonthlyBudgetUsd] = useState(150);
 
@@ -113,7 +126,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
     }
   }, [selectedReport?.id]);
 
-  const togglePlatform = (p: CiPlatformId) => {
+  const togglePlatform = (p: CiMarketPlatformId) => {
     setPlatforms((prev) => {
       if (prev.includes(p)) {
         return prev.length > 1 ? prev.filter((x) => x !== p) : prev;
@@ -234,21 +247,21 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
               Thu thập tín hiệu video thực tế đa nền tảng kết hợp Market Research AI ước tính RPM 3 kịch bản.
             </p>
           </div>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-            {(['youtube', 'tiktok', 'facebook'] as CiPlatformId[]).map((p) => {
-              const active = platforms.includes(p);
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+            {MARKET_PLATFORMS.map((p) => {
+              const active = platforms.includes(p.id);
               return (
                 <button
-                  key={p}
+                  key={p.id}
                   type="button"
-                  onClick={() => togglePlatform(p)}
+                  onClick={() => togglePlatform(p.id)}
                   className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                     active
                       ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white'
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
-                  {p === 'youtube' ? 'YouTube' : p === 'tiktok' ? 'TikTok' : 'Facebook'}
+                  {p.label}
                 </button>
               );
             })}
@@ -296,6 +309,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
               className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
             >
               <option value="Việt Nam|Tiếng Việt">Việt Nam · Tiếng Việt</option>
+              <option value="Trung Quốc|Tiếng Trung">Trung Quốc · Tiếng Trung</option>
               <option value="Hoa Kỳ (US)|Tiếng Anh">Hoa Kỳ (US) · Tiếng Anh</option>
               <option value="Toàn cầu|Tiếng Anh">Toàn cầu · Tiếng Anh</option>
               <option value="Indonesia|Tiếng Indo">Indonesia · Tiếng Indo</option>
@@ -390,7 +404,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                         <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
                           <span>{rep.market}</span>
                           <span>·</span>
-                          <span>{rep.platforms.join(' / ')}</span>
+                          <span>{rep.platforms.map(formatPlatformLabel).join(' / ')}</span>
                           <span>·</span>
                           <span className="font-mono tabular-nums">
                             Base ${rep.revenueEstimate.revenueBaseUsd.toLocaleString()}
@@ -685,8 +699,8 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                                 {v.author}
                               </div>
                             </td>
-                            <td className="py-2.5 px-2 text-slate-600 dark:text-slate-300 capitalize">
-                              {v.platform}
+                            <td className="py-2.5 px-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                              {formatPlatformLabel(v.platform)}
                             </td>
                             <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
                               {formatCompactNumber(v.views)}

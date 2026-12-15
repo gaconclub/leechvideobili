@@ -30,6 +30,7 @@ import type {
   CiContentWorkflowStatus,
   CiDashboardOverview,
   CiLivePerformanceSyncResult,
+  CiMarketPlatformId,
   CiMarketReport,
   CiMemoryRecord,
   CiMetricRecordScope,
@@ -399,7 +400,7 @@ export async function syncCiReferenceChannelToFirestore(channel: CiReferenceChan
       await setDoc(ref, {
         id: channel.id,
         ownerId: uid,
-        platform: channel.platform,
+        platform: channel.platform === 'douyin' ? 'tiktok' : channel.platform,
         channelUrl: channel.channelUrl.slice(0, 500),
         ...mutable,
         createdAt: serverTimestamp(),
@@ -456,7 +457,7 @@ export async function runCiMarketResearch(payload: {
   niche?: string;
   market: string;
   language: string;
-  platforms: CiPlatformId[];
+  platforms: CiMarketPlatformId[];
   projectId?: string | null;
   monthlyTargetViews?: number;
   monthlyProductionBudgetUsd?: number;
@@ -1260,7 +1261,7 @@ export async function saveCiVideoFolderApi(payload: {
   sourceChannelId?: string | null;
   sourceChannelName?: string;
   sourceChannelUrl?: string;
-  platform?: CiPlatformId | 'bilibili' | 'mixed';
+  platform?: CiMarketPlatformId | 'mixed';
   videos: CiSignalVideo[];
 }): Promise<CiVideoFolder> {
   const res = await ciApiFetch<CiVideoFolder>('/video-folders', {

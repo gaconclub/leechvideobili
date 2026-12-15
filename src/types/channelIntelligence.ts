@@ -14,6 +14,8 @@ export type CiScreenId =
 
 export type CiPlatformId = 'youtube' | 'tiktok' | 'facebook';
 
+export type CiMarketPlatformId = CiPlatformId | 'bilibili' | 'douyin';
+
 export type CiProjectStatus = 'planning' | 'active' | 'paused' | 'archived';
 
 export type CiProjectDetailTab =
@@ -89,7 +91,7 @@ export interface CiTopicScoreBreakdown {
 
 export interface CiRevenueEstimate {
   market: string;
-  platform: CiPlatformId;
+  platform: CiMarketPlatformId;
   videoFormat: string;
   monetizationProgram: string;
   isActualOwnerData: boolean;
@@ -315,7 +317,7 @@ export interface CiAgentDefinition {
 
 export interface CiSignalVideo {
   id: string;
-  platform: CiPlatformId | 'bilibili';
+  platform: CiMarketPlatformId;
   title: string;
   author: string;
   url: string;
@@ -332,7 +334,7 @@ export interface CiVideoFolderItem {
   id: string;
   url: string;
   title: string;
-  platform: CiPlatformId | 'bilibili';
+  platform: CiMarketPlatformId;
   author?: string;
   thumbnailUrl?: string;
   views?: number;
@@ -352,7 +354,7 @@ export interface CiVideoFolder {
   sourceChannelId: string | null;
   sourceChannelName: string;
   sourceChannelUrl: string;
-  platform: CiPlatformId | 'bilibili' | 'mixed';
+  platform: CiMarketPlatformId | 'mixed';
   videos: CiVideoFolderItem[];
   createdAt: string;
   updatedAt: string;
@@ -366,7 +368,7 @@ export interface CiMarketReport {
   niche: string;
   market: string;
   language: string;
-  platforms: CiPlatformId[];
+  platforms: CiMarketPlatformId[];
   executiveSummary: string;
   demandAnalysis: string;
   audienceProfile: string;
@@ -417,7 +419,7 @@ export interface CiReferenceChannel {
   id: string;
   ownerId: string;
   projectId?: string | null;
-  platform: CiPlatformId | 'bilibili';
+  platform: CiMarketPlatformId;
   channelUrl: string;
   channelName: string;
   handle: string;
@@ -501,7 +503,7 @@ export interface CiReferenceVideo {
   projectId?: string | null;
   channelId?: string | null;
   channelName: string;
-  platform: CiPlatformId | 'bilibili';
+  platform: CiMarketPlatformId;
   videoUrl: string;
   title: string;
   thumbnailUrl?: string;
@@ -880,7 +882,7 @@ export interface CiChannelVideoPerformance {
 export interface CiChannelPerformanceDetailResponse {
   sourceType: 'social_account' | 'reference_channel';
   targetId: string;
-  platform: CiPlatformId | 'bilibili';
+  platform: CiMarketPlatformId;
   channelName: string;
   handle: string;
   channelUrl: string;

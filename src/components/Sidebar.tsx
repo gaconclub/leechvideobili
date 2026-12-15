@@ -285,19 +285,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onBlur={hideTooltip}
           aria-label={tooltipText}
           aria-current={isActive ? 'page' : undefined}
-          className={`relative w-full flex items-center rounded-xl font-medium transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70 ${
+          className={`relative w-full flex items-center gap-2 rounded-xl font-medium transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70 ${
             collapsed
-              ? 'justify-between px-3 py-2.5 lg:w-11 lg:h-11 lg:mx-auto lg:justify-center lg:px-0 lg:py-0'
-              : 'justify-between px-3 py-2.5'
+              ? 'justify-between px-3 py-2.5 lg:w-11 lg:h-11 lg:mx-auto lg:justify-center lg:px-0 lg:py-0 lg:gap-0'
+              : 'justify-between px-2.5 py-2.5'
           } ${
             isActive
               ? 'bg-gradient-to-r from-violet-600/15 via-indigo-500/12 to-blue-500/12 dark:from-violet-600/35 dark:via-indigo-500/25 dark:to-blue-500/20 text-slate-900 dark:text-white border border-violet-400/45 shadow-sm'
               : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-white/5 border border-transparent'
           }`}
         >
-          <span className={`flex items-center gap-2.5 min-w-0 ${collapsed ? 'lg:gap-0' : ''}`}>
+          <span className={`flex items-center gap-2.5 min-w-0 text-left ${collapsed ? 'lg:gap-0' : ''}`}>
             {item.icon}
-            <span className={`truncate ${collapsed ? 'lg:hidden' : ''}`}>{item.label}</span>
+            <span className={`leading-snug whitespace-normal break-words ${collapsed ? 'lg:hidden' : ''}`}>
+              {item.label}
+            </span>
           </span>
 
           <span className={collapsed ? 'lg:hidden shrink-0' : 'shrink-0'}>{item.badge}</span>
@@ -331,7 +333,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <aside
         onScroll={hideTooltip}
         className={`w-full lg:shrink-0 glass-card border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-slate-400/15 flex flex-col justify-between lg:sticky lg:top-0 lg:h-screen overflow-y-auto overflow-x-hidden z-30 transition-[width,padding] duration-200 ease-out motion-reduce:transition-none ${
-          collapsed ? 'p-4 lg:w-[76px] lg:px-2.5 lg:py-4' : 'p-4 lg:w-[258px]'
+          collapsed ? 'p-4 lg:w-[76px] lg:px-2.5 lg:py-4' : 'p-4 lg:w-[304px] lg:px-3.5'
         }`}
       >
         <div className="space-y-5">

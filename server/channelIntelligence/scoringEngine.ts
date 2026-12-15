@@ -1,6 +1,6 @@
 import type {
   CiChannelScoreBreakdown,
-  CiPlatformId,
+  CiMarketPlatformId,
   CiRevenueEstimate,
   CiTopicScoreBreakdown,
 } from '../../src/types/channelIntelligence';
@@ -109,7 +109,7 @@ export function calculateTopicScoreBreakdown(input: {
  */
 export function calculateRevenueEstimate(input: {
   market: string;
-  platform: CiPlatformId;
+  platform: CiMarketPlatformId;
   videoFormat: string;
   monetizationProgram: string;
   isActualOwnerData?: boolean;

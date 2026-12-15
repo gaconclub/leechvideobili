@@ -3,6 +3,7 @@ import { listStudioLibraryVideos } from '../derivative';
 import type {
   CiAgentId,
   CiApprovalStatus,
+  CiMarketPlatformId,
   CiMemoryType,
   CiOperationMode,
   CiPlatformId,
@@ -488,7 +489,7 @@ export function createChannelIntelligenceRouter(): express.Router {
         niche: typeof body.niche === 'string' ? body.niche : undefined,
         market: typeof body.market === 'string' ? body.market : undefined,
         language: typeof body.language === 'string' ? body.language : undefined,
-        platforms: Array.isArray(body.platforms) ? (body.platforms as CiPlatformId[]) : undefined,
+        platforms: Array.isArray(body.platforms) ? (body.platforms as CiMarketPlatformId[]) : undefined,
         projectId: typeof body.projectId === 'string' && body.projectId ? body.projectId : null,
         monthlyTargetViews: Number(body.monthlyTargetViews) || undefined,
         monthlyProductionBudgetUsd: Number(body.monthlyProductionBudgetUsd) || undefined,
@@ -1432,7 +1433,7 @@ export function createChannelIntelligenceRouter(): express.Router {
       for (const rv of rawVideos.slice(0, 300)) {
         if (!rv || typeof rv !== 'object' || !rv.url) continue;
         let safeUrl = '';
-        let platform: CiPlatformId | 'bilibili' = 'youtube';
+        let platform: CiMarketPlatformId = 'youtube';
         try {
           const checked = validateSafeSocialUrl(String(rv.url));
           safeUrl = checked.safeUrl;
