@@ -76,7 +76,7 @@ export const CiSettingsView: React.FC<CiSettingsViewProps> = ({
         setSettings(res.data);
         void syncCiSettingsToFirestore(res.data).catch(() => {});
       }
-      setSavedNotice('Đã lưu cấu hình AI Channel Intelligence thành công.');
+      setSavedNotice('Đã lưu cấu hình Trung tâm chỉ huy sáng tạo AI thành công.');
       setTimeout(() => setSavedNotice(''), 3000);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể lưu cấu hình.');
@@ -133,7 +133,7 @@ export const CiSettingsView: React.FC<CiSettingsViewProps> = ({
         <div>
           <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
             <Settings className="w-4 h-4 text-indigo-500 dark:text-indigo-400" />
-            <span>Cấu hình AI Channel Intelligence</span>
+            <span>Cấu hình Trung tâm chỉ huy sáng tạo AI</span>
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             Phân tầng model AI tiết kiệm chi phí, bật/tắt lịch vận hành tự động và cổng phê duyệt bảo mật.

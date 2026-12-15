@@ -353,7 +353,7 @@ export function updateCiSettings(
     action: 'SETTINGS_UPDATED',
     targetType: 'settings',
     targetId: 'default',
-    summary: `Cập nhật cấu hình AI Channel Intelligence (model Chủ tịch: ${next.modelRouting.chairmanModel}, hạn mức ngày: ${next.dailyAiTaskLimit}).`,
+    summary: `Cập nhật cấu hình Trung tâm chỉ huy sáng tạo AI (model Chủ tịch: ${next.modelRouting.chairmanModel}, hạn mức ngày: ${next.dailyAiTaskLimit}).`,
   });
   return next;
 }

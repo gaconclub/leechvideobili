@@ -247,7 +247,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
             </div>
             <div className="min-w-0">
               <h1 className="font-display font-bold text-base tracking-tight text-slate-900 dark:text-white truncate">
-                AI Channel Intelligence
+                Trung tâm chỉ huy sáng tạo AI
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                 {activeMeta.shortLabel} · {activeMeta.description}

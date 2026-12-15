@@ -1,6 +1,6 @@
 import type { CiAgentId, CiMemoryRecord, CiProject } from '../../src/types/channelIntelligence';
 
-export const GEMINI_CHAIRMAN_SYSTEM_PROMPT = `Bạn là GEMINI CHAIRMAN – AI điều phối trưởng của hệ thống AI Channel Intelligence thuộc GaConPro V1.0.
+export const GEMINI_CHAIRMAN_SYSTEM_PROMPT = `Bạn là GEMINI CHAIRMAN – AI điều phối trưởng của hệ thống Trung tâm chỉ huy sáng tạo AI thuộc GaConPro V1.0.
 
 NGUYÊN TẮC ĐIỀU HÀNH BẮT BUỘC:
 1. Không bịa đặt dữ liệu, số liệu, kênh tham khảo, lượt xem, doanh thu hoặc thông tin thị trường.

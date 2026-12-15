@@ -186,7 +186,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'channel_intelligence',
-      label: 'AI Channel Intelligence',
+      label: 'Trung tâm chỉ huy sáng tạo AI',
       icon: <Radar className="w-4 h-4 text-violet-600 dark:text-violet-300 shrink-0" />,
       badge: (
         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-violet-500/15 dark:bg-violet-500/20 text-violet-700 dark:text-violet-300 border border-violet-400/30 font-semibold whitespace-nowrap">
