@@ -106,11 +106,12 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
   const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const popupRef = useRef<Window | null>(null);
   const popupPollRef = useRef<number | null>(null);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (preserveMessages = false) => {
     setLoading(true);
-    setErrorMsg('');
+    if (!preserveMessages) setErrorMsg('');
     try {
       const [provData, accData, projRes] = await Promise.all([
         fetchCiOAuthProviders(),
@@ -131,10 +132,11 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
     void loadAll();
   }, [loadAll]);
 
-  // Listen for OAuth callback postMessage strictly from same origin
+  // Listen for OAuth callback postMessage strictly from same origin & active popup
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
+      if (popupRef.current && event.source !== popupRef.current) return;
       const data = event.data;
       if (!data || typeof data !== 'object') return;
       if (data.type === 'CI_OAUTH_SUCCESS') {
@@ -142,18 +144,20 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
           window.clearInterval(popupPollRef.current);
           popupPollRef.current = null;
         }
+        popupRef.current = null;
         setConnectingPlatform(null);
         setErrorMsg('');
         setNoticeMsg(
           `Đã kết nối thành công tài khoản ${String(data.platform || '').toUpperCase()}: ${data.displayName || ''}.`
         );
-        void loadAll();
+        void loadAll(true);
         onDataChanged?.();
       } else if (data.type === 'CI_OAUTH_ERROR') {
         if (popupPollRef.current) {
           window.clearInterval(popupPollRef.current);
           popupPollRef.current = null;
         }
+        popupRef.current = null;
         setConnectingPlatform(null);
         setNoticeMsg('');
         setErrorMsg(data.error || 'Không thể hoàn tất đăng nhập OAuth.');
@@ -185,6 +189,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
         setErrorMsg('Trình duyệt đã chặn cửa sổ popup OAuth. Vui lòng cho phép popup cho trang này.');
         return;
       }
+      popupRef.current = popup;
       if (popupPollRef.current) window.clearInterval(popupPollRef.current);
       popupPollRef.current = window.setInterval(() => {
         if (popup.closed) {
@@ -192,8 +197,9 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
             window.clearInterval(popupPollRef.current);
             popupPollRef.current = null;
           }
+          popupRef.current = null;
           setConnectingPlatform((cur) => (cur === platform ? null : cur));
-          void loadAll();
+          void loadAll(true);
         }
       }, 600);
     } catch (err: any) {
@@ -449,6 +455,21 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
                         )}
                       </button>
                     </div>
+                    {(() => {
+                      try {
+                        const cbOrigin = new URL(prov.callbackUrl).origin;
+                        if (cbOrigin !== window.location.origin) {
+                          return (
+                            <p className="mt-1.5 text-[11px] leading-snug text-amber-700">
+                              Lưu ý: Bạn đang mở app ở <span className="font-mono">{window.location.origin}</span> nhưng Callback URL ở <span className="font-mono">{cbOrigin}</span>. Hãy mở app đúng địa chỉ <span className="font-mono">{cbOrigin}</span> để cookie OAuth khớp nhau.
+                            </p>
+                          );
+                        }
+                      } catch {
+                        // ignore invalid URL
+                      }
+                      return null;
+                    })()}
                   </div>
                 </div>
 

@@ -34,6 +34,7 @@ interface PendingOAuthState {
   ownerId: string;
   projectId: string | null;
   platform: CiPlatformId;
+  callbackUrl: string;
   codeVerifier?: string;
   expiresAt: number;
 }
@@ -69,17 +70,25 @@ export function isValidSocialPlatform(val: string): val is CiPlatformId {
   return val === 'youtube' || val === 'tiktok' || val === 'facebook';
 }
 
-function getAppBaseUrl(): string {
+const LOCAL_LOOPBACK_HOST_RE = /^(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
+
+function getAppBaseUrl(req?: Request): string {
   const raw = String(process.env['APP_URL'] || '').trim();
   if (raw && /^https?:\/\//i.test(raw) && !raw.includes('MY_APP_URL')) {
     return raw.replace(/\/+$/, '');
   }
-  const port = process.env['PORT'] || '3000';
-  return `http://127.0.0.1:${port}`;
+  // Local PC mode (APP_URL unset): match the exact loopback host the user opened
+  // (localhost vs 127.0.0.1) so cookies and popup postMessage share the same origin.
+  const reqHost = req ? String(req.get('host') || '').trim() : '';
+  if (reqHost && LOCAL_LOOPBACK_HOST_RE.test(reqHost)) {
+    return `http://${reqHost.toLowerCase()}`;
+  }
+  const port = process.env['PORT'] || '6868';
+  return `http://localhost:${port}`;
 }
 
-export function getSocialOAuthCallbackUrl(platform: CiPlatformId): string {
-  return `${getAppBaseUrl()}/auth/ci-social/${platform}/callback`;
+export function getSocialOAuthCallbackUrl(platform: CiPlatformId, req?: Request): string {
+  return `${getAppBaseUrl(req)}/auth/ci-social/${platform}/callback`;
 }
 
 function getEncryptionKey(): Buffer {
@@ -214,7 +223,7 @@ const PROVIDER_CONFIGS: Record<CiPlatformId, ProviderConfig> = {
   },
 };
 
-export function getSocialOAuthProvidersReadiness(): CiOAuthProviderReadiness[] {
+export function getSocialOAuthProvidersReadiness(req?: Request): CiOAuthProviderReadiness[] {
   return (['youtube', 'tiktok', 'facebook'] as CiPlatformId[]).map((platform) => {
     const cfg = PROVIDER_CONFIGS[platform];
     const clientId = String(process.env[cfg.clientIdEnv] || '').trim();
@@ -227,7 +236,7 @@ export function getSocialOAuthProvidersReadiness(): CiOAuthProviderReadiness[] {
       displayName: cfg.displayName,
       configured: missingEnvKeys.length === 0,
       missingEnvKeys,
-      callbackUrl: getSocialOAuthCallbackUrl(platform),
+      callbackUrl: getSocialOAuthCallbackUrl(platform, req),
       scopes: cfg.scopes,
       developerConsoleUrl: cfg.developerConsoleUrl,
       setupHint: cfg.setupHint,
@@ -239,6 +248,7 @@ export function buildSocialOAuthAuthorizationUrl(params: {
   ownerId: string;
   platform: CiPlatformId;
   projectId: string | null;
+  req: Request;
   res: Response;
 }): { url: string; callbackUrl: string } {
   const cfg = PROVIDER_CONFIGS[params.platform];
@@ -262,7 +272,8 @@ export function buildSocialOAuthAuthorizationUrl(params: {
   const state = crypto.randomBytes(24).toString('base64url');
   const nonce = crypto.randomBytes(24).toString('base64url');
   const nonceHash = crypto.createHash('sha256').update(nonce).digest('hex');
-  const callbackUrl = getSocialOAuthCallbackUrl(params.platform);
+  const baseUrl = getAppBaseUrl(params.req);
+  const callbackUrl = `${baseUrl}/auth/ci-social/${params.platform}/callback`;
 
   let codeVerifier: string | undefined;
   let codeChallenge: string | undefined;
@@ -277,12 +288,14 @@ export function buildSocialOAuthAuthorizationUrl(params: {
     ownerId: params.ownerId,
     projectId: params.projectId,
     platform: params.platform,
+    callbackUrl,
     codeVerifier,
     expiresAt: Date.now() + STATE_TTL_MS,
   });
 
-  // Bind state to initiating browser session via HttpOnly SameSite=None Secure cookie (iframe-safe)
-  const isHttps = getAppBaseUrl().startsWith('https://');
+  // Bind state to initiating browser session via HttpOnly cookie
+  // (SameSite=None; Secure on HTTPS iframe; SameSite=Lax on local HTTP loopback)
+  const isHttps = baseUrl.startsWith('https://');
   params.res.cookie(STATE_COOKIE_NAME, nonce, {
     httpOnly: true,
     secure: isHttps,
@@ -329,6 +342,15 @@ export function buildSocialOAuthAuthorizationUrl(params: {
   return { url: authUrl, callbackUrl };
 }
 
+function escapeHtmlText(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function renderOAuthCallbackHtml(payload: {
   type: 'CI_OAUTH_SUCCESS' | 'CI_OAUTH_ERROR';
   platform: string;
@@ -336,18 +358,18 @@ function renderOAuthCallbackHtml(payload: {
   displayName?: string;
   error?: string;
 }): string {
-  const safePayload = JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-  const titleText =
-    payload.type === 'CI_OAUTH_SUCCESS'
-      ? 'Kết nối tài khoản thành công'
-      : 'Không thể hoàn tất kết nối OAuth';
-  const safeMessage =
-    payload.type === 'CI_OAUTH_SUCCESS'
-      ? 'Đang đóng cửa sổ và cập nhật danh sách tài khoản...'
-      : String(payload.error || 'Phiên xác thực không hợp lệ hoặc đã hết hạn.')
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;');
+  const isSuccess = payload.type === 'CI_OAUTH_SUCCESS';
+  const safePayload = JSON.stringify(payload)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  const titleText = isSuccess
+    ? 'Kết nối tài khoản thành công'
+    : 'Không thể hoàn tất kết nối OAuth';
+  const safeMessage = isSuccess
+    ? 'Đang đóng cửa sổ và cập nhật danh sách tài khoản...'
+    : escapeHtmlText(String(payload.error || 'Phiên xác thực không hợp lệ hoặc đã hết hạn.'));
 
   return `<!DOCTYPE html>
 <html lang="vi">
@@ -357,9 +379,14 @@ function renderOAuthCallbackHtml(payload: {
   <title>${titleText}</title>
 </head>
 <body style="font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;">
-  <div style="max-width:420px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px 24px;text-align:center;">
-    <h2 style="margin:0 0 8px;font-size:16px;font-weight:600;">${titleText}</h2>
-    <p style="margin:0;font-size:13px;color:#94a3b8;line-height:1.5;">${safeMessage}</p>
+  <div style="max-width:460px;background:#1e293b;border:1px solid ${isSuccess ? '#10b981' : '#f43f5e'};border-radius:12px;padding:22px 24px;text-align:center;">
+    <h2 style="margin:0 0 10px;font-size:16px;font-weight:600;color:${isSuccess ? '#6ee7b7' : '#fda4af'};">${titleText}</h2>
+    <p style="margin:0;font-size:13px;color:#cbd5e1;line-height:1.6;word-break:break-word;">${safeMessage}</p>
+    ${
+      isSuccess
+        ? ''
+        : '<button type="button" onclick="window.close()" style="margin-top:16px;padding:8px 16px;border-radius:8px;border:1px solid #475569;background:#334155;color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;">Đóng cửa sổ này</button>'
+    }
   </div>
   <script>
     (function() {
@@ -369,7 +396,9 @@ function renderOAuthCallbackHtml(payload: {
           window.opener.postMessage(msg, window.location.origin);
         }
       } catch (e) {}
-      setTimeout(function() { window.close(); }, 600);
+      if (msg.type === 'CI_OAUTH_SUCCESS') {
+        setTimeout(function() { window.close(); }, 600);
+      }
     })();
   </script>
 </body>
@@ -412,8 +441,20 @@ async function exchangeOAuthCodeForProfile(params: {
     });
     const tokenJson: any = await tokenRes.json().catch(() => ({}));
     if (!tokenRes.ok || !tokenJson.access_token) {
+      const errCode = String(tokenJson.error || '');
+      const errDesc = String(tokenJson.error_description || '');
+      if (errCode === 'redirect_uri_mismatch') {
+        throw new Error(
+          `Sai Redirect URI trên Google Cloud Console. Hãy thêm chính xác URL sau vào Authorized redirect URIs: ${params.callbackUrl}`
+        );
+      }
+      if (errCode === 'invalid_client' || errCode === 'unauthorized_client') {
+        throw new Error(
+          `YOUTUBE_CLIENT_ID hoặc YOUTUBE_CLIENT_SECRET không hợp lệ (${errDesc || errCode}). Vui lòng kiểm tra lại cấu hình không bị dư khoảng trắng/dấu ngoặc.`
+        );
+      }
       throw new Error(
-        `YouTube OAuth không trả về access token (${tokenJson.error_description || tokenJson.error || tokenRes.status}).`
+        `YouTube OAuth không trả về access token (${errDesc || errCode || tokenRes.status}).`
       );
     }
 
@@ -427,8 +468,22 @@ async function exchangeOAuthCodeForProfile(params: {
     const channelJson: any = await channelRes.json().catch(() => ({}));
     const item = Array.isArray(channelJson?.items) ? channelJson.items[0] : null;
     if (!channelRes.ok || !item) {
+      const apiErrMsg = String(channelJson?.error?.message || '');
+      if (
+        channelRes.status === 403 &&
+        /has not been used in project|is disabled|accessNotConfigured/i.test(apiErrMsg)
+      ) {
+        throw new Error(
+          'Bạn chưa bật "YouTube Data API v3" trong Google Cloud Console. Hãy vào APIs & Services → Library → tìm "YouTube Data API v3" → bấm Enable, chờ 1 phút rồi kết nối lại.'
+        );
+      }
+      if (channelRes.ok && !item) {
+        throw new Error(
+          'Tài khoản Google vừa đăng nhập chưa có kênh YouTube. Hãy mở youtube.com tạo kênh (hoặc chọn đúng tài khoản/Brand Account có kênh) rồi thử kết nối lại.'
+        );
+      }
       throw new Error(
-        `Không thể đọc thông tin kênh YouTube từ tài khoản vừa đăng nhập (${channelJson?.error?.message || 'tài khoản chưa có kênh YouTube'}).`
+        `Không thể đọc thông tin kênh YouTube (${apiErrMsg || `HTTP ${channelRes.status}`}).`
       );
     }
 
@@ -603,7 +658,7 @@ async function exchangeOAuthCodeForProfile(params: {
 
 export async function handleCiSocialOAuthCallback(req: Request, res: Response): Promise<void> {
   const platformParam = String(req.params.platform || '').trim().toLowerCase();
-  const isHttps = getAppBaseUrl().startsWith('https://');
+  const isHttps = getAppBaseUrl(req).startsWith('https://');
   const clearNonceCookie = () => {
     res.clearCookie(STATE_COOKIE_NAME, {
       path: '/auth/ci-social',
@@ -632,8 +687,9 @@ export async function handleCiSocialOAuthCallback(req: Request, res: Response): 
     typeof req.query.error_description === 'string' ? req.query.error_description : '';
   if (oauthError) {
     clearNonceCookie();
+    console.warn('[CI OAuth Callback] Provider returned error:', platformParam, oauthError, oauthErrorDesc);
     res
-      .status(200)
+      .status(400)
       .type('html')
       .send(
         renderOAuthCallbackHtml({
@@ -656,6 +712,7 @@ export async function handleCiSocialOAuthCallback(req: Request, res: Response): 
   clearNonceCookie();
 
   if (!code || !state || !pending || pending.expiresAt <= Date.now() || pending.platform !== platformParam) {
+    console.warn('[CI OAuth Callback] Invalid or expired state:', platformParam, { hasCode: !!code, hasState: !!state, hasPending: !!pending });
     res
       .status(400)
       .type('html')
@@ -673,6 +730,7 @@ export async function handleCiSocialOAuthCallback(req: Request, res: Response): 
     ? crypto.createHash('sha256').update(nonce).digest('hex')
     : '';
   if (!cookieNonceHash || !timingSafeHexEqual(cookieNonceHash, pending.nonceHash)) {
+    console.warn('[CI OAuth Callback] CSRF nonce mismatch:', platformParam, { hasCookie: !!nonce, host: req.get('host') });
     res
       .status(400)
       .type('html')
@@ -680,14 +738,15 @@ export async function handleCiSocialOAuthCallback(req: Request, res: Response): 
         renderOAuthCallbackHtml({
           type: 'CI_OAUTH_ERROR',
           platform: platformParam,
-          error: 'Phiên trình duyệt không khớp với yêu cầu kết nối ban đầu (bảo vệ CSRF).',
+          error:
+            'Phiên trình duyệt không khớp với yêu cầu kết nối ban đầu (cookie xác thực bị chặn hoặc khác tên miền localhost/127.0.0.1). Hãy mở ứng dụng đúng địa chỉ Callback URL và cho phép cookie trên trình duyệt rồi thử lại.',
         })
       );
     return;
   }
 
   try {
-    const callbackUrl = getSocialOAuthCallbackUrl(platformParam);
+    const callbackUrl = pending.callbackUrl || getSocialOAuthCallbackUrl(platformParam, req);
     const exchanged = await exchangeOAuthCodeForProfile({
       platform: platformParam,
       code,
@@ -752,8 +811,9 @@ export async function handleCiSocialOAuthCallback(req: Request, res: Response): 
       );
   } catch (err: any) {
     const msg = String(err?.message || 'Lỗi trao đổi OAuth token với nền tảng.');
+    console.error('[CI OAuth Callback] Exchange error:', platformParam, msg);
     res
-      .status(200)
+      .status(500)
       .type('html')
       .send(
         renderOAuthCallbackHtml({

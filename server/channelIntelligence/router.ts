@@ -1006,8 +1006,8 @@ export function createChannelIntelligenceRouter(): express.Router {
   // PHASE 4 ROUTES: CI-08 Social Accounts & CI-09 Publishing Center
   // =========================================================================
 
-  router.get('/social-accounts/providers', (_req, res) => {
-    return sendOk(res, getSocialOAuthProvidersReadiness());
+  router.get('/social-accounts/providers', (req, res) => {
+    return sendOk(res, getSocialOAuthProvidersReadiness(req));
   });
 
   router.get('/social-accounts', (req, res) => {
@@ -1036,6 +1036,7 @@ export function createChannelIntelligenceRouter(): express.Router {
         ownerId,
         platform,
         projectId,
+        req,
         res,
       });
       return sendOk(res, result);
