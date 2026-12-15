@@ -131,18 +131,20 @@ function resolveYtDlpBinary(): string {
 async function runSafeYtDlpJson(
   safeUrl: string,
   mode: 'channel' | 'video',
-  timeoutMs = 22_000
+  timeoutMs = 28_000,
+  maxVideos = 50
 ): Promise<any | null> {
   const bin = resolveYtDlpBinary();
+  const boundedMax = Math.max(10, Math.min(200, Math.round(Number(maxVideos) || 50)));
   const args =
     mode === 'channel'
-      ? ['--flat-playlist', '--playlist-end', '24', '-J', '--no-warnings', '--', safeUrl]
+      ? ['--flat-playlist', '--playlist-end', String(boundedMax), '-J', '--no-warnings', '--', safeUrl]
       : ['--no-playlist', '-J', '--no-warnings', '--', safeUrl];
 
   return await new Promise((resolve) => {
     let stdout = '';
     let settled = false;
-    const MAX_STDOUT = 4 * 1024 * 1024;
+    const MAX_STDOUT = 16 * 1024 * 1024;
 
     let proc: ReturnType<typeof spawn>;
     try {
@@ -193,6 +195,74 @@ async function runSafeYtDlpJson(
       }
     });
   });
+}
+
+function extractVideosFromYtDlpPayload(
+  rawJson: any,
+  platform: CiPlatformId | 'bilibili',
+  channelName: string,
+  safeUrl: string,
+  maxVideos: number
+): CiSignalVideo[] {
+  const entries: any[] = Array.isArray(rawJson?.entries)
+    ? rawJson.entries
+    : rawJson?.id && rawJson?.title
+    ? [rawJson]
+    : [];
+
+  const seen = new Set<string>();
+  const results: CiSignalVideo[] = [];
+
+  const pushEntry = (item: any) => {
+    if (!item || typeof item !== 'object' || !item.title || results.length >= maxVideos) return;
+    const vUrl =
+      item.webpage_url ||
+      (typeof item.url === 'string' && /^https?:\/\//i.test(item.url) ? item.url : null) ||
+      (platform === 'youtube' && item.id ? `https://www.youtube.com/watch?v=${item.id}` : safeUrl);
+    const dedupeKey = String(vUrl || item.id).trim().toLowerCase();
+    if (!dedupeKey || seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+
+    let thumbUrl: string | undefined;
+    if (Array.isArray(item.thumbnails) && item.thumbnails.length > 0) {
+      thumbUrl = item.thumbnails[item.thumbnails.length - 1]?.url || item.thumbnails[0]?.url;
+    } else if (typeof item.thumbnail === 'string') {
+      thumbUrl = item.thumbnail;
+    }
+
+    results.push({
+      id: String(item.id || generateCiId('vid')),
+      platform,
+      title: String(item.title).trim(),
+      author: String(item.uploader || item.channel || channelName),
+      url: String(vUrl),
+      thumbnailUrl: thumbUrl && /^https?:\/\//i.test(thumbUrl) ? thumbUrl : undefined,
+      views: typeof item.view_count === 'number' ? item.view_count : undefined,
+      likes: typeof item.like_count === 'number' ? item.like_count : undefined,
+      comments: typeof item.comment_count === 'number' ? item.comment_count : undefined,
+      durationSec: typeof item.duration === 'number' ? Math.round(item.duration) : undefined,
+      publishedAt: normalizeUploadDate(item.timestamp || item.upload_date),
+      description:
+        typeof item.description === 'string' && item.description.trim()
+          ? item.description.trim().slice(0, 600)
+          : undefined,
+    });
+  };
+
+  for (const entry of entries) {
+    if (results.length >= maxVideos) break;
+    if (!entry || typeof entry !== 'object') continue;
+    if (Array.isArray(entry.entries)) {
+      for (const sub of entry.entries) {
+        if (results.length >= maxVideos) break;
+        pushEntry(sub);
+      }
+      continue;
+    }
+    pushEntry(entry);
+  }
+
+  return results;
 }
 
 async function fetchYoutubeOembedFallback(safeUrl: string): Promise<{
@@ -554,11 +624,14 @@ export async function analyzeChannelByUrl(params: {
   market?: string;
   projectId?: string | null;
   saveToLibrary?: boolean;
+  maxVideos?: number;
 }): Promise<CiReferenceChannel> {
   const { safeUrl, platform } = validateSafeSocialUrl(params.channelUrl);
+  const maxVideos = Math.max(20, Math.min(200, Math.round(Number(params.maxVideos) || 50)));
 
   // Step 1: Attempt real public ingestion via safe yt-dlp subprocess
-  let rawJson = await runSafeYtDlpJson(safeUrl, 'channel', 22_000);
+  const timeoutMs = maxVideos > 80 ? 45_000 : 28_000;
+  let rawJson = await runSafeYtDlpJson(safeUrl, 'channel', timeoutMs, maxVideos);
   let collectionMode: CiChannelObservedMetrics['dataCollectionMode'] = 'manual_context';
   let channelName = String(params.channelNameHint || '').trim();
   let handle = '';
@@ -583,55 +656,20 @@ export async function analyzeChannelByUrl(params: {
         avatarUrl = thumb;
       }
     }
-    const entries: any[] = Array.isArray(rawJson.entries)
-      ? rawJson.entries
-      : rawJson.id && rawJson.title
-      ? [rawJson]
-      : [];
     if (typeof rawJson.playlist_count === 'number') {
       totalVideoCount = rawJson.playlist_count;
     }
 
-    for (const entry of entries.slice(0, 24)) {
-      if (!entry || typeof entry !== 'object') continue;
-      // Handle nested tabs (e.g. YouTube channel returning Videos / Shorts playlists)
-      if (Array.isArray(entry.entries)) {
-        for (const sub of entry.entries.slice(0, 15)) {
-          if (!sub?.title) continue;
-          const vUrl =
-            sub.webpage_url ||
-            sub.url ||
-            (platform === 'youtube' && sub.id ? `https://www.youtube.com/watch?v=${sub.id}` : safeUrl);
-          sampledVideos.push({
-            id: String(sub.id || generateCiId('vid')),
-            platform,
-            title: String(sub.title),
-            author: channelName,
-            url: String(vUrl),
-            thumbnailUrl: Array.isArray(sub.thumbnails) ? sub.thumbnails[0]?.url : sub.thumbnail,
-            views: typeof sub.view_count === 'number' ? sub.view_count : undefined,
-            durationSec: typeof sub.duration === 'number' ? Math.round(sub.duration) : undefined,
-            publishedAt: normalizeUploadDate(sub.timestamp || sub.upload_date),
-          });
-        }
-        continue;
-      }
-      if (!entry.title) continue;
-      const vUrl =
-        entry.webpage_url ||
-        entry.url ||
-        (platform === 'youtube' && entry.id ? `https://www.youtube.com/watch?v=${entry.id}` : safeUrl);
-      sampledVideos.push({
-        id: String(entry.id || generateCiId('vid')),
-        platform,
-        title: String(entry.title),
-        author: String(entry.uploader || entry.channel || channelName),
-        url: String(vUrl),
-        thumbnailUrl: Array.isArray(entry.thumbnails) ? entry.thumbnails[0]?.url : entry.thumbnail,
-        views: typeof entry.view_count === 'number' ? entry.view_count : undefined,
-        durationSec: typeof entry.duration === 'number' ? Math.round(entry.duration) : undefined,
-        publishedAt: normalizeUploadDate(entry.timestamp || entry.upload_date),
-      });
+    const extracted = extractVideosFromYtDlpPayload(
+      rawJson,
+      platform,
+      channelName,
+      safeUrl,
+      maxVideos
+    );
+    sampledVideos.push(...extracted);
+    if (!totalVideoCount && extracted.length > 0) {
+      totalVideoCount = extracted.length;
     }
   } else if (platform === 'youtube') {
     const oembed = await fetchYoutubeOembedFallback(safeUrl);
@@ -902,6 +940,90 @@ export async function analyzeChannelByUrl(params: {
   });
 
   return channel;
+}
+
+export async function fetchFullChannelVideos(params: {
+  ownerId: string;
+  channelId: string;
+  maxVideos?: number;
+}): Promise<CiReferenceChannel> {
+  const existing = getCiReferenceChannelById(params.ownerId, params.channelId);
+  if (!existing) {
+    throw new Error('Không tìm thấy kênh cần quét danh sách video.');
+  }
+
+  const { safeUrl, platform } = validateSafeSocialUrl(existing.channelUrl);
+  const maxVideos = Math.max(20, Math.min(200, Math.round(Number(params.maxVideos) || 100)));
+  const timeoutMs = maxVideos > 100 ? 50_000 : 35_000;
+
+  const rawJson = await runSafeYtDlpJson(safeUrl, 'channel', timeoutMs, maxVideos);
+  if (!rawJson || typeof rawJson !== 'object') {
+    throw new Error(
+      'Không thể quét thêm video công khai từ liên kết kênh này (nền tảng có thể giới hạn hoặc cần dán URL mục /videos của kênh).'
+    );
+  }
+
+  const freshVideos = extractVideosFromYtDlpPayload(
+    rawJson,
+    platform,
+    existing.channelName,
+    safeUrl,
+    maxVideos
+  );
+  if (freshVideos.length === 0) {
+    throw new Error('Không tìm thấy danh sách video công khai mới từ URL kênh này.');
+  }
+
+  const mergedMap = new Map<string, CiSignalVideo>();
+  for (const v of freshVideos) {
+    mergedMap.set(v.url.trim().toLowerCase(), v);
+  }
+  for (const old of existing.sampledVideos || []) {
+    const key = old.url.trim().toLowerCase();
+    if (key && !mergedMap.has(key) && mergedMap.size < 250) {
+      mergedMap.set(key, old);
+    }
+  }
+  const mergedVideos = Array.from(mergedMap.values());
+
+  const subscriberCount =
+    typeof rawJson.channel_follower_count === 'number' && rawJson.channel_follower_count > 0
+      ? rawJson.channel_follower_count
+      : existing.subscriberCount;
+  const totalVideoCount =
+    typeof rawJson.playlist_count === 'number' && rawJson.playlist_count > 0
+      ? rawJson.playlist_count
+      : Math.max(existing.totalVideoCount || 0, mergedVideos.length);
+
+  const observedMetrics = computeObservedMetrics(mergedVideos, subscriberCount, 'yt_dlp_public');
+  const now = new Date().toISOString();
+
+  const updated: CiReferenceChannel = {
+    ...existing,
+    subscriberCount,
+    totalVideoCount,
+    sampledVideos: mergedVideos,
+    observedMetrics,
+    trustMeta: {
+      ...existing.trustMeta,
+      dataSource: 'public_metadata',
+      sampleSize: mergedVideos.length,
+      dataCompleteness: Math.min(98, 55 + Math.round(mergedVideos.length * 0.6)),
+      analysisPeriod: `${mergedVideos.length} video công khai mới nhất`,
+    },
+    updatedAt: now,
+  };
+
+  saveCiReferenceChannel(updated);
+  appendCiAuditLog({
+    ownerId: params.ownerId,
+    action: 'CHANNEL_VIDEOS_FETCHED',
+    targetType: 'reference_channel',
+    targetId: updated.id,
+    summary: `Quét danh sách video kênh "${updated.channelName}": cập nhật ${mergedVideos.length} video (mới quét ${freshVideos.length}).`,
+  });
+
+  return updated;
 }
 
 // =========================================================================

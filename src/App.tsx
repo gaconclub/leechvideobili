@@ -1080,6 +1080,91 @@ export default function App() {
     }
   };
 
+  const handleBatchDownloadFromChannel = async (
+    rawUrls: string[],
+    opts?: { subfolder?: string; autoStart?: boolean; openDownloadTab?: boolean }
+  ): Promise<{ addedCount: number; errorCount: number }> => {
+    const cleanUrls = Array.from(
+      new Set(rawUrls.map((u) => String(u || '').trim()).filter((u) => /^https?:\/\//i.test(u)))
+    );
+    if (cleanUrls.length === 0) return { addedCount: 0, errorCount: 0 };
+
+    if (opts?.subfolder && opts.subfolder.trim()) {
+      handleChangeSubfolderName(opts.subfolder.trim());
+    }
+
+    setIsInspecting(true);
+    setInspectErrors([]);
+
+    const collectedItems: QueueVideoItem[] = [];
+    const collectedErrors: InspectError[] = [];
+    const autoStart = opts?.autoStart !== false;
+
+    try {
+      const chunkSize = 3;
+      for (let i = 0; i < cleanUrls.length; i += chunkSize) {
+        const chunk = cleanUrls.slice(i, i + chunkSize);
+        try {
+          const res = await fetch('/api/bilibili/inspect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urls: chunk, expandPages: false, sessdata, ytCookies }),
+          });
+          const data = await parseJsonSafe(res);
+          if (!res.ok) {
+            for (const u of chunk) {
+              collectedErrors.push({
+                url: u,
+                message: data.error || `Lỗi phân tích liên kết (HTTP ${res.status})`,
+              });
+            }
+            continue;
+          }
+
+          const newItems: QueueVideoItem[] = (data.items || []).map((raw: any) => ({
+            ...raw,
+            selectedQn: globalQn,
+            selectedFormat: globalFormat,
+            selectedWatermark: raw.platform === 'youtube' ? 'none' : globalWatermark,
+            selected: true,
+            status: autoStart ? 'queued' : 'idle',
+            progress: 0,
+          }));
+          collectedItems.push(...newItems);
+          if (Array.isArray(data.errors) && data.errors.length > 0) {
+            collectedErrors.push(...data.errors);
+          }
+        } catch (err: any) {
+          for (const u of chunk) {
+            collectedErrors.push({
+              url: u,
+              message: String(err?.message || 'Không thể kết nối máy chủ'),
+            });
+          }
+        }
+      }
+
+      if (collectedItems.length > 0) {
+        setItems((prev) => [...prev, ...collectedItems]);
+        if (autoStart) {
+          setSchedulerTick((t) => t + 1);
+        }
+      }
+      if (collectedErrors.length > 0) {
+        setInspectErrors(collectedErrors);
+      }
+      if (opts?.openDownloadTab) {
+        handleChangeTab('download');
+      }
+      return {
+        addedCount: collectedItems.length,
+        errorCount: collectedErrors.length,
+      };
+    } finally {
+      setIsInspecting(false);
+    }
+  };
+
   const handleApplyToAll = () => {
     setItems((prev) =>
       prev.map((it) => {
@@ -1921,6 +2006,23 @@ export default function App() {
                   setMountedStudio(true);
                   setStudioIncoming({ videos: [], query: ideaPrompt, nonce: Date.now() });
                   setActiveTab('studio');
+                }}
+                batchDownloadBridge={{
+                  queueItems: items,
+                  isInspecting,
+                  globalQn,
+                  globalFormat,
+                  globalWatermark,
+                  subfolderName,
+                  onChangeQn: setGlobalQn,
+                  onChangeFormat: setGlobalFormat,
+                  onChangeWatermark: setGlobalWatermark,
+                  onChangeSubfolder: handleChangeSubfolderName,
+                  onBatchDownloadUrls: handleBatchDownloadFromChannel,
+                  onStartSingle: handleStartSingle,
+                  onPauseItem: handlePauseItem,
+                  onResumeItem: handleResumeItem,
+                  onOpenDownloadTab: () => handleChangeTab('download'),
                 }}
               />
             </div>

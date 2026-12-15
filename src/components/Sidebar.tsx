@@ -223,16 +223,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   onClick={() => handleNavClick('channel_intelligence')}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-medium transition cursor-pointer ${
                     normalizedTab === 'channel_intelligence'
-                      ? 'bg-gradient-to-r from-orange-500/20 via-orange-500/10 to-blue-500/15 dark:from-orange-500/30 dark:to-blue-500/20 text-slate-900 dark:text-white border border-orange-400/50 shadow-sm'
+                      ? 'bg-gradient-to-r from-violet-600/15 via-indigo-500/10 to-cyan-500/10 dark:from-violet-600/35 dark:to-cyan-500/15 text-slate-900 dark:text-white border border-violet-400/45 shadow-sm'
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-white/5 border border-transparent'
                   }`}
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
-                    <Radar className="w-4 h-4 text-orange-500 dark:text-orange-400 shrink-0" />
+                    <Radar className="w-4 h-4 text-violet-600 dark:text-violet-300 shrink-0" />
                     <span className="truncate">AI Channel Intelligence</span>
                   </span>
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-orange-500/15 dark:bg-orange-500/20 text-orange-700 dark:text-orange-300 border border-orange-400/35 font-semibold whitespace-nowrap">
-                    V1.0
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-violet-500/15 dark:bg-violet-500/20 text-violet-700 dark:text-violet-300 border border-violet-400/30 font-semibold whitespace-nowrap">
+                    Pro
                   </span>
                 </button>
               </li>

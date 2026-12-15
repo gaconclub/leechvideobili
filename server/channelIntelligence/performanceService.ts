@@ -1,5 +1,8 @@
 import { Type } from '@google/genai';
 import type {
+  CiChannelPerformanceDetailResponse,
+  CiChannelVideoPerformance,
+  CiDataSourceType,
   CiLivePerformanceSyncResult,
   CiMetricRecordScope,
   CiPerformanceAnomaly,
@@ -9,10 +12,15 @@ import type {
   CiPerformanceSnapshot,
   CiPerformanceTimeSeriesPoint,
   CiPlatformId,
+  CiVideoRecommendationTier,
 } from '../../src/types/channelIntelligence';
 import { callGeminiStructuredJson } from './aiOrchestratorService';
 import { buildProjectContextBlock, SPECIALIST_AGENT_PROMPTS } from './prompts';
-import { getDecryptedSocialToken } from './socialOAuthService';
+import { fetchFullChannelVideos } from './researchService';
+import {
+  getDecryptedSocialToken,
+  refreshSocialAccountHealthOrToken,
+} from './socialOAuthService';
 import {
   addCiMemory,
   appendCiAuditLog,
@@ -22,6 +30,7 @@ import {
   getCiContentItemById,
   getCiProjectById,
   getCiPublishJobById,
+  getCiReferenceChannelById,
   getCiSocialAccountById,
   listCiMemories,
   listCiPerformanceReports,
@@ -1240,4 +1249,578 @@ export async function runPerformanceLearningReportWithAi(params: {
   });
 
   return report;
+}
+
+// =========================================================================
+// 5. PER-CHANNEL DETAILED PERFORMANCE, VIDEO LIST & RECOMMENDED VIDEO DETECTION
+// =========================================================================
+
+function parseIsoDurationToSec(iso?: string): number | null {
+  if (!iso || typeof iso !== 'string') return null;
+  const match = iso.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
+  if (!match) return null;
+  const h = Number(match[1] || 0);
+  const m = Number(match[2] || 0);
+  const s = Number(match[3] || 0);
+  return h * 3600 + m * 60 + s;
+}
+
+function computeMedian(values: number[]): number {
+  const positive = values.filter((n) => Number.isFinite(n) && n >= 0).sort((a, b) => a - b);
+  if (positive.length === 0) return 0;
+  const mid = Math.floor(positive.length / 2);
+  return positive.length % 2 === 0
+    ? (positive[mid - 1] + positive[mid]) / 2
+    : positive[mid];
+}
+
+interface RawChannelVideoMetric {
+  id: string;
+  title: string;
+  url: string;
+  thumbnailUrl: string;
+  publishedAt: string | null;
+  durationSec: number | null;
+  views: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  description?: string;
+  tags?: string[];
+  dataSource: CiDataSourceType;
+}
+
+function buildChannelVideoPerformanceList(rawVideos: RawChannelVideoMetric[]): {
+  videos: CiChannelVideoPerformance[];
+  avgViews: number;
+  medianViews: number;
+  medianViewsPerDay: number;
+  avgEngagementRatePct: number;
+  hotRecommendedCount: number;
+  risingRecommendedCount: number;
+  totalLikes: number;
+  totalComments: number;
+} {
+  const nowMs = Date.now();
+  const enriched = rawVideos.map((v) => {
+    const pubMs = v.publishedAt ? Date.parse(v.publishedAt) : NaN;
+    const ageDays = Number.isFinite(pubMs)
+      ? Math.max(0.5, Math.round(((nowMs - pubMs) / 86_400_000) * 10) / 10)
+      : null;
+    const viewsPerDay =
+      ageDays !== null ? Math.round(v.views / Math.max(1, ageDays)) : Math.round(v.views / 30);
+    const engagementRatePct =
+      v.views > 0 ? round2(((v.likes + v.comments + v.shares) / v.views) * 100) : 0;
+    const isShort =
+      (typeof v.durationSec === 'number' && v.durationSec > 0 && v.durationSec <= 65) ||
+      /\/shorts\//i.test(v.url);
+
+    return {
+      ...v,
+      ageDays,
+      viewsPerDay,
+      engagementRatePct,
+      isShort,
+    };
+  });
+
+  const nonZeroViews = enriched.map((v) => v.views).filter((n) => n > 0);
+  const medianViews = Math.max(1, Math.round(computeMedian(nonZeroViews)));
+  const avgViews =
+    nonZeroViews.length > 0
+      ? Math.round(nonZeroViews.reduce((acc, n) => acc + n, 0) / nonZeroViews.length)
+      : 0;
+  const medianViewsPerDay = Math.max(
+    1,
+    Math.round(computeMedian(enriched.map((v) => v.viewsPerDay).filter((n) => n > 0)))
+  );
+  const avgEngagementRatePct =
+    enriched.length > 0
+      ? round2(enriched.reduce((acc, v) => acc + v.engagementRatePct, 0) / enriched.length)
+      : 0;
+
+  let hotRecommendedCount = 0;
+  let risingRecommendedCount = 0;
+  let totalLikes = 0;
+  let totalComments = 0;
+
+  const videos: CiChannelVideoPerformance[] = enriched.map((v) => {
+    totalLikes += v.likes;
+    totalComments += v.comments;
+
+    const outlierRatio = nonZeroViews.length > 0 ? round2(v.views / medianViews) : 1;
+    const velocityRatio = round2(v.viewsPerDay / medianViewsPerDay);
+    const reasons: string[] = [];
+
+    if (outlierRatio >= 2.0) {
+      reasons.push(`Lượt xem gấp ${outlierRatio}x trung vị kênh (${medianViews.toLocaleString('vi-VN')} views)`);
+    } else if (outlierRatio >= 1.35) {
+      reasons.push(`Lượt xem cao hơn ${Math.round((outlierRatio - 1) * 100)}% so với trung vị kênh`);
+    } else if (outlierRatio < 0.6 && nonZeroViews.length >= 3) {
+      reasons.push(`Thấp hơn trung vị kênh (${outlierRatio}x) — cần xem lại tiêu đề/thumbnail hoặc hook 3s`);
+    }
+
+    if (v.ageDays !== null && v.ageDays <= 30 && velocityRatio >= 1.6) {
+      reasons.push(
+        `Video mới (${Math.round(v.ageDays)} ngày) có tốc độ tăng ${v.viewsPerDay.toLocaleString('vi-VN')} views/ngày (${velocityRatio}x trung vị)`
+      );
+    } else if (velocityRatio >= 2.0) {
+      reasons.push(
+        `Tốc độ kéo view bền bỉ: ${v.viewsPerDay.toLocaleString('vi-VN')} views/ngày (${velocityRatio}x trung vị)`
+      );
+    }
+
+    if (v.engagementRatePct >= Math.max(3.5, avgEngagementRatePct * 1.35) && v.views >= 100) {
+      reasons.push(`Tỷ lệ tương tác nổi bật ${v.engagementRatePct}% (trung bình kênh ${avgEngagementRatePct}%)`);
+    }
+
+    let tier: CiVideoRecommendationTier = 'normal';
+    if (
+      (nonZeroViews.length >= 2 && outlierRatio >= 2.0) ||
+      (v.ageDays !== null && v.ageDays <= 30 && velocityRatio >= 2.0 && v.views >= 100) ||
+      (v.ageDays !== null && v.ageDays <= 7 && outlierRatio >= 1.3 && v.views >= 100)
+    ) {
+      tier = 'hot_recommended';
+      hotRecommendedCount += 1;
+    } else if (
+      (nonZeroViews.length >= 2 && outlierRatio >= 1.35) ||
+      (velocityRatio >= 1.5 && v.views >= 100)
+    ) {
+      tier = 'rising_recommended';
+      risingRecommendedCount += 1;
+    } else if (nonZeroViews.length >= 3 && outlierRatio < 0.6) {
+      tier = 'underperforming';
+    }
+
+    if (reasons.length === 0) {
+      reasons.push('Hiệu suất ổn định quanh mức trung vị của kênh');
+    }
+
+    // Deterministic 0-100 score from real signals (outlier ratio + velocity + engagement)
+    const rawScore =
+      Math.min(50, Math.round(outlierRatio * 22)) +
+      Math.min(35, Math.round(velocityRatio * 15)) +
+      Math.min(15, Math.round(v.engagementRatePct * 2.5));
+    const recommendationScore = Math.max(5, Math.min(100, rawScore));
+
+    return {
+      id: v.id,
+      title: v.title,
+      url: v.url,
+      thumbnailUrl: v.thumbnailUrl,
+      publishedAt: v.publishedAt,
+      ageDays: v.ageDays,
+      durationSec: v.durationSec,
+      isShort: v.isShort,
+      views: v.views,
+      likes: v.likes,
+      comments: v.comments,
+      shares: v.shares,
+      engagementRatePct: v.engagementRatePct,
+      viewsPerDay: v.viewsPerDay,
+      outlierRatio,
+      velocityRatio,
+      recommendationTier: tier,
+      recommendationScore,
+      recommendationReasons: reasons,
+      description: v.description,
+      tags: v.tags,
+      dataSource: v.dataSource,
+    };
+  });
+
+  // Sort default: hottest recommended first, then views descending
+  const tierRank: Record<CiVideoRecommendationTier, number> = {
+    hot_recommended: 0,
+    rising_recommended: 1,
+    normal: 2,
+    underperforming: 3,
+  };
+  videos.sort(
+    (a, b) =>
+      tierRank[a.recommendationTier] - tierRank[b.recommendationTier] ||
+      b.recommendationScore - a.recommendationScore ||
+      b.views - a.views
+  );
+
+  return {
+    videos,
+    avgViews,
+    medianViews: nonZeroViews.length > 0 ? medianViews : 0,
+    medianViewsPerDay: enriched.length > 0 ? medianViewsPerDay : 0,
+    avgEngagementRatePct,
+    hotRecommendedCount,
+    risingRecommendedCount,
+    totalLikes,
+    totalComments,
+  };
+}
+
+export async function getDetailedChannelPerformance(params: {
+  ownerId: string;
+  sourceType: 'social_account' | 'reference_channel';
+  targetId: string;
+  maxVideos?: number;
+  refresh?: boolean;
+}): Promise<CiChannelPerformanceDetailResponse> {
+  const maxVideos = Math.max(10, Math.min(100, Math.round(Number(params.maxVideos) || 50)));
+  const fetchedAt = new Date().toISOString();
+
+  if (params.sourceType === 'reference_channel') {
+    let channel = getCiReferenceChannelById(params.ownerId, params.targetId);
+    if (!channel) {
+      throw new Error('Không tìm thấy kênh phân tích đã chọn.');
+    }
+
+    if (params.refresh || (channel.sampledVideos || []).length === 0) {
+      try {
+        channel = await fetchFullChannelVideos({
+          ownerId: params.ownerId,
+          channelId: channel.id,
+          maxVideos,
+        });
+      } catch (err) {
+        if ((channel.sampledVideos || []).length === 0) {
+          throw err;
+        }
+      }
+    }
+
+    const rawVideos: RawChannelVideoMetric[] = (channel.sampledVideos || []).map((v) => ({
+      id: v.id,
+      title: v.title,
+      url: v.url,
+      thumbnailUrl: v.thumbnailUrl || '',
+      publishedAt: v.publishedAt || null,
+      durationSec: typeof v.durationSec === 'number' ? v.durationSec : null,
+      views: Number(v.views) || 0,
+      likes: Number(v.likes) || 0,
+      comments: Number(v.comments) || 0,
+      shares: 0,
+      description: v.description,
+      dataSource: 'public_metadata',
+    }));
+
+    const agg = buildChannelVideoPerformanceList(rawVideos);
+    const totalViews = rawVideos.reduce((sum, v) => sum + v.views, 0);
+
+    return {
+      sourceType: 'reference_channel',
+      targetId: channel.id,
+      platform: channel.platform,
+      channelName: channel.channelName,
+      handle: channel.handle || '',
+      channelUrl: channel.channelUrl,
+      avatarUrl: channel.avatarUrl || '',
+      projectId: channel.projectId ?? null,
+      dataSource: 'public_metadata',
+      dataNote: `Dữ liệu công khai trên ${rawVideos.length} video của kênh. Các video "Đang đề xuất" được tính minh bạch từ tỷ lệ bứt phá so với trung vị kênh và tốc độ views/ngày.`,
+      fetchedAt,
+      summary: {
+        subscriberCount: channel.subscriberCount ?? null,
+        totalChannelViews: totalViews,
+        totalVideoCount: channel.totalVideoCount ?? rawVideos.length,
+        analyzedVideoCount: agg.videos.length,
+        avgViews: agg.avgViews,
+        medianViews: agg.medianViews,
+        medianViewsPerDay: agg.medianViewsPerDay,
+        avgEngagementRatePct: agg.avgEngagementRatePct,
+        hotRecommendedCount: agg.hotRecommendedCount,
+        risingRecommendedCount: agg.risingRecommendedCount,
+        totalLikes: agg.totalLikes,
+        totalComments: agg.totalComments,
+      },
+      videos: agg.videos,
+    };
+  }
+
+  // sourceType === 'social_account' (Connected OAuth channel in CI-08)
+  const account = getCiSocialAccountById(params.ownerId, params.targetId);
+  if (!account) {
+    throw new Error('Không tìm thấy tài khoản kênh đã kết nối.');
+  }
+
+  let token = getDecryptedSocialToken(params.ownerId, account.id);
+  if (!token?.accessToken) {
+    throw new Error('Không tìm thấy OAuth token hợp lệ. Vui lòng kết nối lại tài khoản trong CI-08.');
+  }
+
+  const rawVideos: RawChannelVideoMetric[] = [];
+  let subscriberCount: number | null = account.followerCount ?? null;
+  let totalChannelViews = 0;
+  let totalVideoCount: number | null = null;
+  let channelUrl = '';
+  let dataNote = 'Dữ liệu trực tiếp từ API chính thức của nền tảng.';
+  let dataSource: CiDataSourceType = 'official_api';
+
+  if (account.platform === 'youtube') {
+    channelUrl = account.externalAccountId
+      ? `https://www.youtube.com/channel/${account.externalAccountId}`
+      : 'https://www.youtube.com';
+
+    let chRes = await fetchJsonWithTimeout(
+      'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true',
+      {
+        headers: {
+          Authorization: `Bearer ${token.accessToken}`,
+          Accept: 'application/json',
+        },
+      }
+    );
+
+    if (chRes.status === 401) {
+      await refreshSocialAccountHealthOrToken(params.ownerId, account.id);
+      token = getDecryptedSocialToken(params.ownerId, account.id);
+      if (token?.accessToken) {
+        chRes = await fetchJsonWithTimeout(
+          'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true',
+          {
+            headers: {
+              Authorization: `Bearer ${token.accessToken}`,
+              Accept: 'application/json',
+            },
+          }
+        );
+      }
+    }
+
+    if (!chRes.ok || !Array.isArray(chRes.data?.items) || chRes.data.items.length === 0) {
+      throw new Error(
+        chRes.data?.error?.message ||
+          `YouTube Data API trả về HTTP ${chRes.status}. Kiểm tra token và quyền youtube.readonly trong CI-08.`
+      );
+    }
+
+    const ytChannel = chRes.data.items[0];
+    const stats = ytChannel.statistics || {};
+    subscriberCount = Number(stats.subscriberCount) || 0;
+    totalChannelViews = Number(stats.viewCount) || 0;
+    totalVideoCount = Number(stats.videoCount) || 0;
+
+    updateCiSocialAccountRecord(params.ownerId, account.id, {
+      followerCount: subscriberCount,
+      lastCheckedAt: fetchedAt,
+      lastError: '',
+    });
+
+    const uploadsPlaylistId = ytChannel.contentDetails?.relatedPlaylists?.uploads;
+    if (uploadsPlaylistId) {
+      const playlistLimit = Math.min(50, maxVideos);
+      const plRes = await fetchJsonWithTimeout(
+        `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&playlistId=${encodeURIComponent(
+          uploadsPlaylistId
+        )}&maxResults=${playlistLimit}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token!.accessToken}`,
+            Accept: 'application/json',
+          },
+        }
+      );
+
+      const videoIds: string[] = Array.isArray(plRes.data?.items)
+        ? plRes.data.items
+            .map((it: any) => String(it?.contentDetails?.videoId || '').trim())
+            .filter(Boolean)
+        : [];
+
+      if (videoIds.length > 0) {
+        const vidRes = await fetchJsonWithTimeout(
+          `https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics,contentDetails&id=${videoIds
+            .map((id) => encodeURIComponent(id))
+            .join(',')}`,
+          {
+            headers: {
+              Authorization: `Bearer ${token!.accessToken}`,
+              Accept: 'application/json',
+            },
+          }
+        );
+
+        if (vidRes.ok && Array.isArray(vidRes.data?.items)) {
+          for (const item of vidRes.data.items) {
+            const vStats = item.statistics || {};
+            const sn = item.snippet || {};
+            const durSec = parseIsoDurationToSec(item.contentDetails?.duration);
+            const thumb =
+              sn.thumbnails?.high?.url ||
+              sn.thumbnails?.medium?.url ||
+              sn.thumbnails?.default?.url ||
+              '';
+            rawVideos.push({
+              id: String(item.id),
+              title: String(sn.title || 'Untitled Video'),
+              url: `https://www.youtube.com/watch?v=${item.id}`,
+              thumbnailUrl: thumb,
+              publishedAt: sn.publishedAt || null,
+              durationSec: durSec,
+              views: Number(vStats.viewCount) || 0,
+              likes: Number(vStats.likeCount) || 0,
+              comments: Number(vStats.commentCount) || 0,
+              shares: 0,
+              description: typeof sn.description === 'string' ? sn.description.slice(0, 800) : undefined,
+              tags: Array.isArray(sn.tags) ? sn.tags.slice(0, 15) : undefined,
+              dataSource: 'official_api',
+            });
+          }
+        }
+      }
+    }
+
+    dataNote = `Dữ liệu thực tế từ YouTube Data API v3 (${rawVideos.length} video mới nhất trong tổng số ${totalVideoCount} video của kênh). Nhãn "Đang đề xuất" tính tự động từ tỷ lệ bứt phá so với trung vị kênh và tốc độ views/ngày.`;
+  } else if (account.platform === 'facebook') {
+    const fbToken = token.pageAccessToken || token.accessToken;
+    const pageId = token.pageId || account.externalAccountId;
+    channelUrl = `https://www.facebook.com/${pageId}`;
+
+    const fbRes = await fetchJsonWithTimeout(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(
+        pageId
+      )}?fields=name,fan_count,followers_count,videos.limit(${Math.min(
+        40,
+        maxVideos
+      )}){id,title,description,views,length,created_time,permalink_url,picture,likes.summary(true),comments.summary(true)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${fbToken}`,
+          Accept: 'application/json',
+        },
+      }
+    );
+
+    if (!fbRes.ok || fbRes.data?.error) {
+      throw new Error(
+        fbRes.data?.error?.message ||
+          `Facebook Graph API trả về HTTP ${fbRes.status}. Kiểm tra quyền pages_read_engagement.`
+      );
+    }
+
+    subscriberCount = Number(fbRes.data?.followers_count ?? fbRes.data?.fan_count ?? 0);
+    const fbVideos = Array.isArray(fbRes.data?.videos?.data) ? fbRes.data.videos.data : [];
+    for (const fv of fbVideos) {
+      const pUrl =
+        typeof fv.permalink_url === 'string'
+          ? fv.permalink_url.startsWith('http')
+            ? fv.permalink_url
+            : `https://www.facebook.com${fv.permalink_url}`
+          : `https://www.facebook.com/${pageId}/videos/${fv.id}`;
+      rawVideos.push({
+        id: String(fv.id),
+        title: String(fv.title || fv.description || `Facebook Video #${fv.id}`).slice(0, 180),
+        url: pUrl,
+        thumbnailUrl: typeof fv.picture === 'string' ? fv.picture : '',
+        publishedAt: fv.created_time || null,
+        durationSec: typeof fv.length === 'number' ? Math.round(fv.length) : null,
+        views: Number(fv.views) || 0,
+        likes: Number(fv.likes?.summary?.total_count) || 0,
+        comments: Number(fv.comments?.summary?.total_count) || 0,
+        shares: 0,
+        description: typeof fv.description === 'string' ? fv.description.slice(0, 800) : undefined,
+        dataSource: 'official_api',
+      });
+    }
+    totalChannelViews = rawVideos.reduce((s, v) => s + v.views, 0);
+    totalVideoCount = rawVideos.length;
+    dataNote = `Dữ liệu trực tiếp từ Facebook Graph API v21 (${rawVideos.length} video gần nhất trên Page).`;
+  } else if (account.platform === 'tiktok') {
+    channelUrl = account.handle
+      ? `https://www.tiktok.com/${account.handle.startsWith('@') ? account.handle : `@${account.handle}`}`
+      : 'https://www.tiktok.com';
+
+    const ttRes = await fetchJsonWithTimeout(
+      'https://open.tiktokapis.com/v2/video/list/?fields=id,title,video_description,cover_image_url,share_url,duration,create_time,view_count,like_count,comment_count,share_count',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token.accessToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ max_count: Math.min(20, maxVideos) }),
+      }
+    );
+
+    const ttVideos = Array.isArray(ttRes.data?.data?.videos) ? ttRes.data.data.videos : [];
+    if (ttRes.ok && ttVideos.length > 0) {
+      for (const tv of ttVideos) {
+        rawVideos.push({
+          id: String(tv.id),
+          title: String(tv.title || tv.video_description || `TikTok Video #${tv.id}`).slice(0, 180),
+          url: String(tv.share_url || channelUrl),
+          thumbnailUrl: String(tv.cover_image_url || ''),
+          publishedAt:
+            typeof tv.create_time === 'number'
+              ? new Date(tv.create_time * 1000).toISOString()
+              : null,
+          durationSec: typeof tv.duration === 'number' ? Math.round(tv.duration) : null,
+          views: Number(tv.view_count) || 0,
+          likes: Number(tv.like_count) || 0,
+          comments: Number(tv.comment_count) || 0,
+          shares: Number(tv.share_count) || 0,
+          description:
+            typeof tv.video_description === 'string' ? tv.video_description.slice(0, 800) : undefined,
+          dataSource: 'official_api',
+        });
+      }
+      dataNote = `Dữ liệu trực tiếp từ TikTok Open API v2 (${rawVideos.length} video mới nhất).`;
+    } else {
+      // Graceful fallback to stored video snapshots for this TikTok account
+      const snaps = listCiPerformanceSnapshots({
+        ownerId: params.ownerId,
+        platform: 'tiktok',
+      }).filter((s) => s.socialAccountId === account.id && s.scope === 'video');
+      for (const s of snaps) {
+        rawVideos.push({
+          id: s.externalId || s.id,
+          title: s.title,
+          url: channelUrl,
+          thumbnailUrl: '',
+          publishedAt: `${s.snapshotDate}T00:00:00.000Z`,
+          durationSec: null,
+          views: s.views,
+          likes: s.likes,
+          comments: s.comments,
+          shares: s.shares,
+          description: s.notes,
+          dataSource: s.dataSource,
+        });
+      }
+      dataSource = rawVideos.length > 0 ? rawVideos[0].dataSource : 'user_input';
+      dataNote =
+        'TikTok App chưa bật scope video.list hoặc chưa có video công khai qua API; đang hiển thị các snapshot video đã lưu của tài khoản này.';
+    }
+    totalChannelViews = rawVideos.reduce((s, v) => s + v.views, 0);
+    totalVideoCount = rawVideos.length;
+  }
+
+  const agg = buildChannelVideoPerformanceList(rawVideos);
+
+  return {
+    sourceType: 'social_account',
+    targetId: account.id,
+    platform: account.platform,
+    channelName: account.displayName,
+    handle: account.handle || '',
+    channelUrl,
+    avatarUrl: account.avatarUrl || '',
+    projectId: account.projectId,
+    dataSource,
+    dataNote,
+    fetchedAt,
+    summary: {
+      subscriberCount,
+      totalChannelViews: totalChannelViews || rawVideos.reduce((s, v) => s + v.views, 0),
+      totalVideoCount: totalVideoCount ?? agg.videos.length,
+      analyzedVideoCount: agg.videos.length,
+      avgViews: agg.avgViews,
+      medianViews: agg.medianViews,
+      medianViewsPerDay: agg.medianViewsPerDay,
+      avgEngagementRatePct: agg.avgEngagementRatePct,
+      hotRecommendedCount: agg.hotRecommendedCount,
+      risingRecommendedCount: agg.risingRecommendedCount,
+      totalLikes: agg.totalLikes,
+      totalComments: agg.totalComments,
+    },
+    videos: agg.videos,
+  };
 }

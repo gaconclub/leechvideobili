@@ -22,6 +22,7 @@ import type {
   CiAuditLog,
   CiAspectRatio,
   CiChannelComparisonResult,
+  CiChannelPerformanceDetailResponse,
   CiChannelStrategy,
   CiContentItem,
   CiContentPipelineStats,
@@ -45,10 +46,12 @@ import type {
   CiRecommendation,
   CiReferenceChannel,
   CiReferenceVideo,
+  CiSignalVideo,
   CiSocialAccount,
   CiSystemSettings,
   CiTopicOpportunity,
   CiTopicStatus,
+  CiVideoFolder,
 } from '../types/channelIntelligence';
 
 const API_BASE = '/api/v1/channel-intelligence';
@@ -488,11 +491,27 @@ export async function analyzeCiChannel(payload: {
   market?: string;
   projectId?: string | null;
   saveToLibrary?: boolean;
+  maxVideos?: number;
 }) {
   const res = await ciApiFetch<CiReferenceChannel>('/channels/analyze', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  if (res.data) void syncCiReferenceChannelToFirestore(res.data).catch(() => {});
+  return res.data!;
+}
+
+export async function fetchFullCiChannelVideosApi(
+  channelId: string,
+  maxVideos = 100
+): Promise<CiReferenceChannel> {
+  const res = await ciApiFetch<CiReferenceChannel>(
+    `/channels/${encodeURIComponent(channelId)}/fetch-videos`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ maxVideos }),
+    }
+  );
   if (res.data) void syncCiReferenceChannelToFirestore(res.data).catch(() => {});
   return res.data!;
 }
@@ -1198,6 +1217,77 @@ export async function runCiPerformanceAiAnalysisApi(payload?: {
   });
   if (res.data) void syncCiPerformanceReportToFirestore(res.data).catch(() => {});
   return res.data!;
+}
+
+export async function fetchCiChannelPerformanceDetail(params: {
+  sourceType: 'social_account' | 'reference_channel';
+  targetId: string;
+  maxVideos?: number;
+  refresh?: boolean;
+}): Promise<CiChannelPerformanceDetailResponse> {
+  const qs = new URLSearchParams();
+  qs.set('sourceType', params.sourceType);
+  qs.set('targetId', params.targetId);
+  if (params.maxVideos) qs.set('maxVideos', String(params.maxVideos));
+  if (params.refresh) qs.set('refresh', 'true');
+  return (
+    await ciApiFetch<CiChannelPerformanceDetailResponse>(
+      `/performance/channel-detail?${qs.toString()}`
+    )
+  ).data!;
+}
+
+// =========================================================================
+// SAVED VIDEO FOLDERS API HELPERS
+// =========================================================================
+
+export async function fetchCiVideoFolders(params?: {
+  projectId?: string;
+  q?: string;
+}): Promise<CiVideoFolder[]> {
+  const qs = new URLSearchParams();
+  if (params?.projectId && params.projectId !== 'all') qs.set('projectId', params.projectId);
+  if (params?.q) qs.set('q', params.q);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return (await ciApiFetch<CiVideoFolder[]>(`/video-folders${suffix}`)).data || [];
+}
+
+export async function saveCiVideoFolderApi(payload: {
+  folderId?: string | null;
+  name?: string;
+  description?: string;
+  projectId?: string | null;
+  sourceChannelId?: string | null;
+  sourceChannelName?: string;
+  sourceChannelUrl?: string;
+  platform?: CiPlatformId | 'bilibili' | 'mixed';
+  videos: CiSignalVideo[];
+}): Promise<CiVideoFolder> {
+  const res = await ciApiFetch<CiVideoFolder>('/video-folders', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return res.data!;
+}
+
+export async function updateCiVideoFolderApi(
+  folderId: string,
+  patch: {
+    name?: string;
+    description?: string;
+    projectId?: string | null;
+    removeVideoUrl?: string;
+  }
+): Promise<CiVideoFolder> {
+  const res = await ciApiFetch<CiVideoFolder>(`/video-folders/${encodeURIComponent(folderId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  return res.data!;
+}
+
+export async function deleteCiVideoFolderApi(folderId: string): Promise<void> {
+  await ciApiFetch(`/video-folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' });
 }
 
 

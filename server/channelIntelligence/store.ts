@@ -30,6 +30,8 @@ import type {
   CiTopicOpportunity,
   CiTopicStatus,
   CiVerificationStatus,
+  CiVideoFolder,
+  CiVideoFolderItem,
 } from '../../src/types/channelIntelligence';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -65,6 +67,7 @@ export interface CiBackendStoreDoc {
   publishJobs: CiPublishJob[];
   performanceSnapshots: CiPerformanceSnapshot[];
   performanceReports: CiPerformanceInsightReport[];
+  videoFolders: CiVideoFolder[];
 }
 
 export function createDefaultScheduledTasks(): CiScheduledTaskConfig[] {
@@ -197,6 +200,7 @@ function createEmptyStore(): CiBackendStoreDoc {
     publishJobs: [],
     performanceSnapshots: [],
     performanceReports: [],
+    videoFolders: [],
   };
 }
 
@@ -237,6 +241,7 @@ function loadStore(): CiBackendStoreDoc {
         performanceReports: Array.isArray(parsed?.performanceReports)
           ? parsed.performanceReports
           : [],
+        videoFolders: Array.isArray(parsed?.videoFolders) ? parsed.videoFolders : [],
       };
       return cachedStore;
     }
@@ -1917,6 +1922,199 @@ export function saveCiPerformanceReport(
   saveStore(store);
   return report;
 }
+
+// =========================================================================
+// SAVED VIDEO FOLDERS (Channel Videos Saved by Folder Name or Project)
+// =========================================================================
+
+export function listCiVideoFolders(params: {
+  ownerId: string;
+  projectId?: string;
+  q?: string;
+}): CiVideoFolder[] {
+  const store = loadStore();
+  const q = (params.q || '').trim().toLowerCase();
+  return store.videoFolders
+    .filter((f) => {
+      if (f.ownerId !== params.ownerId) return false;
+      if (params.projectId && params.projectId !== 'all' && f.projectId !== params.projectId) {
+        return false;
+      }
+      if (q) {
+        const hay = `${f.name} ${f.description} ${f.sourceChannelName}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export function getCiVideoFolderById(ownerId: string, folderId: string): CiVideoFolder | null {
+  const store = loadStore();
+  return store.videoFolders.find((f) => f.id === folderId && f.ownerId === ownerId) || null;
+}
+
+function dedupeFolderVideos(existing: CiVideoFolderItem[], incoming: CiVideoFolderItem[]): CiVideoFolderItem[] {
+  const map = new Map<string, CiVideoFolderItem>();
+  for (const item of existing) {
+    const key = (item.url || item.id).trim().toLowerCase();
+    if (key) map.set(key, item);
+  }
+  for (const item of incoming) {
+    const key = (item.url || item.id).trim().toLowerCase();
+    if (!key) continue;
+    if (!map.has(key)) {
+      map.set(key, item);
+    } else {
+      const prev = map.get(key)!;
+      map.set(key, {
+        ...prev,
+        views: typeof item.views === 'number' ? item.views : prev.views,
+        likes: typeof item.likes === 'number' ? item.likes : prev.likes,
+        comments: typeof item.comments === 'number' ? item.comments : prev.comments,
+        thumbnailUrl: item.thumbnailUrl || prev.thumbnailUrl,
+        durationSec: item.durationSec ?? prev.durationSec,
+      });
+    }
+  }
+  return Array.from(map.values()).slice(0, 500);
+}
+
+export function createOrAppendCiVideoFolder(params: {
+  ownerId: string;
+  folderId?: string | null;
+  name?: string;
+  description?: string;
+  projectId?: string | null;
+  sourceChannelId?: string | null;
+  sourceChannelName?: string;
+  sourceChannelUrl?: string;
+  platform?: CiPlatformId | 'bilibili' | 'mixed';
+  videos: CiVideoFolderItem[];
+}): CiVideoFolder {
+  const store = loadStore();
+  const now = new Date().toISOString();
+
+  if (params.folderId) {
+    const idx = store.videoFolders.findIndex(
+      (f) => f.id === params.folderId && f.ownerId === params.ownerId
+    );
+    if (idx === -1) {
+      throw new Error('Không tìm thấy thư mục video đã chọn.');
+    }
+    const cur = store.videoFolders[idx];
+    const mergedVideos = dedupeFolderVideos(cur.videos, params.videos);
+    const updated: CiVideoFolder = {
+      ...cur,
+      projectId: params.projectId !== undefined ? params.projectId : cur.projectId,
+      description:
+        typeof params.description === 'string' && params.description.trim()
+          ? params.description.trim().slice(0, 500)
+          : cur.description,
+      videos: mergedVideos,
+      updatedAt: now,
+    };
+    store.videoFolders[idx] = updated;
+    saveStore(store);
+    return updated;
+  }
+
+  const name = String(params.name || '').trim().slice(0, 140);
+  if (!name) {
+    throw new Error('Vui lòng nhập tên thư mục lưu danh sách video.');
+  }
+
+  // If a folder with the exact same name & project already exists, merge into it cleanly
+  const sameIdx = store.videoFolders.findIndex(
+    (f) =>
+      f.ownerId === params.ownerId &&
+      f.name.toLowerCase() === name.toLowerCase() &&
+      (f.projectId || null) === (params.projectId || null)
+  );
+  if (sameIdx !== -1) {
+    const cur = store.videoFolders[sameIdx];
+    const updated: CiVideoFolder = {
+      ...cur,
+      description:
+        typeof params.description === 'string' && params.description.trim()
+          ? params.description.trim().slice(0, 500)
+          : cur.description,
+      videos: dedupeFolderVideos(cur.videos, params.videos),
+      updatedAt: now,
+    };
+    store.videoFolders[sameIdx] = updated;
+    saveStore(store);
+    return updated;
+  }
+
+  const created: CiVideoFolder = {
+    id: generateCiId('vfold'),
+    ownerId: params.ownerId,
+    name,
+    description: String(params.description || '').trim().slice(0, 500),
+    projectId: params.projectId || null,
+    sourceChannelId: params.sourceChannelId || null,
+    sourceChannelName: String(params.sourceChannelName || '').trim().slice(0, 160),
+    sourceChannelUrl: String(params.sourceChannelUrl || '').trim().slice(0, 500),
+    platform: params.platform || 'youtube',
+    videos: dedupeFolderVideos([], params.videos),
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.videoFolders.unshift(created);
+  saveStore(store);
+  return created;
+}
+
+export function updateCiVideoFolder(
+  ownerId: string,
+  folderId: string,
+  patch: Partial<{
+    name: string;
+    description: string;
+    projectId: string | null;
+    removeVideoUrl: string;
+  }>
+): CiVideoFolder | null {
+  const store = loadStore();
+  const idx = store.videoFolders.findIndex((f) => f.id === folderId && f.ownerId === ownerId);
+  if (idx === -1) return null;
+  const cur = store.videoFolders[idx];
+  const nextVideos = patch.removeVideoUrl
+    ? cur.videos.filter(
+        (v) => v.url.trim().toLowerCase() !== patch.removeVideoUrl!.trim().toLowerCase()
+      )
+    : cur.videos;
+  const updated: CiVideoFolder = {
+    ...cur,
+    name:
+      typeof patch.name === 'string' && patch.name.trim()
+        ? patch.name.trim().slice(0, 140)
+        : cur.name,
+    description:
+      typeof patch.description === 'string'
+        ? patch.description.trim().slice(0, 500)
+        : cur.description,
+    projectId: patch.projectId !== undefined ? patch.projectId : cur.projectId,
+    videos: nextVideos,
+    updatedAt: new Date().toISOString(),
+  };
+  store.videoFolders[idx] = updated;
+  saveStore(store);
+  return updated;
+}
+
+export function deleteCiVideoFolder(ownerId: string, folderId: string): boolean {
+  const store = loadStore();
+  const prevLen = store.videoFolders.length;
+  store.videoFolders = store.videoFolders.filter(
+    (f) => !(f.id === folderId && f.ownerId === ownerId)
+  );
+  if (store.videoFolders.length === prevLen) return false;
+  saveStore(store);
+  return true;
+}
+
 
 
 

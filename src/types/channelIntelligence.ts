@@ -321,8 +321,41 @@ export interface CiSignalVideo {
   url: string;
   thumbnailUrl?: string;
   views?: number;
+  likes?: number;
+  comments?: number;
   durationSec?: number;
   publishedAt?: string;
+  description?: string;
+}
+
+export interface CiVideoFolderItem {
+  id: string;
+  url: string;
+  title: string;
+  platform: CiPlatformId | 'bilibili';
+  author?: string;
+  thumbnailUrl?: string;
+  views?: number;
+  likes?: number;
+  comments?: number;
+  durationSec?: number;
+  publishedAt?: string;
+  addedAt: string;
+}
+
+export interface CiVideoFolder {
+  id: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  projectId: string | null;
+  sourceChannelId: string | null;
+  sourceChannelName: string;
+  sourceChannelUrl: string;
+  platform: CiPlatformId | 'bilibili' | 'mixed';
+  videos: CiVideoFolderItem[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface CiMarketReport {
@@ -811,6 +844,66 @@ export interface CiLivePerformanceSyncResult {
     message: string;
   }[];
   syncedAt: string;
+}
+
+export type CiVideoRecommendationTier =
+  | 'hot_recommended'
+  | 'rising_recommended'
+  | 'normal'
+  | 'underperforming';
+
+export interface CiChannelVideoPerformance {
+  id: string;
+  title: string;
+  url: string;
+  thumbnailUrl: string;
+  publishedAt: string | null;
+  ageDays: number | null;
+  durationSec: number | null;
+  isShort: boolean;
+  views: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  engagementRatePct: number;
+  viewsPerDay: number;
+  outlierRatio: number; // video views / channel median views
+  velocityRatio: number; // video viewsPerDay / channel median viewsPerDay
+  recommendationTier: CiVideoRecommendationTier;
+  recommendationScore: number; // 0-100 deterministic score from real signals
+  recommendationReasons: string[];
+  description?: string;
+  tags?: string[];
+  dataSource: CiDataSourceType;
+}
+
+export interface CiChannelPerformanceDetailResponse {
+  sourceType: 'social_account' | 'reference_channel';
+  targetId: string;
+  platform: CiPlatformId | 'bilibili';
+  channelName: string;
+  handle: string;
+  channelUrl: string;
+  avatarUrl: string;
+  projectId: string | null;
+  dataSource: CiDataSourceType;
+  dataNote: string;
+  fetchedAt: string;
+  summary: {
+    subscriberCount: number | null;
+    totalChannelViews: number;
+    totalVideoCount: number | null;
+    analyzedVideoCount: number;
+    avgViews: number;
+    medianViews: number;
+    medianViewsPerDay: number;
+    avgEngagementRatePct: number;
+    hotRecommendedCount: number;
+    risingRecommendedCount: number;
+    totalLikes: number;
+    totalComments: number;
+  };
+  videos: CiChannelVideoPerformance[];
 }
 
 export interface CiApiResponse<T = unknown> {

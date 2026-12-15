@@ -23,7 +23,9 @@ import {
   compareReferenceChannels,
   convertTopicToChannelProject,
   discoverTopicsWithAi,
+  fetchFullChannelVideos,
   runMarketResearch,
+  validateSafeSocialUrl,
 } from './researchService';
 import {
   createContentItemValidated,
@@ -51,6 +53,7 @@ import {
 } from './publishingService';
 import {
   computePerformanceOverview,
+  getDetailedChannelPerformance,
   recordPerformanceSnapshotValidated,
   runPerformanceLearningReportWithAi,
   syncLiveSocialPerformance,
@@ -60,6 +63,7 @@ import {
   approveCiStrategy,
   createCiProject,
   createCiProjectTask,
+  createOrAppendCiVideoFolder,
   decideCiRecommendation,
   deleteCiContentItem,
   deleteCiMarketReport,
@@ -68,6 +72,7 @@ import {
   deleteCiReferenceChannel,
   deleteCiReferenceVideo,
   deleteCiTopic,
+  deleteCiVideoFolder,
   getCiContentItemById,
   getCiContentPipelineStats,
   getCiDashboardOverview,
@@ -78,6 +83,7 @@ import {
   getCiReferenceChannelById,
   getCiReferenceVideoById,
   getCiSettings,
+  getCiVideoFolderById,
   hydrateProjectsFromCloud,
   listCiAiTasks,
   listCiAuditLogs,
@@ -93,6 +99,7 @@ import {
   listCiSocialAccounts,
   listCiStrategies,
   listCiTopics,
+  listCiVideoFolders,
   runScheduledTasksTick,
   softDeleteCiProject,
   updateCiMemoryStatus,
@@ -103,6 +110,7 @@ import {
   updateCiSettings,
   updateCiSocialAccountRecord,
   updateCiTopicStatus,
+  updateCiVideoFolder,
 } from './store';
 
 function resolveOwnerId(req: Request): string {
@@ -548,6 +556,7 @@ export function createChannelIntelligenceRouter(): express.Router {
         market: typeof body.market === 'string' ? body.market : undefined,
         projectId: typeof body.projectId === 'string' && body.projectId ? body.projectId : null,
         saveToLibrary: body.saveToLibrary !== false,
+        maxVideos: body.maxVideos ? Number(body.maxVideos) : 50,
       });
       return res.status(201).json({ ok: true, data: channel });
     } catch (err: any) {
@@ -555,6 +564,23 @@ export function createChannelIntelligenceRouter(): express.Router {
       const isBadInput =
         msg.includes('URL') || msg.includes('giao thức') || msg.includes('nội bộ') || msg.includes('Nền tảng');
       return sendErr(res, isBadInput ? 400 : 500, 'CHANNEL_ANALYZE_ERROR', msg);
+    }
+  });
+
+  router.post('/channels/:id/fetch-videos', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const maxVideos = req.body?.maxVideos ? Number(req.body.maxVideos) : 100;
+      const updated = await fetchFullChannelVideos({
+        ownerId,
+        channelId: req.params.id,
+        maxVideos,
+      });
+      return sendOk(res, updated);
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể quét thêm video của kênh.');
+      const status = msg.includes('Không tìm thấy') ? 404 : 400;
+      return sendErr(res, status, 'CHANNEL_FETCH_VIDEOS_ERROR', msg);
     }
   });
 
@@ -1346,6 +1372,165 @@ export function createChannelIntelligenceRouter(): express.Router {
         : 500;
       return sendErr(res, status, 'PERFORMANCE_ANALYZE_ERROR', msg);
     }
+  });
+
+  router.get('/performance/channel-detail', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const sourceType =
+        req.query.sourceType === 'reference_channel' ? 'reference_channel' : 'social_account';
+      const targetId = String(req.query.targetId || '').trim();
+      if (!targetId) {
+        return sendErr(res, 400, 'INVALID_INPUT', 'Vui lòng chọn kênh cần xem hiệu suất chi tiết.');
+      }
+      const detail = await getDetailedChannelPerformance({
+        ownerId,
+        sourceType,
+        targetId,
+        maxVideos: req.query.maxVideos ? Number(req.query.maxVideos) : 50,
+        refresh: req.query.refresh === 'true',
+      });
+      return sendOk(res, detail);
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể tải chi tiết hiệu suất kênh.');
+      const status = msg.includes('Không tìm thấy') ? 404 : 400;
+      return sendErr(res, status, 'CHANNEL_PERF_DETAIL_ERROR', msg);
+    }
+  });
+
+  // =========================================================================
+  // SAVED VIDEO FOLDERS (Save channel videos by folder name or project)
+  // =========================================================================
+
+  router.get('/video-folders', (req, res) => {
+    const ownerId = resolveOwnerId(req);
+    const items = listCiVideoFolders({
+      ownerId,
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId : undefined,
+      q: typeof req.query.q === 'string' ? req.query.q : undefined,
+    });
+    return sendOk(res, items);
+  });
+
+  router.post('/video-folders', (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const projectId =
+        typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
+      if (projectId && !getCiProjectById(ownerId, projectId)) {
+        return sendErr(res, 404, 'PROJECT_NOT_FOUND', 'Không tìm thấy dự án đích.');
+      }
+
+      const rawVideos = Array.isArray(body.videos) ? body.videos : [];
+      if (rawVideos.length === 0) {
+        return sendErr(res, 400, 'INVALID_INPUT', 'Vui lòng chọn ít nhất 1 video để lưu vào thư mục.');
+      }
+
+      const now = new Date().toISOString();
+      const sanitizedVideos = [];
+      for (const rv of rawVideos.slice(0, 300)) {
+        if (!rv || typeof rv !== 'object' || !rv.url) continue;
+        let safeUrl = '';
+        let platform: CiPlatformId | 'bilibili' = 'youtube';
+        try {
+          const checked = validateSafeSocialUrl(String(rv.url));
+          safeUrl = checked.safeUrl;
+          platform = checked.platform;
+        } catch {
+          continue;
+        }
+        sanitizedVideos.push({
+          id: String(rv.id || `vfv_${Math.random().toString(36).slice(2, 10)}`),
+          platform,
+          title: String(rv.title || 'Video không tiêu đề').trim().slice(0, 260),
+          author: String(rv.author || body.sourceChannelName || '').trim().slice(0, 140),
+          url: safeUrl,
+          thumbnailUrl:
+            typeof rv.thumbnailUrl === 'string' && /^https?:\/\//i.test(rv.thumbnailUrl)
+              ? rv.thumbnailUrl.slice(0, 600)
+              : undefined,
+          views: typeof rv.views === 'number' && Number.isFinite(rv.views) ? rv.views : undefined,
+          likes: typeof rv.likes === 'number' && Number.isFinite(rv.likes) ? rv.likes : undefined,
+          comments:
+            typeof rv.comments === 'number' && Number.isFinite(rv.comments)
+              ? rv.comments
+              : undefined,
+          durationSec:
+            typeof rv.durationSec === 'number' && Number.isFinite(rv.durationSec)
+              ? Math.round(rv.durationSec)
+              : undefined,
+          publishedAt: typeof rv.publishedAt === 'string' ? rv.publishedAt : undefined,
+          addedAt: now,
+          notes: typeof rv.notes === 'string' ? rv.notes.trim().slice(0, 400) : undefined,
+        });
+      }
+
+      if (sanitizedVideos.length === 0) {
+        return sendErr(
+          res,
+          400,
+          'INVALID_VIDEOS',
+          'Không có liên kết video hợp lệ (hỗ trợ YouTube, TikTok, Facebook, Bilibili).'
+        );
+      }
+
+      const folder = createOrAppendCiVideoFolder({
+        ownerId,
+        folderId: typeof body.folderId === 'string' && body.folderId.trim() ? body.folderId.trim() : null,
+        name: typeof body.name === 'string' ? body.name : undefined,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        projectId,
+        sourceChannelId:
+          typeof body.sourceChannelId === 'string' && body.sourceChannelId.trim()
+            ? body.sourceChannelId.trim()
+            : null,
+        sourceChannelName:
+          typeof body.sourceChannelName === 'string' ? body.sourceChannelName : undefined,
+        sourceChannelUrl:
+          typeof body.sourceChannelUrl === 'string' ? body.sourceChannelUrl : undefined,
+        platform: body.platform || sanitizedVideos[0].platform,
+        videos: sanitizedVideos,
+      });
+
+      return res.status(201).json({ ok: true, data: folder });
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể lưu danh sách video vào thư mục.');
+      const status = msg.includes('Không tìm thấy') ? 404 : 400;
+      return sendErr(res, status, 'VIDEO_FOLDER_SAVE_ERROR', msg);
+    }
+  });
+
+  router.patch('/video-folders/:id', (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const existing = getCiVideoFolderById(ownerId, req.params.id);
+      if (!existing) {
+        return sendErr(res, 404, 'VIDEO_FOLDER_NOT_FOUND', 'Không tìm thấy thư mục video.');
+      }
+      if (body.projectId && typeof body.projectId === 'string' && !getCiProjectById(ownerId, body.projectId)) {
+        return sendErr(res, 404, 'PROJECT_NOT_FOUND', 'Không tìm thấy dự án liên kết.');
+      }
+      const updated = updateCiVideoFolder(ownerId, req.params.id, {
+        name: typeof body.name === 'string' ? body.name : undefined,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        projectId: body.projectId !== undefined ? (body.projectId || null) : undefined,
+        removeVideoUrl: typeof body.removeVideoUrl === 'string' ? body.removeVideoUrl : undefined,
+      });
+      return sendOk(res, updated);
+    } catch (err: any) {
+      return sendErr(res, 400, 'VIDEO_FOLDER_UPDATE_ERROR', err?.message || 'Không thể cập nhật thư mục.');
+    }
+  });
+
+  router.delete('/video-folders/:id', (req, res) => {
+    const ownerId = resolveOwnerId(req);
+    const ok = deleteCiVideoFolder(ownerId, req.params.id);
+    if (!ok) {
+      return sendErr(res, 404, 'VIDEO_FOLDER_NOT_FOUND', 'Không tìm thấy thư mục cần xóa.');
+    }
+    return sendOk(res, { deleted: true, id: req.params.id });
   });
 
   return router;

@@ -8,6 +8,7 @@ import {
   Brain,
   CheckCircle2,
   Database,
+  Flame,
   Loader2,
   Plus,
   RefreshCw,
@@ -40,11 +41,15 @@ import {
   syncCiLivePerformanceApi,
 } from '../../lib/channelIntelligenceDb';
 
+import { ChannelPerformanceDetailPanel } from './ChannelPerformanceDetailPanel';
+import type { CiBatchDownloadBridge } from './ChannelIntelligenceWorkspace';
+
 interface PerformanceCenterViewProps {
   initialProjectId?: string | null;
   onClearInitialProject?: () => void;
   onNavigateScreen?: (screen: CiScreenId) => void;
   onDataChanged?: () => void;
+  batchDownloadBridge?: CiBatchDownloadBridge;
 }
 
 const PERIOD_OPTIONS = [
@@ -293,7 +298,11 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
   onClearInitialProject,
   onNavigateScreen,
   onDataChanged,
+  batchDownloadBridge,
 }) => {
+  const [viewMode, setViewMode] = useState<'channels' | 'overview'>(
+    initialProjectId ? 'overview' : 'channels'
+  );
   const [projects, setProjects] = useState<CiProject[]>([]);
   const [accounts, setAccounts] = useState<CiSocialAccount[]>([]);
   const [publishJobs, setPublishJobs] = useState<CiPublishJob[]>([]);
@@ -346,6 +355,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
     if (initialProjectId) {
       setSelectedProjectId(initialProjectId);
       setFormProjectId(initialProjectId);
+      setViewMode('overview');
       onClearInitialProject?.();
     }
   }, [initialProjectId, onClearInitialProject]);
@@ -562,90 +572,138 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Top Bar & Filter Controls */}
-      <div className="rounded-xl bg-white dark:bg-[#0d1224] border border-slate-200 dark:border-white/10 p-4 space-y-3">
+      {/* Top Bar & Mode Switcher */}
+      <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-extrabold text-slate-950 dark:text-white flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              <span>Performance Center · Theo dõi KPI &amp; Vòng lặp học hỏi AI</span>
+            <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-indigo-500 dark:text-indigo-400" />
+              <span>Hiệu suất kênh &amp; Video đang được đề xuất</span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Chỉ tổng hợp dữ liệu thực từ API chính thức (CI-08/CI-09) hoặc bản ghi thực tế do bạn nhập. Mọi tối ưu AI đều qua cổng phê duyệt.
+              Xem chi tiết hiệu suất từng kênh, danh sách video, chỉ số từng video, video đang lên đề xuất và tổng hợp KPI thực tế.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleSyncLiveApi}
-              disabled={syncingApi}
-              className="px-3 py-2 rounded-lg bg-slate-900 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-100 text-white dark:text-slate-950 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-            >
-              {syncingApi ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
-              )}
-              <span>{syncingApi ? 'Đang đồng bộ...' : 'Đồng bộ API thật'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowRecordForm((v) => !v)}
-              className="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Ghi nhận số liệu</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Filter Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200/80 dark:border-white/10">
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={selectedProjectId}
-              onChange={(e) => setSelectedProjectId(e.target.value)}
-              className="rounded-lg bg-slate-50 dark:bg-[#090d1a] border border-slate-200 dark:border-white/15 px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100"
-            >
-              <option value="all">Tất cả dự án kênh</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={platformFilter}
-              onChange={(e) => setPlatformFilter(e.target.value)}
-              className="rounded-lg bg-slate-50 dark:bg-[#090d1a] border border-slate-200 dark:border-white/15 px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100"
-            >
-              <option value="all">Mọi nền tảng</option>
-              <option value="youtube">YouTube</option>
-              <option value="tiktok">TikTok</option>
-              <option value="facebook">Facebook</option>
-            </select>
-          </div>
-
-          <div className="inline-flex rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090d1a] p-0.5">
-            {PERIOD_OPTIONS.map((opt) => (
+            {/* Mode Switcher */}
+            <div className="inline-flex rounded-xl border border-slate-200/80 dark:border-slate-400/20 bg-slate-100/80 dark:bg-slate-900/60 p-1">
               <button
-                key={opt.days}
                 type="button"
-                onClick={() => setPeriodDays(opt.days)}
-                className={`px-3 py-1 rounded-md text-xs font-bold transition cursor-pointer ${
-                  periodDays === opt.days
-                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950'
+                onClick={() => setViewMode('channels')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                  viewMode === 'channels'
+                    ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                {opt.label}
+                <Flame className="w-3.5 h-3.5" />
+                <span>Chi tiết từng kênh &amp; Đề xuất</span>
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setViewMode('overview')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                  viewMode === 'overview'
+                    ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                <span>Tổng quan KPI &amp; AI Học hỏi</span>
+              </button>
+            </div>
+
+            {viewMode === 'overview' && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleSyncLiveApi}
+                  disabled={syncingApi}
+                  className="px-3 py-2 rounded-xl bg-slate-900 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-100 text-white dark:text-slate-950 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {syncingApi ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>{syncingApi ? 'Đang đồng bộ...' : 'Đồng bộ API thật'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowRecordForm((v) => !v)}
+                  className="px-3 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Ghi nhận số liệu</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
+
+        {/* Overview Filter Bar */}
+        {viewMode === 'overview' && (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200/80 dark:border-slate-400/15">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={selectedProjectId}
+                onChange={(e) => setSelectedProjectId(e.target.value)}
+                className="rounded-xl bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-400/20 px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100"
+              >
+                <option value="all">Tất cả dự án kênh</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={platformFilter}
+                onChange={(e) => setPlatformFilter(e.target.value)}
+                className="rounded-xl bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-400/20 px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100"
+              >
+                <option value="all">Mọi nền tảng</option>
+                <option value="youtube">YouTube</option>
+                <option value="tiktok">TikTok</option>
+                <option value="facebook">Facebook</option>
+              </select>
+            </div>
+
+            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-400/20 bg-slate-50 dark:bg-slate-900/70 p-0.5">
+              {PERIOD_OPTIONS.map((opt) => (
+                <button
+                  key={opt.days}
+                  type="button"
+                  onClick={() => setPeriodDays(opt.days)}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    periodDays === opt.days
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Mode 1: Per-Channel Detailed Performance & Recommended Videos */}
+      {viewMode === 'channels' ? (
+        <ChannelPerformanceDetailPanel
+          socialAccounts={accounts}
+          onNavigateScreen={onNavigateScreen}
+          onDataChanged={() => {
+            void loadOverview();
+            onDataChanged?.();
+          }}
+          batchDownloadBridge={batchDownloadBridge}
+        />
+      ) : (
+        <>
 
       {/* Feedback Alerts */}
       {errorMsg && (
@@ -1471,6 +1529,8 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 };

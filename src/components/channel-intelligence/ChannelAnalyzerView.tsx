@@ -4,55 +4,63 @@ import {
   BookmarkCheck,
   BookmarkPlus,
   Brain,
+  CheckCircle2,
   Clapperboard,
+  Download,
   ExternalLink,
+  FolderOpen,
+  FolderPlus,
   GitCompare,
   Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
   SearchCheck,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   CiChannelComparisonResult,
   CiProject,
   CiReferenceChannel,
   CiSignalVideo,
+  CiVideoFolder,
 } from '../../types/channelIntelligence';
+import type { OutputFormat, QueueVideoItem, WatermarkMode } from '../../types/bilibili';
 import {
   addCiReferenceVideo,
   analyzeCiChannel,
   ciApiFetch,
   compareCiChannels,
+  deleteCiVideoFolderApi,
   fetchCiProjects,
   fetchCiReferenceChannels,
+  fetchCiVideoFolders,
+  fetchFullCiChannelVideosApi,
+  saveCiVideoFolderApi,
+  updateCiVideoFolderApi,
 } from '../../lib/channelIntelligenceDb';
+import type { CiBatchDownloadBridge } from './ChannelIntelligenceWorkspace';
 
 interface ChannelAnalyzerViewProps {
   initialChannelId?: string | null;
   onClearInitialChannel?: () => void;
   onOpenStudioWithIdea: (ideaPrompt: string, projectName: string) => void;
   onDataChanged: () => void;
+  batchDownloadBridge?: CiBatchDownloadBridge;
 }
 
 type AnalyzerTabId =
   | 'overview'
-  | 'positioning'
   | 'videos'
+  | 'folders'
+  | 'positioning'
   | 'cadence'
   | 'hooks'
   | 'swot'
   | 'revenue'
   | 'compare';
-
-const ANALYZER_TABS: { id: AnalyzerTabId; label: string }[] = [
-  { id: 'overview', label: '1. Tổng quan & Điểm' },
-  { id: 'positioning', label: '2. Chủ đề & Định vị' },
-  { id: 'videos', label: '3. Video & Hiệu suất' },
-  { id: 'cadence', label: '4. Tần suất & Định dạng' },
-  { id: 'hooks', label: '5. Hook & Cấu trúc' },
-  { id: 'swot', label: '6. Mạnh / Yếu / Cơ hội' },
-  { id: 'revenue', label: '7. Ước tính doanh thu' },
-  { id: 'compare', label: '8. So sánh (2–10 kênh)' },
-];
 
 function formatNum(n?: number | null): string {
   if (n === null || n === undefined || !Number.isFinite(n) || n <= 0) return '—';
@@ -63,9 +71,34 @@ function formatNum(n?: number | null): string {
 
 function formatDuration(sec?: number): string {
   if (!sec || !Number.isFinite(sec)) return '—';
-  const m = Math.floor(sec / 60);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
   const s = Math.round(sec % 60);
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function sanitizeFolderSlug(name: string): string {
+  return name
+    .replace(/[\\/:*?"<>|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 60);
+}
+
+function findMatchingQueueItem(
+  queueItems: QueueVideoItem[],
+  videoUrl: string,
+  videoId?: string
+): QueueVideoItem | undefined {
+  const normUrl = videoUrl.trim().toLowerCase();
+  for (let i = queueItems.length - 1; i >= 0; i -= 1) {
+    const q = queueItems[i];
+    if (q.sourceUrl && q.sourceUrl.trim().toLowerCase() === normUrl) return q;
+    if (videoId && q.bvid && q.bvid.toLowerCase() === videoId.toLowerCase()) return q;
+    if (videoId && q.sourceUrl && q.sourceUrl.includes(videoId)) return q;
+  }
+  return undefined;
 }
 
 export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
@@ -73,27 +106,55 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   onClearInitialChannel,
   onOpenStudioWithIdea,
   onDataChanged,
+  batchDownloadBridge,
 }) => {
   const [channels, setChannels] = useState<CiReferenceChannel[]>([]);
   const [projects, setProjects] = useState<CiProject[]>([]);
+  const [folders, setFolders] = useState<CiVideoFolder[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<AnalyzerTabId>('overview');
+  const [activeTab, setActiveTab] = useState<AnalyzerTabId>('videos');
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [comparison, setComparison] = useState<CiChannelComparisonResult | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
+  const [fetchingMoreVideos, setFetchingMoreVideos] = useState(false);
   const [comparing, setComparing] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  // Form inputs
+  // Channel Analyzer Form
   const [channelUrl, setChannelUrl] = useState('');
   const [market, setMarket] = useState('Việt Nam / Quốc tế');
+  const [initialMaxVideos, setInitialMaxVideos] = useState<number>(50);
   const [userContextNotes, setUserContextNotes] = useState('');
   const [memoryProjectId, setMemoryProjectId] = useState('');
   const [pushingMemory, setPushingMemory] = useState(false);
   const [savingVideoId, setSavingVideoId] = useState<string | null>(null);
+
+  // Channel Videos Filter / Sort / Selection
+  const [videoSearch, setVideoSearch] = useState('');
+  const [videoFormatFilter, setVideoFormatFilter] = useState<'all' | 'shorts' | 'long'>('all');
+  const [videoSort, setVideoSort] = useState<'default' | 'views' | 'outlier' | 'duration'>('default');
+  const [selectedVideoUrls, setSelectedVideoUrls] = useState<string[]>([]);
+  const [scanLimit, setScanLimit] = useState<number>(100);
+  const [downloadingBatch, setDownloadingBatch] = useState(false);
+  const [localSubfolder, setLocalSubfolder] = useState('');
+
+  // Save to Folder / Project Modal
+  const [showSaveFolderModal, setShowSaveFolderModal] = useState(false);
+  const [saveFolderMode, setSaveFolderMode] = useState<'new' | 'existing'>('new');
+  const [targetFolderId, setTargetFolderId] = useState('');
+  const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderDesc, setNewFolderDesc] = useState('');
+  const [newFolderProjectId, setNewFolderProjectId] = useState('');
+  const [savingFolder, setSavingFolder] = useState(false);
+
+  // Saved Folders Browser
+  const [folderFilterProject, setFolderFilterProject] = useState('all');
+  const [folderSearch, setFolderSearch] = useState('');
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
+  const [selectedFolderVideoUrls, setSelectedFolderVideoUrls] = useState<string[]>([]);
 
   // Revenue tab local simulator
   const [simViews, setSimViews] = useState<number>(100000);
@@ -102,12 +163,14 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [chList, projRes] = await Promise.all([
+      const [chList, projRes, folderList] = await Promise.all([
         fetchCiReferenceChannels(),
         fetchCiProjects({ page: 1 }),
+        fetchCiVideoFolders(),
       ]);
       setChannels(chList);
       setProjects(projRes.data || []);
+      setFolders(folderList);
       if (initialChannelId && chList.some((c) => c.id === initialChannelId)) {
         setSelectedId(initialChannelId);
         onClearInitialChannel?.();
@@ -117,12 +180,15 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       if (!memoryProjectId && (projRes.data || []).length > 0) {
         setMemoryProjectId(projRes.data![0].id);
       }
+      if (!activeFolderId && folderList.length > 0) {
+        setActiveFolderId(folderList[0].id);
+      }
     } catch (err: any) {
       setError(err?.message || 'Không thể tải danh sách kênh đã phân tích.');
     } finally {
       setLoading(false);
     }
-  }, [initialChannelId, onClearInitialChannel, selectedId, memoryProjectId]);
+  }, [initialChannelId, onClearInitialChannel, selectedId, memoryProjectId, activeFolderId]);
 
   useEffect(() => {
     void loadData();
@@ -137,8 +203,66 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     if (selectedChannel) {
       setSimViews(selectedChannel.revenueEstimate.eligibleMonetizedViews || 100000);
       setSimRpmBase(selectedChannel.revenueEstimate.rpmBaseUsd || 1.0);
+      setSelectedVideoUrls([]);
+      setLocalSubfolder(sanitizeFolderSlug(selectedChannel.channelName));
     }
   }, [selectedChannel?.id]);
+
+  const filteredChannelVideos = useMemo(() => {
+    if (!selectedChannel) return [];
+    const q = videoSearch.trim().toLowerCase();
+    const median = selectedChannel.observedMetrics.medianViews || 1;
+    let list = [...(selectedChannel.sampledVideos || [])];
+
+    if (videoFormatFilter === 'shorts') {
+      list = list.filter(
+        (v) => (typeof v.durationSec === 'number' && v.durationSec > 0 && v.durationSec <= 65) || /\/shorts\//i.test(v.url)
+      );
+    } else if (videoFormatFilter === 'long') {
+      list = list.filter(
+        (v) => !(typeof v.durationSec === 'number' && v.durationSec > 0 && v.durationSec <= 65) && !/\/shorts\//i.test(v.url)
+      );
+    }
+
+    if (q) {
+      list = list.filter((v) => v.title.toLowerCase().includes(q));
+    }
+
+    if (videoSort === 'views') {
+      list.sort((a, b) => (b.views || 0) - (a.views || 0));
+    } else if (videoSort === 'outlier') {
+      list.sort((a, b) => (b.views || 0) / median - (a.views || 0) / median);
+    } else if (videoSort === 'duration') {
+      list.sort((a, b) => (b.durationSec || 0) - (a.durationSec || 0));
+    }
+    return list;
+  }, [selectedChannel, videoSearch, videoFormatFilter, videoSort]);
+
+  const filteredFolders = useMemo(() => {
+    const q = folderSearch.trim().toLowerCase();
+    return folders.filter((f) => {
+      if (folderFilterProject !== 'all') {
+        if (folderFilterProject === 'unassigned' && f.projectId) return false;
+        if (folderFilterProject !== 'unassigned' && f.projectId !== folderFilterProject) return false;
+      }
+      if (q) {
+        const hay = `${f.name} ${f.description} ${f.sourceChannelName}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [folders, folderFilterProject, folderSearch]);
+
+  const activeFolder = useMemo(
+    () => filteredFolders.find((f) => f.id === activeFolderId) || filteredFolders[0] || null,
+    [filteredFolders, activeFolderId]
+  );
+
+  const projectNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) map.set(p.id, p.name);
+    return map;
+  }, [projects]);
 
   const handleAnalyze = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -155,20 +279,182 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
         market,
         userContextNotes: userContextNotes.trim() || undefined,
         saveToLibrary: true,
+        maxVideos: initialMaxVideos,
       });
       setChannels((prev) => [ch, ...prev]);
       setSelectedId(ch.id);
-      setActiveTab('overview');
+      setActiveTab('videos');
       setChannelUrl('');
       setUserContextNotes('');
       setNotice(
-        `Đã phân tích "${ch.channelName}" (${ch.observedMetrics.sampledVideoCount} video mẫu · Tổng điểm ${ch.scoreBreakdown.overallScore}/100).`
+        `Đã phân tích "${ch.channelName}" và thu thập ${ch.sampledVideos.length} video · Tổng điểm ${ch.scoreBreakdown.overallScore}/100.`
       );
       onDataChanged();
     } catch (err: any) {
       setError(err?.message || 'Lỗi khi phân tích kênh.');
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const handleFetchMoreVideos = async () => {
+    if (!selectedChannel) return;
+    setError('');
+    setNotice('');
+    setFetchingMoreVideos(true);
+    try {
+      const updated = await fetchFullCiChannelVideosApi(selectedChannel.id, scanLimit);
+      setChannels((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      setNotice(
+        `Đã quét lại kênh "${updated.channelName}": hiện có ${updated.sampledVideos.length} video sẵn sàng tải hoặc lưu thư mục.`
+      );
+      onDataChanged();
+    } catch (err: any) {
+      setError(err?.message || 'Không thể quét thêm video của kênh này.');
+    } finally {
+      setFetchingMoreVideos(false);
+    }
+  };
+
+  const toggleVideoUrlSelection = (url: string) => {
+    setSelectedVideoUrls((prev) =>
+      prev.includes(url) ? prev.filter((u) => u !== url) : [...prev, url]
+    );
+  };
+
+  const handleSelectAllFiltered = () => {
+    setSelectedVideoUrls(filteredChannelVideos.map((v) => v.url));
+  };
+
+  const handleSelectTop10Views = () => {
+    const top10 = [...filteredChannelVideos]
+      .sort((a, b) => (b.views || 0) - (a.views || 0))
+      .slice(0, 10)
+      .map((v) => v.url);
+    setSelectedVideoUrls(top10);
+  };
+
+  const handleBatchDownloadVideos = async (urls: string[], subfolderLabel?: string, openTab = false) => {
+    if (!batchDownloadBridge) {
+      setError('Bộ tải hàng loạt chưa được kết nối.');
+      return;
+    }
+    if (urls.length === 0) {
+      setError('Vui lòng tick chọn ít nhất 1 video cần tải.');
+      return;
+    }
+    setError('');
+    setNotice('');
+    setDownloadingBatch(true);
+    try {
+      const targetSub = sanitizeFolderSlug(subfolderLabel || localSubfolder || selectedChannel?.channelName || '');
+      const result = await batchDownloadBridge.onBatchDownloadUrls(urls, {
+        subfolder: targetSub || undefined,
+        autoStart: true,
+        openDownloadTab: openTab,
+      });
+      if (result.addedCount > 0) {
+        setNotice(
+          `Đã đưa ${result.addedCount} video vào hàng đợi tải tự động${targetSub ? ` (thư mục: ${targetSub})` : ''}${
+            result.errorCount > 0 ? ` · ${result.errorCount} link lỗi` : ''
+          }.`
+        );
+      } else {
+        setError('Không thể phân tích link để tải. Kiểm tra Cookie nền tảng trong Cấu hình chung.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Lỗi khi gửi video vào hàng đợi tải hàng loạt.');
+    } finally {
+      setDownloadingBatch(false);
+    }
+  };
+
+  const openSaveFolderDialog = () => {
+    if (!selectedChannel) return;
+    if (selectedVideoUrls.length === 0 && filteredChannelVideos.length === 0) {
+      setError('Kênh chưa có video nào để lưu vào thư mục.');
+      return;
+    }
+    setNewFolderName(`${selectedChannel.channelName} - Nguồn ý tưởng`);
+    setNewFolderDesc(`Danh sách video từ kênh ${selectedChannel.channelName} (${selectedChannel.platform.toUpperCase()})`);
+    setNewFolderProjectId(selectedChannel.projectId || '');
+    setSaveFolderMode('new');
+    if (folders.length > 0 && !targetFolderId) {
+      setTargetFolderId(folders[0].id);
+    }
+    setShowSaveFolderModal(true);
+  };
+
+  const handleConfirmSaveFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedChannel) return;
+    const videosToSave =
+      selectedVideoUrls.length > 0
+        ? selectedChannel.sampledVideos.filter((v) => selectedVideoUrls.includes(v.url))
+        : filteredChannelVideos;
+    if (videosToSave.length === 0) {
+      setError('Không có video nào để lưu.');
+      return;
+    }
+
+    setSavingFolder(true);
+    setError('');
+    try {
+      const saved = await saveCiVideoFolderApi({
+        folderId: saveFolderMode === 'existing' ? targetFolderId : null,
+        name: saveFolderMode === 'new' ? newFolderName.trim() : undefined,
+        description: newFolderDesc.trim() || undefined,
+        projectId: newFolderProjectId || null,
+        sourceChannelId: selectedChannel.id,
+        sourceChannelName: selectedChannel.channelName,
+        sourceChannelUrl: selectedChannel.channelUrl,
+        platform: selectedChannel.platform,
+        videos: videosToSave,
+      });
+      setFolders((prev) => [saved, ...prev.filter((f) => f.id !== saved.id)]);
+      setActiveFolderId(saved.id);
+      setShowSaveFolderModal(false);
+      setNotice(
+        `Đã lưu ${videosToSave.length} video vào thư mục "${saved.name}" (tổng ${saved.videos.length} video).`
+      );
+      onDataChanged();
+    } catch (err: any) {
+      setError(err?.message || 'Không thể lưu danh sách video vào thư mục.');
+    } finally {
+      setSavingFolder(false);
+    }
+  };
+
+  const handleAssignFolderProject = async (folderId: string, projectId: string) => {
+    try {
+      const updated = await updateCiVideoFolderApi(folderId, {
+        projectId: projectId || null,
+      });
+      setFolders((prev) => prev.map((f) => (f.id === folderId ? updated : f)));
+      setNotice(`Đã cập nhật dự án cho thư mục "${updated.name}".`);
+    } catch (err: any) {
+      setError(err?.message || 'Không thể cập nhật dự án cho thư mục.');
+    }
+  };
+
+  const handleRemoveVideoFromFolder = async (folderId: string, videoUrl: string) => {
+    try {
+      const updated = await updateCiVideoFolderApi(folderId, { removeVideoUrl: videoUrl });
+      setFolders((prev) => prev.map((f) => (f.id === folderId ? updated : f)));
+      setSelectedFolderVideoUrls((prev) => prev.filter((u) => u !== videoUrl));
+    } catch (err: any) {
+      setError(err?.message || 'Không thể xóa video khỏi thư mục.');
+    }
+  };
+
+  const handleDeleteFolder = async (folderId: string) => {
+    try {
+      await deleteCiVideoFolderApi(folderId);
+      setFolders((prev) => prev.filter((f) => f.id !== folderId));
+      if (activeFolderId === folderId) setActiveFolderId(null);
+      setNotice('Đã xóa thư mục video.');
+    } catch (err: any) {
+      setError(err?.message || 'Không thể xóa thư mục.');
     }
   };
 
@@ -260,7 +546,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
         tags: [selectedChannel.platform, selectedChannel.channelName],
         notes: `Video mẫu từ phân tích kênh ${selectedChannel.channelName}.`,
       });
-      setNotice(`Đã lưu "${video.title.slice(0, 60)}" vào Thư viện tham khảo (CI-06).`);
+      setNotice(`Đã lưu "${video.title.slice(0, 60)}" vào Thư viện tham khảo.`);
     } catch (err: any) {
       setError(err?.message || 'Không thể lưu video mẫu.');
     } finally {
@@ -273,20 +559,34 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     [channels, compareIds]
   );
 
+  const analyzerTabs: { id: AnalyzerTabId; label: string }[] = [
+    { id: 'videos', label: `Video kênh & Tải (${selectedChannel?.sampledVideos.length || 0})` },
+    { id: 'folders', label: `Thư mục đã lưu (${folders.length})` },
+    { id: 'overview', label: 'Tổng quan & Điểm' },
+    { id: 'positioning', label: 'Chủ đề & Định vị' },
+    { id: 'cadence', label: 'Tần suất & Định dạng' },
+    { id: 'hooks', label: 'Hook & Cấu trúc' },
+    { id: 'swot', label: 'Mạnh / Yếu / Cơ hội' },
+    { id: 'revenue', label: 'Ước tính doanh thu' },
+    { id: 'compare', label: `So sánh (${compareIds.length})` },
+  ];
+
+  const queueItems = batchDownloadBridge?.queueItems || [];
+
   return (
     <div className="space-y-4">
-      {/* Channel URL Analyzer Bar */}
+      {/* Top Channel Analyzer Input Form */}
       <form
         onSubmit={handleAnalyze}
-        className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3"
+        className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 sm:p-5 space-y-3"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Phân tích kênh chuyên sâu (8 Tab) & So sánh đối thủ
+            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+              Phân tích kênh, Quét danh sách video &amp; Tải hàng loạt
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Trích xuất dữ liệu video công khai, tính chỉ số quan sát thực và chấm điểm 6 trọng số (Mục 5.3A) bằng Channel Analyst AI.
+              Dán link kênh để AI chấm điểm 6 tiêu chí, tự động lấy danh sách video của kênh, tải hàng loạt hoặc lưu vào thư mục/dự án riêng.
             </p>
           </div>
 
@@ -294,10 +594,14 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
             type="button"
             disabled={compareIds.length < 2 || comparing}
             onClick={() => void handleRunCompare()}
-            className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white/10 hover:bg-violet-600 dark:hover:bg-violet-600 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition"
           >
-            {comparing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <GitCompare className="w-3.5 h-3.5" />}
-            <span>So sánh {compareIds.length} kênh đã chọn</span>
+            {comparing ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <GitCompare className="w-3.5 h-3.5" />
+            )}
+            <span>So sánh {compareIds.length} kênh</span>
           </button>
         </div>
 
@@ -310,9 +614,25 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
               type="text"
               value={channelUrl}
               onChange={(e) => setChannelUrl(e.target.value)}
-              placeholder="https://www.youtube.com/@handle hoặc link kênh..."
-              className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              placeholder="https://www.youtube.com/@handle/videos hoặc link kênh..."
+              className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-violet-500/40"
             />
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+              Số video quét
+            </label>
+            <select
+              value={initialMaxVideos}
+              onChange={(e) => setInitialMaxVideos(Number(e.target.value))}
+              className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-white"
+            >
+              <option value={30}>30 video mới nhất</option>
+              <option value={50}>50 video mới nhất</option>
+              <option value={100}>100 video mới nhất</option>
+              <option value={200}>200 video (tối đa)</option>
+            </select>
           </div>
 
           <div className="md:col-span-2">
@@ -322,7 +642,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
             <select
               value={market}
               onChange={(e) => setMarket(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+              className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-white"
             >
               <option value="Việt Nam">Việt Nam</option>
               <option value="Hoa Kỳ (US)">Hoa Kỳ (US)</option>
@@ -331,63 +651,63 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
             </select>
           </div>
 
-          <div className="md:col-span-3">
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              Ghi chú bối cảnh (tùy chọn)
-            </label>
+          <div className="md:col-span-3 flex items-end gap-2">
             <input
               type="text"
               value={userContextNotes}
               onChange={(e) => setUserContextNotes(e.target.value)}
-              placeholder="Mô tả thêm nếu kênh bị giới hạn quét..."
-              className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+              placeholder="Ghi chú (tùy chọn)"
+              className="flex-1 min-w-0 px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-white"
             />
-          </div>
-
-          <div className="md:col-span-2 flex items-end">
             <button
               type="submit"
               disabled={analyzing}
-              className="w-full py-2 px-4 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="py-2 px-4 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-500 hover:brightness-110 disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
             >
-              {analyzing ? <Loader2 className="w-4 h-4 animate-spin" /> : <SearchCheck className="w-4 h-4" />}
+              {analyzing ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <SearchCheck className="w-4 h-4" />
+              )}
               <span>{analyzing ? 'Đang quét...' : 'Phân tích'}</span>
             </button>
           </div>
         </div>
 
         {error && (
-          <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 rounded-lg px-3 py-2">
+          <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3.5 py-2">
             {error}
           </div>
         )}
         {notice && (
-          <div className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 rounded-lg px-3 py-2">
+          <div className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-xl px-3.5 py-2">
             {notice}
           </div>
         )}
       </form>
 
-      {/* Main Layout */}
+      {/* Main Split Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* Left List of Analyzed Channels */}
-        <div className="lg:col-span-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        {/* Left Sidebar: Analyzed Channels */}
+        <div className="lg:col-span-3 glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200/80 dark:border-slate-400/15 flex items-center justify-between">
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
               Kênh đã phân tích ({channels.length})
             </h3>
-            <span className="text-[11px] text-slate-500">Tick để so sánh</span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">Tick so sánh</span>
           </div>
 
           {loading ? (
-            <div className="p-6 text-center text-xs text-slate-500">Đang tải danh sách kênh...</div>
+            <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+              Đang tải danh sách kênh...
+            </div>
           ) : channels.length === 0 ? (
             <div className="p-6 text-center space-y-2 text-xs text-slate-500 dark:text-slate-400">
               <SearchCheck className="w-7 h-7 mx-auto text-slate-400" />
-              <p>Dán link kênh YouTube, TikTok, Facebook hoặc Bilibili ở trên để bắt đầu phân tích.</p>
+              <p>Dán link kênh ở trên để bắt đầu phân tích và quét danh sách video.</p>
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[700px] overflow-y-auto">
+            <div className="divide-y divide-slate-200/60 dark:divide-slate-400/10 max-h-[720px] overflow-y-auto">
               {channels.map((ch) => {
                 const active = selectedChannel?.id === ch.id;
                 const checked = compareIds.includes(ch.id);
@@ -397,8 +717,8 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                     onClick={() => setSelectedId(ch.id)}
                     className={`p-3 cursor-pointer transition-colors flex items-start gap-2.5 ${
                       active
-                        ? 'bg-orange-50/70 dark:bg-orange-500/10'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                        ? 'bg-violet-500/10 dark:bg-violet-500/20'
+                        : 'hover:bg-slate-100/70 dark:hover:bg-white/[0.03]'
                     }`}
                   >
                     <input
@@ -407,7 +727,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       onClick={(e) => e.stopPropagation()}
                       onChange={() => toggleCompareId(ch.id)}
                       aria-label={`Chọn so sánh ${ch.channelName}`}
-                      className="mt-1 rounded border-slate-300 text-orange-500 focus:ring-orange-500 cursor-pointer"
+                      className="mt-1 rounded border-slate-300 dark:border-slate-600 text-violet-600 focus:ring-violet-500 cursor-pointer"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
@@ -416,12 +736,12 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
                         <span className="uppercase">{ch.platform}</span>
                         <span>·</span>
-                        <span className="font-mono tabular-nums font-semibold text-orange-600 dark:text-orange-400">
+                        <span className="font-mono tabular-nums font-semibold text-violet-600 dark:text-violet-300">
                           {ch.scoreBreakdown.overallScore}/100
                         </span>
                         <span>·</span>
                         <span className="font-mono tabular-nums">
-                          {ch.observedMetrics.sampledVideoCount} vid
+                          {ch.sampledVideos.length} video
                         </span>
                       </div>
                     </div>
@@ -432,7 +752,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         void handleDeleteChannel(ch.id);
                       }}
                       title="Xóa kênh"
-                      className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                      className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -443,27 +763,39 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
           )}
         </div>
 
-        {/* Right 8-Tab Analysis Viewport */}
+        {/* Right Detail & Videos Viewport */}
         <div className="lg:col-span-9 space-y-4">
-          {!selectedChannel && activeTab !== 'compare' ? (
-            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-10 text-center text-sm text-slate-500">
-              Chọn một kênh ở danh sách bên trái hoặc phân tích kênh mới để xem đầy đủ 8 tab chuyên sâu.
+          {!selectedChannel && activeTab !== 'compare' && activeTab !== 'folders' ? (
+            <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-10 text-center space-y-3">
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                Chọn một kênh bên trái hoặc dán link kênh mới ở trên để xem danh sách video, tải hàng loạt và phân tích AI.
+              </p>
+              {folders.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('folders')}
+                  className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Xem {folders.length} thư mục video đã lưu</span>
+                </button>
+              )}
             </div>
           ) : (
-            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
               {/* Channel Header */}
               {selectedChannel && (
-                <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-start justify-between gap-4">
+                <div className="p-4 sm:p-5 border-b border-slate-200/80 dark:border-slate-400/15 flex flex-wrap items-start justify-between gap-4">
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-lg font-bold text-slate-900 dark:text-white truncate">
+                      <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white truncate">
                         {selectedChannel.channelName}
                       </h3>
                       <a
                         href={selectedChannel.channelUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="text-xs text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                        className="text-xs text-violet-600 dark:text-cyan-400 hover:underline inline-flex items-center gap-1"
                       >
                         <span>Mở kênh</span>
                         <ExternalLink className="w-3 h-3" />
@@ -473,15 +805,15 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       <span className="uppercase font-medium">{selectedChannel.platform}</span>
                       <span>·</span>
                       <span className="font-mono tabular-nums">
-                        {selectedChannel.observedMetrics.sampledVideoCount} video mẫu
+                        {selectedChannel.sampledVideos.length} video đã lấy
                       </span>
                       <span>·</span>
                       <span className="font-mono tabular-nums">
-                        Điểm tổng {selectedChannel.scoreBreakdown.overallScore}/100
+                        Điểm {selectedChannel.scoreBreakdown.overallScore}/100
                       </span>
                       <span>·</span>
                       <span className="font-mono tabular-nums">
-                        Độ tin cậy {selectedChannel.trustMeta.confidenceScore}%
+                        Sub {formatNum(selectedChannel.subscriberCount)}
                       </span>
                     </div>
                   </div>
@@ -490,10 +822,10 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleToggleLibrary(selectedChannel)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border cursor-pointer ${
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border cursor-pointer transition ${
                         selectedChannel.savedToLibrary
-                          ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40'
-                          : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                          : 'bg-slate-100/80 dark:bg-white/5 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10'
                       }`}
                     >
                       {selectedChannel.savedToLibrary ? (
@@ -501,7 +833,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       ) : (
                         <Bookmark className="w-3.5 h-3.5" />
                       )}
-                      <span>{selectedChannel.savedToLibrary ? 'Đã lưu CI-06' : 'Lưu vào CI-06'}</span>
+                      <span>{selectedChannel.savedToLibrary ? 'Đã lưu mẫu' : 'Lưu thư viện mẫu'}</span>
                     </button>
 
                     {projects.length > 0 && (
@@ -509,7 +841,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         <select
                           value={memoryProjectId}
                           onChange={(e) => setMemoryProjectId(e.target.value)}
-                          className="px-2 py-1.5 rounded-lg text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 max-w-[150px]"
+                          className="px-2.5 py-1.5 rounded-xl text-xs bg-white/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-white max-w-[145px]"
                         >
                           {projects.map((p) => (
                             <option key={p.id} value={p.id}>
@@ -521,10 +853,10 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                           type="button"
                           disabled={pushingMemory}
                           onClick={() => void handlePushMemory()}
-                          className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
                         >
                           <Brain className="w-3.5 h-3.5" />
-                          <span>Lưu Trí nhớ</span>
+                          <span>Ghi Trí nhớ</span>
                         </button>
                       </div>
                     )}
@@ -532,18 +864,18 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                 </div>
               )}
 
-              {/* 8-Tab Bar */}
-              <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 overflow-x-auto bg-slate-50/70 dark:bg-slate-950/60">
+              {/* Clean Sub-Tabs Bar */}
+              <div className="px-4 py-2 border-b border-slate-200/80 dark:border-slate-400/15 overflow-x-auto bg-slate-50/70 dark:bg-white/[0.02]">
                 <div className="flex items-center gap-1 min-w-max">
-                  {ANALYZER_TABS.map((t) => (
+                  {analyzerTabs.map((t) => (
                     <button
                       key={t.id}
                       type="button"
                       onClick={() => setActiveTab(t.id)}
-                      className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                         activeTab === t.id
-                          ? 'bg-slate-900 dark:bg-orange-500 text-white'
-                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                          ? 'bg-violet-600 text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/8'
                       }`}
                     >
                       {t.label}
@@ -553,11 +885,700 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
               </div>
 
               {/* Tab Content */}
-              <div className="p-5 space-y-5">
-                {/* TAB 1: Overview & 6-Criteria Score */}
+              <div className="p-4 sm:p-5 space-y-4">
+                {/* TAB: CHANNEL VIDEO LIST + INLINE BATCH DOWNLOAD + SAVE TO FOLDER */}
+                {activeTab === 'videos' && selectedChannel && (
+                  <div className="space-y-4">
+                    {/* Inline Batch Download & Folder Action Bar */}
+                    <div className="rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15 p-3.5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            Tải hàng loạt trực tiếp ({selectedVideoUrls.length} đã chọn)
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-slate-500 dark:text-slate-400">
+                            Trung vị kênh: <strong className="font-mono tabular-nums text-slate-800 dark:text-slate-200">{formatNum(selectedChannel.observedMetrics.medianViews)}</strong> views
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <select
+                            value={scanLimit}
+                            onChange={(e) => setScanLimit(Number(e.target.value))}
+                            className="px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                            title="Số video muốn quét thêm từ kênh"
+                          >
+                            <option value={50}>Quét 50 video</option>
+                            <option value={100}>Quét 100 video</option>
+                            <option value={200}>Quét 200 video</option>
+                          </select>
+                          <button
+                            type="button"
+                            disabled={fetchingMoreVideos}
+                            onClick={() => void handleFetchMoreVideos()}
+                            className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-white/5 hover:bg-slate-100 dark:hover:bg-white/10 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${fetchingMoreVideos ? 'animate-spin' : ''}`} />
+                            <span>{fetchingMoreVideos ? 'Đang quét...' : 'Quét thêm video kênh'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Download Settings Row (Mirrors GaConPro Batch Download Tab) */}
+                      {batchDownloadBridge && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-12 gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-400/10 items-center">
+                          <div className="lg:col-span-2">
+                            <select
+                              value={batchDownloadBridge.globalQn}
+                              onChange={(e) => batchDownloadBridge.onChangeQn(Number(e.target.value))}
+                              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                              title="Chất lượng tải"
+                            >
+                              <option value={120}>4K / Cao nhất</option>
+                              <option value={112}>1080P60 / HD+</option>
+                              <option value={80}>1080P HD</option>
+                              <option value={64}>720P</option>
+                              <option value={32}>480P</option>
+                            </select>
+                          </div>
+
+                          <div className="lg:col-span-2">
+                            <select
+                              value={batchDownloadBridge.globalFormat}
+                              onChange={(e) =>
+                                batchDownloadBridge.onChangeFormat(e.target.value as OutputFormat)
+                              }
+                              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                              title="Định dạng đầu ra"
+                            >
+                              <option value="mp4">Video MP4</option>
+                              <option value="mp3">Âm thanh MP3</option>
+                            </select>
+                          </div>
+
+                          <div className="lg:col-span-2">
+                            <select
+                              value={batchDownloadBridge.globalWatermark}
+                              onChange={(e) =>
+                                batchDownloadBridge.onChangeWatermark(
+                                  e.target.value as WatermarkMode
+                                )
+                              }
+                              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                              title="Chế độ xóa logo"
+                            >
+                              <option value="none">Giữ gốc</option>
+                              <option value="crop">Cắt viền logo</option>
+                              <option value="delogo">Làm mờ logo</option>
+                            </select>
+                          </div>
+
+                          <div className="col-span-2 sm:col-span-2 lg:col-span-3">
+                            <input
+                              type="text"
+                              value={localSubfolder}
+                              onChange={(e) => setLocalSubfolder(e.target.value)}
+                              placeholder="Tên thư mục lưu file..."
+                              className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                            />
+                          </div>
+
+                          <div className="col-span-2 sm:col-span-4 lg:col-span-3 flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={
+                                downloadingBatch ||
+                                batchDownloadBridge.isInspecting ||
+                                selectedVideoUrls.length === 0
+                              }
+                              onClick={() =>
+                                void handleBatchDownloadVideos(selectedVideoUrls, localSubfolder, false)
+                              }
+                              className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                            >
+                              {downloadingBatch || batchDownloadBridge.isInspecting ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Download className="w-3.5 h-3.5" />
+                              )}
+                              <span>Tải ({selectedVideoUrls.length})</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={openSaveFolderDialog}
+                              className="py-1.5 px-2.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              title="Lưu danh sách video vào Thư mục hoặc Dự án riêng"
+                            >
+                              <FolderPlus className="w-3.5 h-3.5" />
+                              <span>Lưu thư mục</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Filter & Quick Select Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={videoSearch}
+                            onChange={(e) => setVideoSearch(e.target.value)}
+                            placeholder="Tìm theo tiêu đề video..."
+                            className="pl-8 pr-3 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 w-52"
+                          />
+                        </div>
+
+                        <select
+                          value={videoFormatFilter}
+                          onChange={(e) =>
+                            setVideoFormatFilter(e.target.value as 'all' | 'shorts' | 'long')
+                          }
+                          className="px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                        >
+                          <option value="all">Tất cả định dạng</option>
+                          <option value="shorts">Video ngắn (&le;65s)</option>
+                          <option value="long">Video dài (&gt;65s)</option>
+                        </select>
+
+                        <select
+                          value={videoSort}
+                          onChange={(e) =>
+                            setVideoSort(
+                              e.target.value as 'default' | 'views' | 'outlier' | 'duration'
+                            )
+                          }
+                          className="px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                        >
+                          <option value="default">Thứ tự kênh (Mới nhất)</option>
+                          <option value="views">Lượt xem cao nhất</option>
+                          <option value="outlier">Bứt phá so trung vị</option>
+                          <option value="duration">Thời lượng dài nhất</option>
+                        </select>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={handleSelectAllFiltered}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200/70 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+                        >
+                          Chọn tất cả ({filteredChannelVideos.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSelectTop10Views}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200/70 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+                        >
+                          Top 10 view
+                        </button>
+                        {selectedVideoUrls.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedVideoUrls([])}
+                            className="px-2 py-1 rounded-lg text-slate-500 hover:text-rose-500 cursor-pointer"
+                          >
+                            Bỏ chọn
+                          </button>
+                        )}
+                        {batchDownloadBridge && (
+                          <button
+                            type="button"
+                            onClick={batchDownloadBridge.onOpenDownloadTab}
+                            className="px-2.5 py-1 rounded-lg text-violet-600 dark:text-cyan-400 hover:underline font-medium cursor-pointer"
+                          >
+                            Mở tab Tải hàng loạt →
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Video List Table */}
+                    {filteredChannelVideos.length === 0 ? (
+                      <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-700 rounded-xl">
+                        Không có video nào khớp bộ lọc. Hãy thử bấm <strong>Quét thêm video kênh</strong> hoặc bỏ từ khóa tìm kiếm.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto border border-slate-200/80 dark:border-slate-400/15 rounded-xl">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="bg-slate-50/90 dark:bg-white/[0.03] border-b border-slate-200/80 dark:border-slate-400/15 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                              <th className="py-2.5 pl-3 pr-2 w-8">
+                                <input
+                                  type="checkbox"
+                                  checked={
+                                    filteredChannelVideos.length > 0 &&
+                                    filteredChannelVideos.every((v) =>
+                                      selectedVideoUrls.includes(v.url)
+                                    )
+                                  }
+                                  onChange={(e) => {
+                                    if (e.target.checked) handleSelectAllFiltered();
+                                    else setSelectedVideoUrls([]);
+                                  }}
+                                  className="rounded border-slate-300 dark:border-slate-600 text-violet-600 cursor-pointer"
+                                />
+                              </th>
+                              <th className="py-2.5 pr-3 font-semibold">Video</th>
+                              <th className="py-2.5 px-2 font-semibold text-right">Lượt xem</th>
+                              <th className="py-2.5 px-2 font-semibold text-right">So trung vị</th>
+                              <th className="py-2.5 px-2 font-semibold text-right">Thời lượng</th>
+                              <th className="py-2.5 pl-2 pr-3 font-semibold text-right">Thao tác</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/60 dark:divide-slate-400/10 text-xs">
+                            {filteredChannelVideos.map((v) => {
+                              const checked = selectedVideoUrls.includes(v.url);
+                              const ratio =
+                                selectedChannel.observedMetrics.medianViews > 0 && v.views
+                                  ? Math.round(
+                                      (v.views / selectedChannel.observedMetrics.medianViews) * 10
+                                    ) / 10
+                                  : null;
+                              const qItem = findMatchingQueueItem(queueItems, v.url, v.id);
+                              const isDownloading =
+                                qItem &&
+                                (qItem.status === 'queued' ||
+                                  qItem.status === 'downloading' ||
+                                  qItem.status === 'processing');
+
+                              return (
+                                <tr
+                                  key={`${v.id}-${v.url}`}
+                                  className={`transition-colors ${
+                                    checked
+                                      ? 'bg-violet-500/[0.06] dark:bg-violet-500/10'
+                                      : 'hover:bg-slate-50/80 dark:hover:bg-white/[0.02]'
+                                  }`}
+                                >
+                                  <td className="py-2.5 pl-3 pr-2 align-middle">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => toggleVideoUrlSelection(v.url)}
+                                      className="rounded border-slate-300 dark:border-slate-600 text-violet-600 cursor-pointer"
+                                    />
+                                  </td>
+                                  <td className="py-2.5 pr-3 max-w-[380px]">
+                                    <div className="flex items-center gap-2.5">
+                                      {v.thumbnailUrl ? (
+                                        <img
+                                          src={v.thumbnailUrl}
+                                          alt=""
+                                          loading="lazy"
+                                          className="w-16 h-9 rounded-md object-cover bg-slate-200 dark:bg-slate-800 shrink-0"
+                                        />
+                                      ) : (
+                                        <div className="w-16 h-9 rounded-md bg-slate-200/70 dark:bg-slate-800 shrink-0" />
+                                      )}
+                                      <div className="min-w-0">
+                                        <a
+                                          href={v.url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="font-medium text-slate-900 dark:text-white hover:text-violet-600 dark:hover:text-cyan-400 line-clamp-1"
+                                        >
+                                          {v.title}
+                                        </a>
+                                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 mt-0.5">
+                                          {v.publishedAt && <span>{v.publishedAt.slice(0, 10)}</span>}
+                                          {qItem && (
+                                            <>
+                                              {v.publishedAt && <span>·</span>}
+                                              <span
+                                                className={`font-mono font-semibold ${
+                                                  qItem.status === 'completed'
+                                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                                    : qItem.status === 'error'
+                                                    ? 'text-rose-600 dark:text-rose-400'
+                                                    : 'text-cyan-600 dark:text-cyan-400'
+                                                }`}
+                                              >
+                                                {qItem.status === 'completed'
+                                                  ? 'Đã tải xong'
+                                                  : qItem.status === 'error'
+                                                  ? 'Lỗi tải'
+                                                  : qItem.status === 'paused'
+                                                  ? `Tạm dừng ${Math.round(qItem.progress || 0)}%`
+                                                  : `Đang tải ${Math.round(qItem.progress || 0)}%`}
+                                              </span>
+                                            </>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                    {formatNum(v.views)}
+                                  </td>
+                                  <td className="py-2.5 px-2 text-right font-mono tabular-nums">
+                                    {ratio !== null ? (
+                                      <span
+                                        className={
+                                          ratio >= 1.5
+                                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                                            : 'text-slate-500 dark:text-slate-400'
+                                        }
+                                      >
+                                        {ratio}x
+                                      </span>
+                                    ) : (
+                                      '—'
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                                    {formatDuration(v.durationSec)}
+                                  </td>
+                                  <td className="py-2.5 pl-2 pr-3 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-1">
+                                      {batchDownloadBridge && (
+                                        isDownloading && qItem ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => batchDownloadBridge.onPauseItem(qItem.id)}
+                                            className="p-1.5 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 cursor-pointer"
+                                            title="Tạm dừng tải"
+                                          >
+                                            <Pause className="w-3.5 h-3.5" />
+                                          </button>
+                                        ) : qItem?.status === 'paused' ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => batchDownloadBridge.onResumeItem(qItem.id)}
+                                            className="p-1.5 rounded-lg bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/25 cursor-pointer"
+                                            title="Tiếp tục tải"
+                                          >
+                                            <Play className="w-3.5 h-3.5" />
+                                          </button>
+                                        ) : qItem?.status === 'completed' ? (
+                                          <span
+                                            className="p-1.5 text-emerald-600 dark:text-emerald-400"
+                                            title="Đã tải xong"
+                                          >
+                                            <CheckCircle2 className="w-3.5 h-3.5" />
+                                          </span>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            disabled={downloadingBatch}
+                                            onClick={() =>
+                                              void handleBatchDownloadVideos(
+                                                [v.url],
+                                                localSubfolder,
+                                                false
+                                              )
+                                            }
+                                            className="px-2 py-1 rounded-lg bg-emerald-600/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                                            title="Tải video này ngay"
+                                          >
+                                            <Download className="w-3.5 h-3.5" />
+                                            <span>Tải</span>
+                                          </button>
+                                        )
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={savingVideoId === v.id}
+                                        onClick={() => void handleSaveSampleVideo(v)}
+                                        className="p-1.5 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-violet-600 hover:text-white text-slate-600 dark:text-slate-300 cursor-pointer transition"
+                                        title="Lưu vào Thư viện mẫu CI-06"
+                                      >
+                                        <BookmarkPlus className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* TAB: SAVED VIDEO FOLDERS (BY FOLDER NAME OR PROJECT) */}
+                {activeTab === 'folders' && (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={folderSearch}
+                            onChange={(e) => setFolderSearch(e.target.value)}
+                            placeholder="Tìm tên thư mục..."
+                            className="pl-8 pr-3 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 w-48"
+                          />
+                        </div>
+                        <select
+                          value={folderFilterProject}
+                          onChange={(e) => setFolderFilterProject(e.target.value)}
+                          className="px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                        >
+                          <option value="all">Tất cả dự án</option>
+                          <option value="unassigned">Chưa gắn dự án</option>
+                          {projects.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              Dự án: {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {selectedChannel && (
+                        <button
+                          type="button"
+                          onClick={openSaveFolderDialog}
+                          className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5" />
+                          <span>Lưu video kênh hiện tại vào thư mục</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {filteredFolders.length === 0 ? (
+                      <div className="p-10 text-center space-y-2 border border-dashed border-slate-200 dark:border-slate-700 rounded-xl">
+                        <FolderOpen className="w-8 h-8 mx-auto text-slate-400" />
+                        <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                          Chưa có thư mục video nào được lưu
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Vào tab <strong>Video kênh &amp; Tải</strong>, tick chọn các video muốn giữ làm tư liệu rồi bấm <strong>Lưu thư mục</strong> để phân loại theo tên thư mục hoặc dự án riêng.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                        <div className="lg:col-span-4 border border-slate-200/80 dark:border-slate-400/15 rounded-xl overflow-hidden divide-y divide-slate-200/60 dark:divide-slate-400/10">
+                          {filteredFolders.map((f) => {
+                            const isAct = activeFolder?.id === f.id;
+                            const projName = f.projectId ? projectNameMap.get(f.projectId) : null;
+                            return (
+                              <div
+                                key={f.id}
+                                onClick={() => {
+                                  setActiveFolderId(f.id);
+                                  setSelectedFolderVideoUrls([]);
+                                }}
+                                className={`p-3 cursor-pointer flex items-start justify-between gap-2 transition ${
+                                  isAct
+                                    ? 'bg-violet-500/10 dark:bg-violet-500/20'
+                                    : 'hover:bg-slate-50 dark:hover:bg-white/[0.03]'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                    {f.name}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                                    {f.videos.length} video
+                                    {projName ? ` · Dự án: ${projName}` : ' · Thư mục độc lập'}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDeleteFolder(f.id);
+                                  }}
+                                  className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                                  title="Xóa thư mục"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <div className="lg:col-span-8 space-y-3">
+                          {activeFolder && (
+                            <>
+                              <div className="p-3.5 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15 flex flex-wrap items-center justify-between gap-3">
+                                <div className="min-w-0">
+                                  <h4 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                                    {activeFolder.name}
+                                  </h4>
+                                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                    {activeFolder.description || `Nguồn: ${activeFolder.sourceChannelName || 'Nhiều kênh'}`} ·{' '}
+                                    <span className="font-mono tabular-nums">{activeFolder.videos.length} video</span>
+                                  </p>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <select
+                                    value={activeFolder.projectId || ''}
+                                    onChange={(e) =>
+                                      void handleAssignFolderProject(activeFolder.id, e.target.value)
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 max-w-[165px]"
+                                    title="Gắn thư mục vào dự án phát triển kênh"
+                                  >
+                                    <option value="">Chưa gắn dự án</option>
+                                    {projects.map((p) => (
+                                      <option key={p.id} value={p.id}>
+                                        Dự án: {p.name}
+                                      </option>
+                                    ))}
+                                  </select>
+
+                                  {batchDownloadBridge && (
+                                    <button
+                                      type="button"
+                                      disabled={downloadingBatch || activeFolder.videos.length === 0}
+                                      onClick={() => {
+                                        const urls =
+                                          selectedFolderVideoUrls.length > 0
+                                            ? selectedFolderVideoUrls
+                                            : activeFolder.videos.map((v) => v.url);
+                                        void handleBatchDownloadVideos(
+                                          urls,
+                                          activeFolder.name,
+                                          false
+                                        );
+                                      }}
+                                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      <span>
+                                        Tải{' '}
+                                        {selectedFolderVideoUrls.length > 0
+                                          ? `${selectedFolderVideoUrls.length} đã chọn`
+                                          : `cả thư mục (${activeFolder.videos.length})`}
+                                      </span>
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="overflow-x-auto border border-slate-200/80 dark:border-slate-400/15 rounded-xl">
+                                <table className="w-full text-left border-collapse text-xs">
+                                  <thead>
+                                    <tr className="bg-slate-50/90 dark:bg-white/[0.03] border-b border-slate-200/80 dark:border-slate-400/15 text-[11px] uppercase text-slate-500">
+                                      <th className="py-2 pl-3 pr-2 w-8">
+                                        <input
+                                          type="checkbox"
+                                          checked={
+                                            activeFolder.videos.length > 0 &&
+                                            activeFolder.videos.every((v) =>
+                                              selectedFolderVideoUrls.includes(v.url)
+                                            )
+                                          }
+                                          onChange={(e) => {
+                                            if (e.target.checked) {
+                                              setSelectedFolderVideoUrls(
+                                                activeFolder.videos.map((v) => v.url)
+                                              );
+                                            } else {
+                                              setSelectedFolderVideoUrls([]);
+                                            }
+                                          }}
+                                          className="rounded border-slate-300 dark:border-slate-600 text-violet-600 cursor-pointer"
+                                        />
+                                      </th>
+                                      <th className="py-2 pr-3 font-semibold">Video đã lưu</th>
+                                      <th className="py-2 px-2 font-semibold text-right">Lượt xem</th>
+                                      <th className="py-2 px-2 font-semibold text-right">Thời lượng</th>
+                                      <th className="py-2 pl-2 pr-3 font-semibold text-right">Thao tác</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-200/60 dark:divide-slate-400/10">
+                                    {activeFolder.videos.map((v) => {
+                                      const isSel = selectedFolderVideoUrls.includes(v.url);
+                                      return (
+                                        <tr
+                                          key={`${v.id}-${v.url}`}
+                                          className="hover:bg-slate-50/80 dark:hover:bg-white/[0.02]"
+                                        >
+                                          <td className="py-2 pl-3 pr-2">
+                                            <input
+                                              type="checkbox"
+                                              checked={isSel}
+                                              onChange={() =>
+                                                setSelectedFolderVideoUrls((prev) =>
+                                                  prev.includes(v.url)
+                                                    ? prev.filter((x) => x !== v.url)
+                                                    : [...prev, v.url]
+                                                )
+                                              }
+                                              className="rounded border-slate-300 dark:border-slate-600 text-violet-600 cursor-pointer"
+                                            />
+                                          </td>
+                                          <td className="py-2 pr-3 max-w-[320px]">
+                                            <a
+                                              href={v.url}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="font-medium text-slate-900 dark:text-white hover:text-violet-600 dark:hover:text-cyan-400 line-clamp-1"
+                                            >
+                                              {v.title}
+                                            </a>
+                                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                              {v.author || activeFolder.sourceChannelName}
+                                            </div>
+                                          </td>
+                                          <td className="py-2 px-2 text-right font-mono tabular-nums">
+                                            {formatNum(v.views)}
+                                          </td>
+                                          <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-500">
+                                            {formatDuration(v.durationSec)}
+                                          </td>
+                                          <td className="py-2 pl-2 pr-3 text-right whitespace-nowrap">
+                                            <div className="inline-flex items-center gap-1">
+                                              {batchDownloadBridge && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    void handleBatchDownloadVideos(
+                                                      [v.url],
+                                                      activeFolder.name,
+                                                      false
+                                                    )
+                                                  }
+                                                  className="p-1.5 rounded-lg bg-emerald-600/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white cursor-pointer"
+                                                  title="Tải video này"
+                                                >
+                                                  <Download className="w-3.5 h-3.5" />
+                                                </button>
+                                              )}
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  void handleRemoveVideoFromFolder(
+                                                    activeFolder.id,
+                                                    v.url
+                                                  )
+                                                }
+                                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 cursor-pointer"
+                                                title="Gỡ khỏi thư mục"
+                                              >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                              </button>
+                                            </div>
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* TAB: Overview & 6-Criteria Score */}
                 {activeTab === 'overview' && selectedChannel && (
                   <div className="space-y-5">
-                    <div className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/70 rounded-lg px-3.5 py-2.5">
+                    <div className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15 rounded-xl px-3.5 py-2.5">
                       {selectedChannel.trustMeta.limitations?.join(' · ') ||
                         `Nguồn: ${selectedChannel.trustMeta.dataSource} · Mẫu ${selectedChannel.trustMeta.sampleSize} video.`}
                     </div>
@@ -566,14 +1587,19 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       {[
                         { label: 'Điểm tổng', value: `${selectedChannel.scoreBreakdown.overallScore}/100` },
                         { label: 'Sub công khai', value: formatNum(selectedChannel.subscriberCount) },
-                        { label: 'View TB (mẫu)', value: formatNum(selectedChannel.observedMetrics.avgViews) },
+                        { label: 'View TB', value: formatNum(selectedChannel.observedMetrics.avgViews) },
                         { label: 'View Trung vị', value: formatNum(selectedChannel.observedMetrics.medianViews) },
-                        { label: 'Video / Tuần', value: selectedChannel.observedMetrics.estimatedUploadsPerWeek ? `${selectedChannel.observedMetrics.estimatedUploadsPerWeek}` : '—' },
+                        {
+                          label: 'Video / Tuần',
+                          value: selectedChannel.observedMetrics.estimatedUploadsPerWeek
+                            ? `${selectedChannel.observedMetrics.estimatedUploadsPerWeek}`
+                            : '—',
+                        },
                         { label: 'Tỷ lệ Shorts', value: `${selectedChannel.observedMetrics.shortRatioPct}%` },
                       ].map((kpi) => (
                         <div
                           key={kpi.label}
-                          className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
+                          className="p-3 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15"
                         >
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">{kpi.label}</div>
                           <div className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
@@ -612,9 +1638,9 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                 {row.v}
                               </span>
                             </div>
-                            <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                            <div className="h-1.5 rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
                               <div
-                                className="h-full bg-orange-500 rounded-full"
+                                className="h-full bg-gradient-to-r from-violet-600 to-cyan-500 rounded-full"
                                 style={{ width: `${Math.min(100, Math.max(0, row.v))}%` }}
                               />
                             </div>
@@ -625,12 +1651,12 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                   </div>
                 )}
 
-                {/* TAB 2: Positioning & Core Topics */}
+                {/* TAB: Positioning & Core Topics */}
                 {activeTab === 'positioning' && selectedChannel && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div className="space-y-3">
                       <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                        Định vị & Khán giả mục tiêu
+                        Định vị &amp; Khán giả mục tiêu
                       </h4>
                       <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                         {selectedChannel.analysis.positioning}
@@ -665,112 +1691,24 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                   </div>
                 )}
 
-                {/* TAB 3: Sampled Videos & Performance */}
-                {activeTab === 'videos' && selectedChannel && (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                      <span>
-                        Hiển thị {selectedChannel.sampledVideos.length} video mẫu thu thập từ kênh · View trung vị:{' '}
-                        <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
-                          {formatNum(selectedChannel.observedMetrics.medianViews)}
-                        </strong>
-                      </span>
-                    </div>
-
-                    {selectedChannel.sampledVideos.length === 0 ? (
-                      <p className="text-xs text-slate-500">
-                        Nền tảng này giới hạn đọc danh sách video công khai tự động. Bạn có thể thêm trực tiếp từng video mẫu vào CI-06.
-                      </p>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse">
-                          <thead>
-                            <tr className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
-                              <th className="py-2 pr-3 font-medium">Tiêu đề video</th>
-                              <th className="py-2 px-2 font-medium text-right">Lượt xem</th>
-                              <th className="py-2 px-2 font-medium text-right">So trung vị</th>
-                              <th className="py-2 px-2 font-medium text-right">Thời lượng</th>
-                              <th className="py-2 pl-2 font-medium text-right">Lưu CI-06</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                            {selectedChannel.sampledVideos.map((v) => {
-                              const ratio =
-                                selectedChannel.observedMetrics.medianViews > 0 && v.views
-                                  ? Math.round((v.views / selectedChannel.observedMetrics.medianViews) * 10) / 10
-                                  : null;
-                              return (
-                                <tr key={v.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                                  <td className="py-2.5 pr-3 max-w-[360px]">
-                                    <a
-                                      href={v.url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="font-medium text-slate-900 dark:text-white hover:text-blue-600 line-clamp-1"
-                                    >
-                                      {v.title}
-                                    </a>
-                                  </td>
-                                  <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                                    {formatNum(v.views)}
-                                  </td>
-                                  <td className="py-2.5 px-2 text-right font-mono tabular-nums">
-                                    {ratio !== null ? (
-                                      <span
-                                        className={
-                                          ratio >= 1.5
-                                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
-                                            : 'text-slate-500'
-                                        }
-                                      >
-                                        {ratio}x
-                                      </span>
-                                    ) : (
-                                      '—'
-                                    )}
-                                  </td>
-                                  <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                                    {formatDuration(v.durationSec)}
-                                  </td>
-                                  <td className="py-2.5 pl-2 text-right whitespace-nowrap">
-                                    <button
-                                      type="button"
-                                      disabled={savingVideoId === v.id}
-                                      onClick={() => void handleSaveSampleVideo(v)}
-                                      className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-orange-500 hover:text-white text-slate-700 dark:text-slate-200 font-medium inline-flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <BookmarkPlus className="w-3.5 h-3.5" />
-                                      <span>{savingVideoId === v.id ? '...' : 'Lưu mẫu'}</span>
-                                    </button>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* TAB 4: Cadence & Format */}
+                {/* TAB: Cadence & Format */}
                 {activeTab === 'cadence' && selectedChannel && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div className="space-y-3">
                       <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                        Đánh giá tần suất đăng & Kỷ luật xuất bản
+                        Đánh giá tần suất đăng &amp; Kỷ luật xuất bản
                       </h4>
                       <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                         {selectedChannel.analysis.cadenceAssessment}
                       </p>
                       <div className="grid grid-cols-2 gap-3 pt-2">
-                        <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                        <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15">
                           <div className="text-xs text-slate-500">Thời lượng TB</div>
                           <div className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
                             {formatDuration(selectedChannel.observedMetrics.avgDurationSec)}
                           </div>
                         </div>
-                        <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                        <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15">
                           <div className="text-xs text-slate-500">Tỷ lệ Short (&le;65s)</div>
                           <div className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
                             {selectedChannel.observedMetrics.shortRatioPct}%
@@ -789,7 +1727,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                   </div>
                 )}
 
-                {/* TAB 5: Hooks, Titles & Adaptation Ideas */}
+                {/* TAB: Hooks, Titles & Adaptation Ideas */}
                 {activeTab === 'hooks' && selectedChannel && (
                   <div className="space-y-5">
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -815,7 +1753,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="space-y-1.5 pt-4 border-t border-slate-200 dark:border-slate-800">
+                    <div className="space-y-1.5 pt-4 border-t border-slate-200/70 dark:border-slate-400/15">
                       <h4 className="text-sm font-bold text-slate-900 dark:text-white">
                         Cấu trúc kể chuyện (Storytelling)
                       </h4>
@@ -824,15 +1762,15 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       </p>
                     </div>
 
-                    <div className="space-y-2 pt-4 border-t border-slate-200 dark:border-slate-800">
+                    <div className="space-y-2 pt-4 border-t border-slate-200/70 dark:border-slate-400/15">
                       <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                        Ý tưởng biến thể nội dung gốc (học cấu trúc, không sao chép)
+                        Ý tưởng biến thể nội dung gốc
                       </h4>
                       <div className="space-y-2">
                         {selectedChannel.analysis.adaptationIdeas.map((idea, idx) => (
                           <div
                             key={idx}
-                            className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                            className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15 text-xs"
                           >
                             <span className="text-slate-700 dark:text-slate-200">{idea}</span>
                             <button
@@ -843,7 +1781,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                   selectedChannel.channelName
                                 )
                               }
-                              className="px-2.5 py-1 rounded-md bg-slate-900 dark:bg-blue-600 hover:bg-orange-500 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                              className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               <Clapperboard className="w-3 h-3" />
                               <span>Mở Studio</span>
@@ -855,7 +1793,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                   </div>
                 )}
 
-                {/* TAB 6: Strengths, Weaknesses & Opportunities */}
+                {/* TAB: SWOT */}
                 {activeTab === 'swot' && selectedChannel && (
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
                     <div className="space-y-2">
@@ -879,7 +1817,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       </ul>
                     </div>
                     <div className="space-y-2">
-                      <h4 className="text-sm font-bold text-blue-700 dark:text-blue-400">
+                      <h4 className="text-sm font-bold text-violet-700 dark:text-cyan-400">
                         Cơ hội vượt đối thủ
                       </h4>
                       <ul className="list-disc pl-4 space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
@@ -891,16 +1829,17 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                   </div>
                 )}
 
-                {/* TAB 7: Revenue Estimate (3 Scenarios) */}
+                {/* TAB: Revenue Estimate */}
                 {activeTab === 'revenue' && selectedChannel && (
                   <div className="space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                          Ước tính doanh thu hàng tháng (3 kịch bản RPM · Không phải số liệu thực của chủ kênh)
+                          Ước tính doanh thu hàng tháng (3 kịch bản RPM)
                         </h4>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          {selectedChannel.revenueEstimate.monetizationProgram} · {selectedChannel.revenueEstimate.videoFormat}
+                          {selectedChannel.revenueEstimate.monetizationProgram} ·{' '}
+                          {selectedChannel.revenueEstimate.videoFormat}
                         </p>
                       </div>
                       <div className="flex items-center gap-3 text-xs">
@@ -912,7 +1851,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                             step={25000}
                             value={simViews}
                             onChange={(e) => setSimViews(Number(e.target.value) || 0)}
-                            className="w-28 px-2 py-1 rounded-md font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                            className="w-28 px-2 py-1 rounded-lg font-mono tabular-nums bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
                           />
                         </label>
                         <label className="flex items-center gap-1.5">
@@ -923,37 +1862,43 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                             step={0.1}
                             value={simRpmBase}
                             onChange={(e) => setSimRpmBase(Number(e.target.value) || 0)}
-                            className="w-20 px-2 py-1 rounded-md font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700"
+                            className="w-20 px-2 py-1 rounded-lg font-mono tabular-nums bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
                           />
                         </label>
                       </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                      <div className="p-4 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15">
                         <div className="text-xs text-slate-500">Kịch bản Thấp</div>
                         <div className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
-                          ${Math.round((simViews / 1000) * selectedChannel.revenueEstimate.rpmLowUsd).toLocaleString()}
+                          $
+                          {Math.round(
+                            (simViews / 1000) * selectedChannel.revenueEstimate.rpmLowUsd
+                          ).toLocaleString()}
                         </div>
                         <div className="text-xs font-mono text-slate-500 mt-1">
                           RPM ${selectedChannel.revenueEstimate.rpmLowUsd}
                         </div>
                       </div>
-                      <div className="p-4 rounded-lg bg-orange-50/70 dark:bg-orange-500/10 border border-orange-200 dark:border-orange-500/30">
-                        <div className="text-xs text-orange-800 dark:text-orange-300 font-semibold">
+                      <div className="p-4 rounded-xl bg-violet-500/10 border border-violet-500/30">
+                        <div className="text-xs text-violet-700 dark:text-violet-300 font-semibold">
                           Kịch bản Cơ sở (Base)
                         </div>
                         <div className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
                           ${Math.round((simViews / 1000) * simRpmBase).toLocaleString()}
                         </div>
-                        <div className="text-xs font-mono text-orange-700 dark:text-orange-300 mt-1">
+                        <div className="text-xs font-mono text-violet-700 dark:text-violet-300 mt-1">
                           RPM ${simRpmBase}
                         </div>
                       </div>
-                      <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                      <div className="p-4 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15">
                         <div className="text-xs text-slate-500">Kịch bản Cao</div>
                         <div className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
-                          ${Math.round((simViews / 1000) * selectedChannel.revenueEstimate.rpmHighUsd).toLocaleString()}
+                          $
+                          {Math.round(
+                            (simViews / 1000) * selectedChannel.revenueEstimate.rpmHighUsd
+                          ).toLocaleString()}
                         </div>
                         <div className="text-xs font-mono text-slate-500 mt-1">
                           RPM ${selectedChannel.revenueEstimate.rpmHighUsd}
@@ -963,7 +1908,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                   </div>
                 )}
 
-                {/* TAB 8: Multi-Channel Comparison (2–10 Channels) */}
+                {/* TAB: Multi-Channel Comparison */}
                 {activeTab === 'compare' && (
                   <div className="space-y-5">
                     {comparedChannels.length < 2 ? (
@@ -971,7 +1916,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         <GitCompare className="w-7 h-7 mx-auto text-slate-400" />
                         <p>
                           Tick chọn từ <strong>2 đến 10 kênh</strong> ở danh sách bên trái, sau đó bấm nút{' '}
-                          <strong>So sánh kênh đã chọn</strong> ở góc trên bên phải.
+                          <strong>So sánh kênh</strong> ở góc trên bên phải.
                         </p>
                       </div>
                     ) : (
@@ -979,7 +1924,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         <div className="overflow-x-auto">
                           <table className="w-full text-left border-collapse text-xs">
                             <thead>
-                              <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                              <tr className="border-b border-slate-200/80 dark:border-slate-400/15 text-slate-500">
                                 <th className="py-2 pr-3 font-medium">Kênh</th>
                                 <th className="py-2 px-2 font-medium text-right">Tổng điểm</th>
                                 <th className="py-2 px-2 font-medium text-right">Nội dung</th>
@@ -990,14 +1935,14 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                 <th className="py-2 pl-2 font-medium text-right">Base $/tháng</th>
                               </tr>
                             </thead>
-                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            <tbody className="divide-y divide-slate-200/60 dark:divide-slate-400/10">
                               {comparedChannels.map((c) => (
-                                <tr key={c.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                <tr key={c.id} className="hover:bg-slate-50/80 dark:hover:bg-white/[0.02]">
                                   <td className="py-2.5 pr-3 font-semibold text-slate-900 dark:text-white">
                                     {c.channelName}{' '}
                                     <span className="font-normal text-slate-400 uppercase">({c.platform})</span>
                                   </td>
-                                  <td className="py-2.5 px-2 text-right font-mono tabular-nums font-bold text-orange-600 dark:text-orange-400">
+                                  <td className="py-2.5 px-2 text-right font-mono tabular-nums font-bold text-violet-600 dark:text-violet-300">
                                     {c.scoreBreakdown.overallScore}
                                   </td>
                                   <td className="py-2.5 px-2 text-right font-mono tabular-nums">
@@ -1025,21 +1970,21 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         </div>
 
                         {comparison && (
-                          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-4">
+                          <div className="pt-4 border-t border-slate-200/70 dark:border-slate-400/15 space-y-4">
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                              <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15">
                                 <div className="text-[11px] text-slate-500">Dẫn đầu tổng thể</div>
                                 <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                                   {comparison.bestOverallChannelName}
                                 </div>
                               </div>
-                              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                              <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15">
                                 <div className="text-[11px] text-slate-500">Tăng trưởng tốt nhất</div>
                                 <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                                   {comparison.bestGrowthChannelName}
                                 </div>
                               </div>
-                              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                              <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/80 dark:border-slate-400/15">
                                 <div className="text-[11px] text-slate-500">Kiếm tiền mạnh nhất</div>
                                 <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                                   {comparison.bestMonetizationChannelName}
@@ -1084,6 +2029,153 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Save Videos to Named Folder / Project Modal */}
+      {showSaveFolderModal && selectedChannel && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmSaveFolder}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-[#0d1122] border border-slate-200 dark:border-slate-700/80 shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Lưu danh sách video vào Thư mục / Dự án
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Sẽ lưu{' '}
+                  <strong className="font-mono text-violet-600 dark:text-cyan-400">
+                    {selectedVideoUrls.length > 0
+                      ? `${selectedVideoUrls.length} video đang tick`
+                      : `tất cả ${filteredChannelVideos.length} video đang hiển thị`}
+                  </strong>{' '}
+                  của kênh {selectedChannel.channelName}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSaveFolderModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {folders.length > 0 && (
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSaveFolderMode('new')}
+                  className={`py-2 px-3 rounded-xl text-xs font-semibold border cursor-pointer ${
+                    saveFolderMode === 'new'
+                      ? 'bg-violet-600 text-white border-violet-600'
+                      : 'bg-slate-50 dark:bg-white/5 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  Tạo thư mục mới
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaveFolderMode('existing')}
+                  className={`py-2 px-3 rounded-xl text-xs font-semibold border cursor-pointer ${
+                    saveFolderMode === 'existing'
+                      ? 'bg-violet-600 text-white border-violet-600'
+                      : 'bg-slate-50 dark:bg-white/5 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  Thêm vào thư mục sẵn có
+                </button>
+              </div>
+            )}
+
+            {saveFolderMode === 'new' ? (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Tên thư mục video
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    placeholder="VD: Nguồn Shorts Kinh Doanh, Tư liệu kênh Tech..."
+                    className="w-full px-3 py-2 rounded-xl text-sm bg-slate-50 dark:bg-[#070a14] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Gắn vào Dự án kênh riêng (tùy chọn)
+                  </label>
+                  <select
+                    value={newFolderProjectId}
+                    onChange={(e) => setNewFolderProjectId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl text-sm bg-slate-50 dark:bg-[#070a14] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  >
+                    <option value="">Lưu độc lập theo tên thư mục</option>
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        Dự án: {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Ghi chú kế hoạch phát triển (tùy chọn)
+                  </label>
+                  <input
+                    type="text"
+                    value={newFolderDesc}
+                    onChange={(e) => setNewFolderDesc(e.target.value)}
+                    placeholder="Ghi chú ý tưởng làm lại, phong cách dựng..."
+                    className="w-full px-3 py-2 rounded-xl text-sm bg-slate-50 dark:bg-[#070a14] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Chọn thư mục đích
+                </label>
+                <select
+                  value={targetFolderId}
+                  onChange={(e) => setTargetFolderId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl text-sm bg-slate-50 dark:bg-[#070a14] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                >
+                  {folders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name} ({f.videos.length} video)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowSaveFolderModal(false)}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={savingFolder}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:brightness-110 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {savingFolder ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FolderPlus className="w-3.5 h-3.5" />
+                )}
+                <span>Lưu danh sách</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };
