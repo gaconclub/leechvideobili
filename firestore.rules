@@ -423,7 +423,7 @@ service cloud.firestore {
         isValidId(data.id) && data.id == contentId &&
         isValidId(data.ownerId) && data.ownerId == userId && data.ownerId == request.auth.uid &&
         data.projectId is string && data.projectId.size() <= 128 &&
-        data.sourceModule in ['ai_plan', 'studio', 'derivative', 'video_to_video', 'manual'] &&
+        data.sourceModule in ['ai_plan', 'studio', 'derivative', 'video_to_video', 'batch_download', 'manual'] &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
         data.aspectRatio in ['9:16', '16:9', '1:1', '4:5'] &&
         data.workflowStatus in ['idea', 'scripting', 'in_production', 'ready_for_review', 'approved', 'scheduled', 'published', 'archived'] &&

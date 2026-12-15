@@ -835,6 +835,83 @@ export async function syncStudioVideosToCiContent(projectId?: string | null): Pr
   return res.data || { importedCount: 0, totalStudioFound: 0, items: [] };
 }
 
+export async function uploadLocalVideoForCiContent(file: File): Promise<{
+  storedFileName: string;
+  mediaUrl: string;
+  localFileName: string;
+  durationSec: number | null;
+  aspectRatio: CiAspectRatio;
+  fileSize: number;
+}> {
+  const ownerId = getActiveCiOwnerId();
+  const res = await fetch(`${API_BASE}/content/upload-local-video`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-File-Name': encodeURIComponent(file.name || 'video.mp4'),
+      'X-CI-Owner-Id': ownerId,
+    },
+    body: file,
+  });
+  const parsed = (await res.json().catch(() => ({}))) as CiApiResponse<{
+    storedFileName: string;
+    mediaUrl: string;
+    localFileName: string;
+    durationSec: number | null;
+    aspectRatio: CiAspectRatio;
+    fileSize: number;
+  }>;
+  if (!res.ok || !parsed?.ok || !parsed.data) {
+    throw new Error(parsed?.error?.message || `Lỗi tải lên tệp video (HTTP ${res.status})`);
+  }
+  return parsed.data;
+}
+
+export async function ingestDownloadJobToCiContent(payload: {
+  jobId: string;
+  fileName?: string;
+  projectId?: string | null;
+  sourceUrl?: string;
+  rawTitle?: string;
+  channelName?: string;
+  targetLanguage?: string;
+  targetPlatforms?: CiPlatformId[];
+}): Promise<CiContentItem> {
+  const res = await ciApiFetch<CiContentItem>('/content/ingest-download-job', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (res.data) void syncCiContentItemToFirestore(res.data).catch(() => {});
+  return res.data!;
+}
+
+export async function directPublishCiContentApi(
+  contentId: string,
+  payload: {
+    socialAccountIds: string[];
+    visibility?: CiPublishVisibility;
+    publishTitle?: string;
+    publishDescription?: string;
+    publishHashtags?: string[];
+    pinnedComment?: string;
+    scheduledAt?: string | null;
+    executeNow?: boolean;
+  }
+): Promise<{ content: CiContentItem; jobs: CiPublishJob[] }> {
+  const res = await ciApiFetch<{ content: CiContentItem; jobs: CiPublishJob[] }>(
+    `/content/${encodeURIComponent(contentId)}/direct-publish`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  if (res.data?.content) void syncCiContentItemToFirestore(res.data.content).catch(() => {});
+  for (const job of res.data?.jobs || []) {
+    void syncCiPublishJobToFirestore(job).catch(() => {});
+  }
+  return res.data!;
+}
+
 // =========================================================================
 // PHASE 4: CI-08 Social Accounts & CI-09 Publishing Center Sync & API
 // =========================================================================

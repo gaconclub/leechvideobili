@@ -1,5 +1,10 @@
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
-import { Type } from '@google/genai';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { GoogleGenAI, Type } from '@google/genai';
+import { executeWithGeminiKeyFailover } from '../geminiPool';
 import type {
   CiAspectRatio,
   CiContentItem,
@@ -24,12 +29,17 @@ import {
   updateCiContentItemRecord,
 } from './store';
 
+const execFileAsync = promisify(execFile);
+const CI_MEDIA_DIR = path.resolve(process.cwd(), 'data', 'ci_media');
+const ingestedDownloadJobMap = new Map<string, string>();
+
 const VALID_PLATFORMS = new Set<CiPlatformId>(['youtube', 'tiktok', 'facebook']);
 const VALID_SOURCE_MODULES = new Set<CiContentSourceModule>([
   'ai_plan',
   'studio',
   'derivative',
   'video_to_video',
+  'batch_download',
   'manual',
 ]);
 const VALID_WORKFLOW_STATUSES = new Set<CiContentWorkflowStatus>([
@@ -146,6 +156,7 @@ export function createContentItemValidated(params: {
   scriptOutline?: string;
   ctaText?: string;
   workflowStatus?: CiContentWorkflowStatus;
+  platformCopy?: Partial<Record<CiPlatformId, CiPlatformCopyVariant>>;
   tags?: string[];
   notes?: string;
 }): CiContentItem {
@@ -173,17 +184,23 @@ export function createContentItemValidated(params: {
     ? (params.aspectRatio as CiAspectRatio)
     : '9:16';
 
-  const workflowStatus: CiContentWorkflowStatus =
-    params.workflowStatus &&
-    VALID_WORKFLOW_STATUSES.has(params.workflowStatus) &&
-    params.workflowStatus !== 'approved' &&
-    params.workflowStatus !== 'published'
-      ? params.workflowStatus
-      : 'idea';
-
   const mediaUrl = validateSafeMediaUrl(params.mediaUrl, 'Đường dẫn video');
   const thumbnailUrl = validateSafeMediaUrl(params.thumbnailUrl, 'Đường dẫn ảnh bìa');
   const localFileName = sanitizeLocalFileName(params.localFileName);
+
+  const allowAutoApprove =
+    (sourceModule === 'batch_download' && Boolean(mediaUrl || localFileName)) ||
+    (params.workflowStatus === 'approved' && Boolean(mediaUrl || localFileName));
+
+  const workflowStatus: CiContentWorkflowStatus = allowAutoApprove
+    ? 'approved'
+    : params.workflowStatus &&
+      VALID_WORKFLOW_STATUSES.has(params.workflowStatus) &&
+      params.workflowStatus !== 'approved' &&
+      params.workflowStatus !== 'published'
+    ? params.workflowStatus
+    : 'idea';
+
   const targetPlatforms = normalizePlatforms(params.targetPlatforms);
   const durationSec =
     params.durationSec !== undefined && params.durationSec !== null && Number.isFinite(Number(params.durationSec))
@@ -209,25 +226,40 @@ export function createContentItemValidated(params: {
     scriptHook: String(params.scriptHook || '').trim().slice(0, 600),
     scriptOutline: String(params.scriptOutline || '').trim().slice(0, 6000),
     ctaText: String(params.ctaText || '').trim().slice(0, 400),
-    platformCopy: {},
+    platformCopy: params.platformCopy || {},
     qaReport: null,
     workflowStatus,
-    approvalStatus: workflowStatus === 'ready_for_review' ? 'pending_approval' : 'draft',
-    approvedAt: null,
+    approvalStatus:
+      workflowStatus === 'approved'
+        ? 'approved'
+        : workflowStatus === 'ready_for_review'
+        ? 'pending_approval'
+        : 'draft',
+    approvedAt: workflowStatus === 'approved' ? now : null,
     rejectionReason: '',
     tags: Array.isArray(params.tags)
       ? params.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 20)
       : [],
     notes: String(params.notes || '').trim().slice(0, 2000),
     trustMeta: {
-      dataSource: sourceModule === 'ai_plan' ? 'estimated' : 'user_input',
+      dataSource:
+        sourceModule === 'ai_plan'
+          ? 'estimated'
+          : sourceModule === 'batch_download'
+          ? 'public_metadata'
+          : 'user_input',
       confidenceScore: sourceModule === 'ai_plan' ? 75 : 95,
-      dataCompleteness: mediaUrl || localFileName ? 85 : 55,
+      dataCompleteness: mediaUrl || localFileName ? 90 : 55,
       sampleSize: 1,
-      analysisPeriod: 'Khởi tạo trong thư viện nội dung',
+      analysisPeriod:
+        sourceModule === 'batch_download'
+          ? 'Phân tích trực tiếp từ video tải xuống'
+          : 'Khởi tạo trong thư viện nội dung',
       limitations: [
         sourceModule === 'ai_plan'
           ? 'Kế hoạch nội dung do AI đề xuất từ chiến lược dự án; cần người dùng rà soát trước khi sản xuất.'
+          : sourceModule === 'batch_download'
+          ? 'Tiêu đề, mô tả và hashtag do AI phân tích từ video đã tải về; có thể chỉnh sửa và đăng trực tiếp.'
           : 'Bản ghi nội dung do người dùng khởi tạo hoặc đồng bộ từ Studio.',
       ],
     },
@@ -978,3 +1010,518 @@ export function transitionContentApproval(params: {
 
   return updated;
 }
+
+// =========================================================================
+// 6. Local CI Media Persistence & Multimodal Video Analysis Ingest
+// =========================================================================
+
+function ensureCiMediaDir(): void {
+  fs.mkdirSync(CI_MEDIA_DIR, { recursive: true });
+}
+
+export function resolveCiMediaFilePath(rawFileName: string): string | null {
+  const safeName = path.basename(String(rawFileName || '').trim());
+  if (!safeName || safeName.includes('..') || /[\r\n\0/\\]/.test(safeName)) {
+    return null;
+  }
+  const resolved = path.resolve(CI_MEDIA_DIR, safeName);
+  if (resolved !== CI_MEDIA_DIR && !resolved.startsWith(CI_MEDIA_DIR + path.sep)) {
+    return null;
+  }
+  try {
+    const stat = fs.statSync(resolved);
+    return stat.isFile() && stat.size > 0 ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function probeCiVideoMetadata(filePath: string): Promise<{
+  durationSec: number | null;
+  width: number | null;
+  height: number | null;
+  aspectRatio: CiAspectRatio;
+}> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'stream=width,height',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'json',
+        filePath,
+      ],
+      { timeout: 15_000 }
+    );
+    const parsed = JSON.parse(stdout || '{}');
+    const stream = Array.isArray(parsed.streams) ? parsed.streams[0] : undefined;
+    const width = Number.isFinite(Number(stream?.width)) ? Number(stream.width) : null;
+    const height = Number.isFinite(Number(stream?.height)) ? Number(stream.height) : null;
+    const durRaw = Number(parsed?.format?.duration);
+    const durationSec = Number.isFinite(durRaw) && durRaw > 0 ? Math.round(durRaw) : null;
+
+    let aspectRatio: CiAspectRatio = '9:16';
+    if (width && height) {
+      const ratio = width / height;
+      if (ratio >= 1.25) aspectRatio = '16:9';
+      else if (ratio >= 0.9 && ratio <= 1.12) aspectRatio = '1:1';
+      else if (ratio > 0.72 && ratio < 0.9) aspectRatio = '4:5';
+      else aspectRatio = '9:16';
+    }
+    return { durationSec, width, height, aspectRatio };
+  } catch {
+    return { durationSec: null, width: null, height: null, aspectRatio: '9:16' };
+  }
+}
+
+function buildSafeStoredMediaName(originalName: string): {
+  storedFileName: string;
+  localFileName: string;
+} {
+  const cleanedDisplay = sanitizeLocalFileName(originalName) || 'video.mp4';
+  const ext = path.extname(cleanedDisplay).toLowerCase() || '.mp4';
+  const allowedExts = new Set(['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.mp3', '.m4a']);
+  const safeExt = allowedExts.has(ext) ? ext : '.mp4';
+  const baseSlug = path
+    .basename(cleanedDisplay, path.extname(cleanedDisplay))
+    .replace(/[^a-zA-Z0-9_\-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 60);
+  const uniquePrefix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const storedFileName = `ci_${uniquePrefix}_${baseSlug || 'media'}${safeExt}`;
+  return { storedFileName, localFileName: cleanedDisplay };
+}
+
+export async function saveCiLocalMediaBuffer(
+  buffer: Buffer,
+  originalName: string
+): Promise<{
+  storedFileName: string;
+  mediaUrl: string;
+  localFileName: string;
+  durationSec: number | null;
+  aspectRatio: CiAspectRatio;
+  fileSize: number;
+}> {
+  if (!buffer || buffer.length === 0) {
+    throw new Error('Tệp video tải lên rỗng.');
+  }
+  ensureCiMediaDir();
+  const { storedFileName, localFileName } = buildSafeStoredMediaName(originalName);
+  const destPath = path.resolve(CI_MEDIA_DIR, storedFileName);
+  fs.writeFileSync(destPath, buffer);
+  const meta = await probeCiVideoMetadata(destPath);
+  return {
+    storedFileName,
+    mediaUrl: `/api/v1/channel-intelligence/media/${encodeURIComponent(storedFileName)}`,
+    localFileName,
+    durationSec: meta.durationSec,
+    aspectRatio: meta.aspectRatio,
+    fileSize: buffer.length,
+  };
+}
+
+export async function copyLocalFileToCiMedia(
+  sourceFilePath: string,
+  originalName: string
+): Promise<{
+  storedFileName: string;
+  destPath: string;
+  mediaUrl: string;
+  localFileName: string;
+  durationSec: number | null;
+  aspectRatio: CiAspectRatio;
+  fileSize: number;
+}> {
+  if (!sourceFilePath || !fs.existsSync(sourceFilePath)) {
+    throw new Error('Không tìm thấy tệp video đã tải về trên máy chủ.');
+  }
+  ensureCiMediaDir();
+  const { storedFileName, localFileName } = buildSafeStoredMediaName(originalName);
+  const destPath = path.resolve(CI_MEDIA_DIR, storedFileName);
+  fs.copyFileSync(sourceFilePath, destPath);
+  const stat = fs.statSync(destPath);
+  const meta = await probeCiVideoMetadata(destPath);
+  return {
+    storedFileName,
+    destPath,
+    mediaUrl: `/api/v1/channel-intelligence/media/${encodeURIComponent(storedFileName)}`,
+    localFileName,
+    durationSec: meta.durationSec,
+    aspectRatio: meta.aspectRatio,
+    fileSize: stat.size,
+  };
+}
+
+async function extractVideoKeyframes(
+  filePath: string,
+  durationSec: number | null
+): Promise<Array<{ base64: string; mimeType: 'image/jpeg' }>> {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.mp3' || ext === '.m4a') {
+    return [];
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ci-frames-'));
+  const frames: Array<{ base64: string; mimeType: 'image/jpeg' }> = [];
+  try {
+    const dur = durationSec && durationSec > 0 ? durationSec : 20;
+    const fractions = dur >= 10 ? [0.08, 0.28, 0.5, 0.72, 0.9] : [0.15, 0.5, 0.82];
+    for (let i = 0; i < fractions.length; i += 1) {
+      const ts = Math.max(0.2, Math.round(dur * fractions[i] * 10) / 10);
+      const outPath = path.join(tmpDir, `frame_${i}.jpg`);
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-ss',
+            String(ts),
+            '-i',
+            filePath,
+            '-frames:v',
+            '1',
+            '-vf',
+            'scale=640:-2',
+            '-q:v',
+            '5',
+            outPath,
+          ],
+          { timeout: 12_000 }
+        );
+        if (fs.existsSync(outPath)) {
+          const bytes = fs.readFileSync(outPath);
+          if (bytes.length > 0) {
+            frames.push({ base64: bytes.toString('base64'), mimeType: 'image/jpeg' });
+          }
+        }
+      } catch {
+        // Skip individual frame extraction errors cleanly
+      }
+    }
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+  return frames;
+}
+
+function buildFallbackVideoMetadata(params: {
+  rawTitle: string;
+  channelName: string;
+  durationSec: number | null;
+  aspectRatio: CiAspectRatio;
+  targetLanguage: string;
+  targetPlatforms: CiPlatformId[];
+}): {
+  title: string;
+  description: string;
+  hashtags: string[];
+  hook: string;
+  cta: string;
+  platformCopy: Partial<Record<CiPlatformId, CiPlatformCopyVariant>>;
+} {
+  const cleanedTitle = String(params.rawTitle || 'Video tải từ kênh')
+    .replace(/^\[[^\]]+\]\s*/g, '')
+    .trim()
+    .slice(0, 140) || 'Video tải từ kênh';
+  const hashtags = ['#video', '#trending', '#viral', '#shorts', '#reup']
+    .concat(
+      params.channelName
+        ? [
+            `#${params.channelName
+              .replace(/[^a-zA-Z0-9\u00C0-\u024F\u1E00-\u1EFF]+/g, '')
+              .slice(0, 24)}`,
+          ]
+        : []
+    )
+    .filter((h) => h.length > 1)
+    .slice(0, 8);
+  const description = [
+    cleanedTitle,
+    params.channelName ? `Nguồn tham khảo: ${params.channelName}` : '',
+    params.durationSec ? `Thời lượng: ${params.durationSec} giây (${params.aspectRatio})` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const cta = 'Theo dõi kênh và để lại bình luận cảm nhận của bạn bên dưới!';
+  const hook = cleanedTitle.slice(0, 120);
+
+  const platformCopy: Partial<Record<CiPlatformId, CiPlatformCopyVariant>> = {};
+  for (const p of params.targetPlatforms) {
+    platformCopy[p] = {
+      title: cleanedTitle,
+      description,
+      hashtags,
+      pinnedComment: cta,
+      thumbnailConcept: `Ảnh nổi bật theo chủ đề: ${cleanedTitle.slice(0, 80)}`,
+    };
+  }
+  return {
+    title: cleanedTitle,
+    description,
+    hashtags,
+    hook,
+    cta,
+    platformCopy,
+  };
+}
+
+export async function analyzeDownloadedVideoAndIngest(params: {
+  ownerId: string;
+  jobId: string;
+  sourceFilePath: string;
+  originalFileName: string;
+  projectId?: string | null;
+  sourceUrl?: string;
+  rawTitle?: string;
+  channelName?: string;
+  targetLanguage?: string;
+  targetPlatforms?: CiPlatformId[];
+}): Promise<CiContentItem> {
+  const dedupeKey = `${params.ownerId}:${params.jobId}`;
+  const existingId = ingestedDownloadJobMap.get(dedupeKey);
+  if (existingId) {
+    const existingItem = getCiContentItemById(params.ownerId, existingId);
+    if (existingItem) {
+      return existingItem;
+    }
+  }
+
+  let validProjectId: string | null = null;
+  let projectContext = '';
+  if (params.projectId && String(params.projectId).trim()) {
+    const proj = getCiProjectById(params.ownerId, String(params.projectId).trim());
+    if (proj) {
+      validProjectId = proj.id;
+      projectContext = buildProjectContextBlock(proj, listCiMemories(params.ownerId, proj.id));
+    }
+  }
+
+  // Persist downloaded file to data/ci_media immediately before download temp cleanup runs
+  const savedMedia = await copyLocalFileToCiMedia(
+    params.sourceFilePath,
+    params.originalFileName || `batch_${params.jobId.slice(0, 8)}.mp4`
+  );
+
+  const targetPlatforms = normalizePlatforms(
+    params.targetPlatforms,
+    savedMedia.aspectRatio === '16:9' ? ['youtube', 'facebook'] : ['youtube', 'tiktok', 'facebook']
+  );
+  const language = String(params.targetLanguage || 'Tiếng Việt').trim() || 'Tiếng Việt';
+  const rawTitle = String(params.rawTitle || savedMedia.localFileName || 'Video mới tải về').trim();
+  const channelName = String(params.channelName || '').trim();
+
+  const keyframes = await extractVideoKeyframes(savedMedia.destPath, savedMedia.durationSec);
+
+  let aiAnalyzed = false;
+  let aiModelLabel = '';
+  let generated = buildFallbackVideoMetadata({
+    rawTitle,
+    channelName,
+    durationSec: savedMedia.durationSec,
+    aspectRatio: savedMedia.aspectRatio,
+    targetLanguage: language,
+    targetPlatforms,
+  });
+
+  try {
+    const promptText = [
+      `Bạn là chuyên gia biên tập & tối ưu SEO video đa nền tảng (${language}).`,
+      keyframes.length > 0
+        ? `Hãy quan sát kỹ ${keyframes.length} khung hình trích xuất theo trình tự từ đầu đến cuối video này kết hợp thông tin nguồn bên dưới để hiểu nội dung thực tế bên trong video.`
+        : 'Hãy phân tích thông tin tệp media và bối cảnh bên dưới để đề xuất bộ tiêu đề, mô tả và hashtag thu hút.',
+      '',
+      `Thông tin video tải xuống:`,
+      `- Tiêu đề gốc / tên tệp: ${rawTitle}`,
+      channelName ? `- Kênh nguồn: ${channelName}` : '',
+      params.sourceUrl ? `- URL gốc: ${params.sourceUrl}` : '',
+      `- Thời lượng: ${savedMedia.durationSec ? `${savedMedia.durationSec} giây` : 'Chưa xác định'} | Khung hình: ${savedMedia.aspectRatio}`,
+      `- Ngôn ngữ đầu ra bắt buộc: ${language}`,
+      projectContext ? `\nNgữ cảnh dự án kênh đích:\n${projectContext}` : '',
+      '',
+      'Hãy trả về JSON hợp lệ gồm:',
+      '1. title: Tiêu đề hấp dẫn, tự nhiên, sát nội dung thực tế thấy trong video (tối đa 120 ký tự).',
+      '2. description: Mô tả chi tiết nội dung video, tóm tắt bối cảnh/diễn biến chính + lời kêu gọi hành động.',
+      '3. hashtags: Mảng 6-10 hashtag chuẩn SEO bắt đầu bằng #.',
+      '4. hook: Câu mở đầu 3 giây đầu gây tò mò.',
+      '5. cta: Lời kêu gọi tương tác cuối video.',
+      '6. youtube, tiktok, facebook: Bộ tối ưu riêng cho từng nền tảng (title, description, hashtags, pinnedComment, thumbnailConcept).',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const variantJsonSchema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        description: { type: 'string' },
+        hashtags: { type: 'array', items: { type: 'string' } },
+        pinnedComment: { type: 'string' },
+        thumbnailConcept: { type: 'string' },
+      },
+      required: ['title', 'description', 'hashtags', 'pinnedComment', 'thumbnailConcept'],
+    };
+
+    const jsonSchema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        description: { type: 'string' },
+        hashtags: { type: 'array', items: { type: 'string' } },
+        hook: { type: 'string' },
+        cta: { type: 'string' },
+        youtube: variantJsonSchema,
+        tiktok: variantJsonSchema,
+        facebook: variantJsonSchema,
+      },
+      required: ['title', 'description', 'hashtags', 'hook', 'cta', 'youtube', 'tiktok', 'facebook'],
+    };
+
+    const exec = await executeWithGeminiKeyFailover(
+      async ({ account }) => {
+        const ai = new GoogleGenAI({
+          apiKey: account.apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const inputParts: Array<
+          | { type: 'text'; text: string }
+          | { type: 'image'; mime_type: string; data: string }
+        > = [{ type: 'text', text: promptText }];
+        for (const frame of keyframes) {
+          inputParts.push({
+            type: 'image',
+            mime_type: frame.mimeType,
+            data: frame.base64,
+          });
+        }
+        const interaction = await ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          system_instruction: SPECIALIST_AGENT_PROMPTS.PUBLISHING_MANAGER,
+          input: inputParts,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: jsonSchema,
+          },
+          store: false,
+        });
+        const textOut = interaction.output_text?.trim();
+        if (!textOut) {
+          throw new Error('Gemini không trả về dữ liệu phân tích JSON.');
+        }
+        return JSON.parse(textOut) as {
+          title: string;
+          description: string;
+          hashtags: string[];
+          hook: string;
+          cta: string;
+          youtube: CiPlatformCopyVariant;
+          tiktok: CiPlatformCopyVariant;
+          facebook: CiPlatformCopyVariant;
+        };
+      },
+      {
+        label: `CI-07 Video Content Analysis: ${rawTitle.slice(0, 32)}`,
+        distributeKeys: true,
+        transientRetries: 1,
+      }
+    );
+
+    const parsed = exec.result;
+    const normTags = (arr: unknown): string[] =>
+      Array.isArray(arr)
+        ? arr
+            .map((t) => String(t).trim())
+            .filter(Boolean)
+            .map((t) => (t.startsWith('#') ? t : `#${t.replace(/\s+/g, '')}`))
+            .slice(0, 12)
+        : [];
+    const mainTitle = String(parsed.title || generated.title).trim().slice(0, 200);
+    const mainDesc = String(parsed.description || generated.description).trim().slice(0, 3000);
+    const mainTags = normTags(parsed.hashtags);
+    const cleanVar = (v?: CiPlatformCopyVariant): CiPlatformCopyVariant => ({
+      title: String(v?.title || mainTitle).trim().slice(0, 200),
+      description: String(v?.description || mainDesc).trim().slice(0, 5000),
+      hashtags: normTags(v?.hashtags).length > 0 ? normTags(v?.hashtags) : mainTags,
+      pinnedComment: String(v?.pinnedComment || parsed.cta || '').trim().slice(0, 800),
+      thumbnailConcept: String(v?.thumbnailConcept || '').trim().slice(0, 600),
+    });
+
+    generated = {
+      title: mainTitle,
+      description: mainDesc,
+      hashtags: mainTags.length > 0 ? mainTags : generated.hashtags,
+      hook: String(parsed.hook || '').trim().slice(0, 400),
+      cta: String(parsed.cta || '').trim().slice(0, 400),
+      platformCopy: {
+        youtube: cleanVar(parsed.youtube),
+        tiktok: cleanVar(parsed.tiktok),
+        facebook: cleanVar(parsed.facebook),
+      },
+    };
+    aiAnalyzed = true;
+    aiModelLabel = 'gemini-4-hydrogen';
+  } catch (err: any) {
+    console.warn('[CI-07 Video Ingest] AI analysis fallback used:', String(err?.message || err));
+  }
+
+  const created = createContentItemValidated({
+    ownerId: params.ownerId,
+    projectId: validProjectId,
+    sourceModule: 'batch_download',
+    title: generated.title,
+    workingIdea: params.sourceUrl
+      ? `Tải xuống hàng loạt từ ${channelName || 'kênh tham khảo'}: ${params.sourceUrl}`
+      : `Tải xuống hàng loạt (${savedMedia.localFileName})`,
+    contentPillar: channelName || 'Tải xuống Hàng loạt',
+    targetPlatforms,
+    aspectRatio: savedMedia.aspectRatio,
+    durationSec: savedMedia.durationSec,
+    language,
+    mediaUrl: savedMedia.mediaUrl,
+    localFileName: savedMedia.localFileName,
+    scriptHook: generated.hook,
+    scriptOutline: generated.description,
+    ctaText: generated.cta,
+    workflowStatus: 'approved',
+    platformCopy: generated.platformCopy,
+    tags: generated.hashtags,
+    notes: generated.description,
+  });
+
+  if (!aiAnalyzed) {
+    updateCiContentItemRecord(params.ownerId, created.id, {
+      trustMeta: {
+        ...created.trustMeta,
+        dataSource: 'user_input',
+        confidenceScore: 70,
+        limitations: [
+          'Chưa phân tích sâu nội dung khung hình bằng Gemini (đã dùng tiêu đề và thông tin gốc từ video tải về). Bạn có thể chỉnh sửa trực tiếp hoặc bấm "AI Đóng gói Metadata".',
+        ],
+      },
+    });
+  } else {
+    appendCiAuditLog({
+      ownerId: params.ownerId,
+      action: 'BATCH_DOWNLOAD_AI_ANALYZED',
+      targetType: 'content_item',
+      targetId: created.id,
+      summary: `Tự động phân tích ${keyframes.length} khung hình video bằng ${aiModelLabel} và lưu vào CI-07 (${validProjectId || 'Chưa gán dự án'}).`,
+    });
+  }
+
+  const finalItem = getCiContentItemById(params.ownerId, created.id) || created;
+  ingestedDownloadJobMap.set(dedupeKey, finalItem.id);
+  return finalItem;
+}
+

@@ -364,6 +364,15 @@ export interface QueueVideoItem {
   savedToDisk?: boolean;
   saveError?: string;
   error?: string;
+  ciMeta?: {
+    projectId?: string | null;
+    channelName?: string;
+    targetLanguage?: string;
+    subfolder?: string;
+  };
+  ciContentId?: string;
+  ciIngestStatus?: 'analyzing' | 'done' | 'error';
+  ciIngestError?: string;
 }
 
 export interface InspectError {

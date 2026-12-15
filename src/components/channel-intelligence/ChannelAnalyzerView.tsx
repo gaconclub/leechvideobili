@@ -153,6 +153,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   const [scanLimit, setScanLimit] = useState<number>(100);
   const [downloadingBatch, setDownloadingBatch] = useState(false);
   const [localSubfolder, setLocalSubfolder] = useState('');
+  const [batchTargetProjectId, setBatchTargetProjectId] = useState('');
   const [activeBatchConfigPanel, setActiveBatchConfigPanel] = useState<
     'none' | 'output' | 'transform' | 'localization'
   >('none');
@@ -221,6 +222,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       setSimRpmBase(selectedChannel.revenueEstimate.rpmBaseUsd || 1.0);
       setSelectedVideoUrls([]);
       setLocalSubfolder(sanitizeFolderSlug(selectedChannel.channelName));
+      setBatchTargetProjectId(selectedChannel.projectId || '');
     }
   }, [selectedChannel?.id]);
 
@@ -350,7 +352,13 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     setSelectedVideoUrls(top10);
   };
 
-  const handleBatchDownloadVideos = async (urls: string[], subfolderLabel?: string, openTab = false) => {
+  const handleBatchDownloadVideos = async (
+    urls: string[],
+    subfolderLabel?: string,
+    openTab = false,
+    explicitProjectId?: string | null,
+    explicitChannelName?: string
+  ) => {
     if (!batchDownloadBridge) {
       setError('Bộ tải hàng loạt chưa được kết nối.');
       return;
@@ -364,16 +372,28 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     setDownloadingBatch(true);
     try {
       const targetSub = sanitizeFolderSlug(subfolderLabel || localSubfolder || selectedChannel?.channelName || '');
+      const resolvedProjectId =
+        explicitProjectId !== undefined ? explicitProjectId : batchTargetProjectId || null;
+      const targetLangCode = batchDownloadBridge.batchLocalization.enabled
+        ? batchDownloadBridge.batchLocalization.targetLanguage
+        : 'vi';
+      const targetLangMeta = BATCH_DUB_LANGUAGES.find((l) => l.code === targetLangCode);
       const result = await batchDownloadBridge.onBatchDownloadUrls(urls, {
         subfolder: targetSub || undefined,
+        projectId: resolvedProjectId,
+        channelName: explicitChannelName || selectedChannel?.channelName || undefined,
+        targetLanguage: targetLangMeta ? targetLangMeta.label.split(' (')[0] : 'Tiếng Việt',
         autoStart: true,
         openDownloadTab: openTab,
       });
       if (result.addedCount > 0) {
+        const projLabel = resolvedProjectId ? projectNameMap.get(resolvedProjectId) : null;
         setNotice(
           `Đã đưa ${result.addedCount} video vào hàng đợi tải tự động${targetSub ? ` (thư mục: ${targetSub})` : ''}${
+            projLabel ? ` · Dự án CI-07: ${projLabel}` : ''
+          }${
             result.errorCount > 0 ? ` · ${result.errorCount} link lỗi` : ''
-          }.`
+          } — sau khi tải xong sẽ tự động phân tích nội dung vào CI-07.`
         );
       } else {
         setError('Không thể phân tích link để tải. Kiểm tra Cookie nền tảng trong Cấu hình chung.');
@@ -1008,7 +1028,23 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                 </select>
                               </div>
 
-                              <div className="col-span-2 sm:col-span-2 lg:col-span-3">
+                              <div className="col-span-2 sm:col-span-2 lg:col-span-2">
+                                <select
+                                  value={batchTargetProjectId}
+                                  onChange={(e) => setBatchTargetProjectId(e.target.value)}
+                                  className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                                  title="Dự án kênh trong CI-07 để phân loại video tự động sau khi tải xong"
+                                >
+                                  <option value="">CI-07: Chưa gán dự án</option>
+                                  {projects.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      Dự án: {p.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div className="col-span-2 sm:col-span-2 lg:col-span-2">
                                 <input
                                   type="text"
                                   value={localSubfolder}
@@ -1022,7 +1058,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                 />
                               </div>
 
-                              <div className="col-span-2 sm:col-span-4 lg:col-span-3 flex items-center gap-1.5">
+                              <div className="col-span-2 sm:col-span-4 lg:col-span-2 flex items-center gap-1.5">
                                 <button
                                   type="button"
                                   disabled={
@@ -1037,7 +1073,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                       false
                                     )
                                   }
-                                  className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 disabled:opacity-45 text-emerald-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                                  className="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 disabled:opacity-45 text-emerald-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                                 >
                                   {downloadingBatch || batchDownloadBridge.isInspecting ? (
                                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1054,7 +1090,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                   title="Lưu danh sách video vào Thư mục hoặc Dự án riêng"
                                 >
                                   <FolderPlus className="w-3.5 h-3.5" />
-                                  <span>Lưu thư mục</span>
+                                  <span className="hidden xl:inline">Lưu thư mục</span>
                                 </button>
                               </div>
                             </div>
@@ -1822,7 +1858,9 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                         void handleBatchDownloadVideos(
                                           urls,
                                           activeFolder.name,
-                                          false
+                                          false,
+                                          activeFolder.projectId || null,
+                                          activeFolder.sourceChannelName || undefined
                                         );
                                       }}
                                       className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 disabled:opacity-45 text-emerald-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
@@ -1920,7 +1958,9 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                                     void handleBatchDownloadVideos(
                                                       [v.url],
                                                       activeFolder.name,
-                                                      false
+                                                      false,
+                                                      activeFolder.projectId || null,
+                                                      activeFolder.sourceChannelName || undefined
                                                     )
                                                   }
                                                   className="p-1.5 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/22 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 transition cursor-pointer"

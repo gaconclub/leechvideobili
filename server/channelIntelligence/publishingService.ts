@@ -101,7 +101,10 @@ function resolveAllowedLocalVideoFile(mediaUrl: string): string | null {
 
   // Map known GaConPro relative API preview URLs to local storage safely
   let candidateRel = '';
-  if (raw.startsWith('/api/derivative/file/')) {
+  if (raw.startsWith('/api/v1/channel-intelligence/media/')) {
+    const safeName = path.basename(decodeURIComponent(raw.replace('/api/v1/channel-intelligence/media/', '')));
+    candidateRel = path.join('data', 'ci_media', safeName);
+  } else if (raw.startsWith('/api/derivative/file/')) {
     candidateRel = path.join('data', 'derivative', decodeURIComponent(raw.replace('/api/derivative/file/', '')));
   } else if (raw.startsWith('/api/studio/file/')) {
     candidateRel = path.join('data', 'studio', decodeURIComponent(raw.replace('/api/studio/file/', '')));
@@ -1173,3 +1176,95 @@ export async function executePublishJobNow(
     return failedJob;
   }
 }
+
+export async function directPublishContentToAccounts(params: {
+  ownerId: string;
+  contentId: string;
+  socialAccountIds: string[];
+  visibility?: CiPublishVisibility;
+  publishTitle?: string;
+  publishDescription?: string;
+  publishHashtags?: string[];
+  pinnedComment?: string;
+  scheduledAt?: string | null;
+  executeNow?: boolean;
+}): Promise<{ content: CiContentItem; jobs: CiPublishJob[] }> {
+  const existingContent = getCiContentItemById(params.ownerId, params.contentId);
+  if (!existingContent) {
+    throw new Error('Không tìm thấy nội dung trong Thư viện CI-07.');
+  }
+  if (existingContent.workflowStatus === 'archived') {
+    throw new Error('Nội dung đã lưu trữ, không thể đăng tải.');
+  }
+
+  const accountIds = Array.from(
+    new Set(
+      (Array.isArray(params.socialAccountIds) ? params.socialAccountIds : [])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean)
+    )
+  );
+  if (accountIds.length === 0) {
+    throw new Error('Vui lòng chọn ít nhất 1 tài khoản mạng xã hội đã kết nối để đăng tải.');
+  }
+
+  const localFilePath = resolveAllowedLocalVideoFile(existingContent.mediaUrl);
+  const publicVideoUrl = isValidPublicMediaUrl(existingContent.mediaUrl)
+    ? existingContent.mediaUrl
+    : null;
+  if (!localFilePath && !publicVideoUrl) {
+    throw new Error(
+      'Video chưa có tệp trên máy chủ hoặc liên kết HTTPS công khai hợp lệ để đăng tải. Vui lòng chọn tệp video từ máy tính trước.'
+    );
+  }
+
+  if (existingContent.approvalStatus !== 'approved') {
+    const nowIso = new Date().toISOString();
+    updateCiContentItemRecord(params.ownerId, existingContent.id, {
+      workflowStatus: 'approved',
+      approvalStatus: 'approved',
+      approvedAt: existingContent.approvedAt || nowIso,
+      rejectionReason: '',
+    });
+    appendCiAuditLog({
+      ownerId: params.ownerId,
+      action: 'CONTENT_DIRECT_PUBLISH_READY',
+      targetType: 'content_item',
+      targetId: existingContent.id,
+      summary: `Chuyển nhanh "${existingContent.title}" sang trạng thái sẵn sàng đăng trực tiếp từ CI-07.`,
+    });
+  }
+
+  const jobs: CiPublishJob[] = [];
+  for (const socialAccountId of accountIds) {
+    const job = createPublishJobValidated({
+      ownerId: params.ownerId,
+      contentItemId: existingContent.id,
+      socialAccountId,
+      visibility: params.visibility,
+      publishTitle: params.publishTitle,
+      publishDescription: params.publishDescription,
+      publishHashtags: params.publishHashtags,
+      pinnedComment: params.pinnedComment,
+      scheduledAt: params.scheduledAt ?? null,
+    });
+
+    const confirmed = confirmPublishJob({
+      ownerId: params.ownerId,
+      jobId: job.id,
+      confirmedByUser: true,
+      confirmationNote: 'Đăng trực tiếp từ CI-07 sau khi kiểm tra nội dung.',
+    });
+
+    if (!params.scheduledAt && params.executeNow !== false) {
+      const executed = await executePublishJobNow(params.ownerId, confirmed.id);
+      jobs.push(executed);
+    } else {
+      jobs.push(confirmed);
+    }
+  }
+
+  const finalContent = getCiContentItemById(params.ownerId, existingContent.id) || existingContent;
+  return { content: finalContent, jobs };
+}
+

@@ -518,7 +518,7 @@
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "projectId": { "type": "string", "maxLength": 128 },
-        "sourceModule": { "type": "string", "enum": ["ai_plan", "studio", "derivative", "video_to_video", "manual"] },
+        "sourceModule": { "type": "string", "enum": ["ai_plan", "studio", "derivative", "video_to_video", "batch_download", "manual"] },
         "title": { "type": "string", "minLength": 1, "maxLength": 300 },
         "aspectRatio": { "type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"] },
         "workflowStatus": { "type": "string", "enum": ["idea", "scripting", "in_production", "ready_for_review", "approved", "scheduled", "published", "archived"] },
