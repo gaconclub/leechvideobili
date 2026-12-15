@@ -206,14 +206,14 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
       </div>
 
       {/* Sub-tabs */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-100/90 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 w-fit">
         <button
           type="button"
           onClick={() => setSubTab('orchestrator')}
-          className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 border ${
             subTab === 'orchestrator'
-              ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/20'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-400/15 hover:text-slate-900 dark:hover:text-white'
+              ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
+              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           <Cpu className="w-3.5 h-3.5" />
@@ -222,10 +222,10 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
         <button
           type="button"
           onClick={() => setSubTab('recommendations')}
-          className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 border ${
             subTab === 'recommendations'
-              ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/20'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-400/15 hover:text-slate-900 dark:hover:text-white'
+              ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
+              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           <Sparkles className="w-3.5 h-3.5" />
@@ -234,10 +234,10 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
         <button
           type="button"
           onClick={() => setSubTab('audit')}
-          className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 border ${
             subTab === 'audit'
-              ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/20'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-400/15 hover:text-slate-900 dark:hover:text-white'
+              ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
+              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           <History className="w-3.5 h-3.5" />
@@ -318,7 +318,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
               <button
                 type="submit"
                 disabled={running || !instruction.trim()}
-                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 disabled:opacity-50 text-white font-bold text-xs shadow-sm shadow-indigo-500/20 flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full py-2.5 px-4 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 disabled:opacity-45 text-cyan-800 dark:text-cyan-100 font-semibold text-xs transition flex items-center justify-center gap-2 cursor-pointer"
               >
                 {running ? (
                   <>
@@ -399,7 +399,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-gradient-to-r from-violet-600 to-indigo-600 text-white">
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-violet-500/15 border border-violet-400/30 text-violet-700 dark:text-violet-200">
                           {task.agent}
                         </span>
                         <span
@@ -550,7 +550,7 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDecideRecommendation(rec.id, 'approved')}
-                        className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        className="px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-xs font-semibold flex items-center gap-1 cursor-pointer transition"
                       >
                         <Check className="w-3.5 h-3.5" />
                         Phê duyệt

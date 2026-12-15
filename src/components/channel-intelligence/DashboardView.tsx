@@ -117,7 +117,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <button
             type="button"
             onClick={() => onNavigate('CI-05')}
-            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 text-white font-bold text-xs shadow-sm shadow-indigo-500/20 transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            className="px-3.5 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-800 dark:text-cyan-100 font-semibold text-xs transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Tạo dự án kênh</span>
@@ -125,7 +125,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <button
             type="button"
             onClick={() => onNavigate('CI-11')}
-            className="px-3.5 py-2 rounded-xl bg-indigo-500/12 hover:bg-indigo-500/20 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25 text-indigo-700 dark:text-indigo-200 border border-indigo-400/30 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            className="px-3.5 py-2 rounded-xl bg-violet-500/12 hover:bg-violet-500/22 border border-violet-400/35 text-violet-700 dark:text-violet-200 font-semibold text-xs transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <Bot className="w-3.5 h-3.5" />
             <span>Giao việc AI Chủ tịch</span>

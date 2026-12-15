@@ -539,10 +539,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
               key={t.id}
               type="button"
               onClick={() => setActiveTab(t.id)}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
                 activeTab === t.id
-                  ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white shadow-sm shadow-indigo-500/25'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-white/10'
+                  ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
+                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               {t.label}
@@ -625,7 +625,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       <button
                         type="submit"
                         disabled={savingTask || !taskTitle.trim()}
-                        className="px-3 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                        className="px-3 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold transition disabled:opacity-50 cursor-pointer"
                       >
                         Thêm
                       </button>
@@ -710,7 +710,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       <button
                         type="submit"
                         disabled={savingMemory || !memTitle.trim() || !memSummary.trim()}
-                        className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-bold transition disabled:opacity-50 cursor-pointer"
                       >
                         {savingMemory ? 'Đang lưu...' : 'Lưu vào trí nhớ AI'}
                       </button>
@@ -800,7 +800,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       type="button"
                       onClick={handleGenerateStrategy}
                       disabled={generatingStrategy}
-                      className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shrink-0"
+                      className="px-4 py-2.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 disabled:opacity-50 text-violet-700 dark:text-violet-200 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer shrink-0"
                     >
                       {generatingStrategy ? (
                         <>
@@ -864,7 +864,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                                 type="button"
                                 disabled={approvingStrategyId === st.id}
                                 onClick={() => handleApproveStrategy(st.id, 'approved')}
-                                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                                className="px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
                               >
                                 <Check className="w-3.5 h-3.5" />
                                 <span>Phê duyệt &amp; Khóa</span>
@@ -952,7 +952,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       type="button"
                       disabled={generatingContentPlan}
                       onClick={handleQuickGeneratePlan}
-                      className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      className="px-3.5 py-2 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 disabled:opacity-50 text-violet-700 dark:text-violet-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
                     >
                       {generatingContentPlan ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1074,7 +1074,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     type="button"
                     disabled={!studioIdeaPrompt.trim() || savingStudioItem}
                     onClick={handleTrackAndOpenStudio}
-                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 disabled:opacity-50 text-cyan-800 dark:text-cyan-100 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
                   >
                     {savingStudioItem ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1386,7 +1386,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
         <button
           type="button"
           onClick={() => setShowCreateForm((v) => !v)}
-          className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white font-bold text-xs shadow-sm transition flex items-center gap-1.5 cursor-pointer"
+          className="px-4 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
         >
           {showCreateForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
           <span>{showCreateForm ? 'Đóng biểu mẫu' : 'Tạo dự án mới'}</span>
@@ -1481,8 +1481,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     onClick={() => toggleNewPlatform(p.id)}
                     className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 ${
                       active
-                        ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white border-indigo-400/40'
-                        : 'bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/10'
+                        ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-700 dark:text-cyan-200'
+                        : 'bg-slate-100/80 dark:bg-[#0c1021]/90 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-400/20 hover:border-slate-300 dark:hover:border-slate-400/35'
                     }`}
                   >
                     {active && <CheckCircle2 className="w-3.5 h-3.5" />}
@@ -1531,7 +1531,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
             <button
               type="submit"
               disabled={creating || !newName.trim()}
-              className="px-5 py-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+              className="px-5 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 disabled:opacity-50 text-cyan-800 dark:text-cyan-100 text-xs font-bold transition cursor-pointer"
             >
               {creating ? 'Đang khởi tạo...' : 'Tạo dự án'}
             </button>

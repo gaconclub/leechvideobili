@@ -247,7 +247,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
               Thu thập tín hiệu video thực tế đa nền tảng kết hợp Market Research AI ước tính RPM 3 kịch bản.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100/90 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 rounded-xl">
             {MARKET_PLATFORMS.map((p) => {
               const active = platforms.includes(p.id);
               return (
@@ -255,10 +255,10 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                   key={p.id}
                   type="button"
                   onClick={() => togglePlatform(p.id)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer border ${
                     active
-                      ? 'bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-700 dark:text-cyan-200'
+                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {p.label}
@@ -336,7 +336,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
             <button
               type="submit"
               disabled={running}
-              className="w-full py-2 px-4 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 disabled:opacity-60 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+              className="w-full py-2 px-4 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 disabled:opacity-60 text-cyan-800 dark:text-cyan-100 text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
             >
               {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
               <span>{running ? 'Đang phân tích...' : 'Phân tích thị trường'}</span>
@@ -483,7 +483,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                       type="button"
                       onClick={handlePushToMemory}
                       disabled={pushingMemory}
-                      className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 shadow-sm shadow-indigo-500/20 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                      className="px-3 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-semibold transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                     >
                       <Brain className="w-3.5 h-3.5" />
                       <span>{pushingMemory ? 'Đang ghi...' : 'Lưu vào Trí nhớ AI'}</span>
@@ -714,7 +714,7 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
                                   type="button"
                                   disabled={savingVideoUrl === v.url}
                                   onClick={() => void handleSaveSignalVideo(v)}
-                                  className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:text-white text-slate-700 dark:text-slate-200 font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-400/20 hover:bg-cyan-500/15 hover:border-cyan-500/40 hover:text-cyan-700 dark:hover:text-cyan-200 text-slate-700 dark:text-slate-200 font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
                                 >
                                   <BookmarkPlus className="w-3.5 h-3.5" />
                                   <span>{savingVideoUrl === v.url ? 'Đang lưu...' : 'Lưu mẫu'}</span>

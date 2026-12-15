@@ -360,7 +360,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
           <button
             type="button"
             onClick={() => onNavigateScreen?.('CI-08')}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            className="px-4 py-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
           >
             <Radio className="w-3.5 h-3.5" />
             <span>Kết nối tài khoản MXH</span>
@@ -406,7 +406,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
               type="button"
               disabled={!activeChoice || loadingDetail}
               onClick={() => activeChoice && void loadChannelDetail(activeChoice, true)}
-              className="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              className="px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 disabled:opacity-50 text-cyan-800 dark:text-cyan-100 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingDetail ? 'animate-spin' : ''}`} />
               <span>Làm mới kênh</span>
@@ -428,8 +428,8 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
                 }}
                 className={`px-3.5 py-2 rounded-xl border text-left transition cursor-pointer shrink-0 min-w-[200px] ${
                   isSel
-                    ? 'bg-gradient-to-r from-violet-600/15 via-indigo-500/10 to-cyan-500/10 dark:from-violet-600/30 dark:to-cyan-500/15 border-violet-500/50 text-slate-900 dark:text-white shadow-sm'
-                    : 'bg-white/70 dark:bg-white/[0.03] border-slate-200/80 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:border-violet-400/40'
+                    ? 'bg-white dark:bg-[#192244] border-cyan-500/45 text-slate-900 dark:text-white shadow-sm'
+                    : 'bg-slate-50/80 dark:bg-[#0c1021]/90 border-slate-200/80 dark:border-slate-400/20 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-400/35'
                 }`}
               >
                 <div className="text-xs font-bold truncate">{ch.name}</div>
@@ -639,7 +639,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
           {/* Full Channel Video Performance Table */}
           <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20">
                 {(
                   [
                     { id: 'all', label: `Tất cả (${detail.videos.length})` },
@@ -653,10 +653,10 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
                     key={tab.id}
                     type="button"
                     onClick={() => setTierFilter(tab.id)}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer whitespace-nowrap ${
                       tierFilter === tab.id
-                        ? 'bg-violet-600 text-white'
-                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+                        ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
+                        : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     {tab.label}
@@ -776,7 +776,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
                                 e.stopPropagation();
                                 setInspectedVideo(v);
                               }}
-                              className="px-2.5 py-1 rounded-lg bg-violet-600/10 hover:bg-violet-600 text-violet-700 dark:text-violet-300 hover:text-white font-semibold cursor-pointer transition"
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#0c1021]/90 hover:bg-slate-200/80 dark:hover:bg-white/10 border border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer transition"
                             >
                               Chi tiết
                             </button>
@@ -917,7 +917,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
                 </div>
                 <div className="h-2 rounded-full bg-slate-200 dark:bg-white/10 overflow-hidden">
                   <div
-                    className="h-full bg-gradient-to-r from-violet-600 to-emerald-500 rounded-full"
+                    className="h-full bg-emerald-500/75 rounded-full"
                     style={{ width: `${Math.min(100, Math.max(6, inspectedVideo.outlierRatio * 33))}%` }}
                   />
                 </div>
@@ -934,7 +934,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
                 </div>
                 <div className="h-2 rounded-full bg-slate-200 dark:bg-white/10 overflow-hidden">
                   <div
-                    className="h-full bg-gradient-to-r from-indigo-500 to-cyan-400 rounded-full"
+                    className="h-full bg-cyan-500/75 rounded-full"
                     style={{ width: `${Math.min(100, Math.max(6, inspectedVideo.velocityRatio * 33))}%` }}
                   />
                 </div>
@@ -969,7 +969,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
                   type="button"
                   disabled={busyAction === `dl:${inspectedVideo.id}`}
                   onClick={() => void handleDownloadVideo(inspectedVideo)}
-                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 disabled:opacity-50 text-emerald-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Tải video này</span>
@@ -979,7 +979,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
                 type="button"
                 disabled={busyAction === `fold:${inspectedVideo.id}`}
                 onClick={() => void handleSaveVideoToFolder(inspectedVideo)}
-                className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 disabled:opacity-50 text-violet-700 dark:text-violet-200 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
               >
                 <FolderPlus className="w-3.5 h-3.5" />
                 <span>Lưu vào thư mục</span>
@@ -988,7 +988,7 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
                 type="button"
                 disabled={busyAction === `snap:${inspectedVideo.id}`}
                 onClick={() => void handleRecordSnapshotFromVideo(inspectedVideo)}
-                className="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white/10 hover:bg-slate-800 dark:hover:bg-white/20 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#0c1021]/90 hover:bg-slate-200/80 dark:hover:bg-white/10 border border-slate-200 dark:border-slate-400/20 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
               >
                 <BookmarkPlus className="w-3.5 h-3.5" />
                 <span>Lưu Snapshot KPI</span>

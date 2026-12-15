@@ -303,7 +303,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
           <button
             type="button"
             onClick={() => onNavigateScreen('CI-09')}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 px-3.5 py-2 text-xs font-bold text-white shadow-sm shadow-indigo-500/20 cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 px-3.5 py-2 text-xs font-bold text-cyan-800 dark:text-cyan-100 transition cursor-pointer whitespace-nowrap"
           >
             <Send className="h-3.5 w-3.5" />
             Trung tâm đăng tải
@@ -491,7 +491,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
                     type="button"
                     disabled={!prov.configured || isConnecting}
                     onClick={() => void handleConnectOAuth(prov.platform)}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:from-violet-500 hover:via-indigo-500 hover:to-blue-500 px-3 py-2 text-xs font-bold text-white shadow-sm shadow-indigo-500/20 transition cursor-pointer disabled:cursor-not-allowed disabled:bg-none disabled:bg-slate-200 dark:disabled:bg-white/10 disabled:text-slate-500 dark:disabled:text-slate-400 disabled:shadow-none"
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 px-3 py-2 text-xs font-bold text-cyan-800 dark:text-cyan-100 transition cursor-pointer disabled:cursor-not-allowed disabled:bg-slate-200 dark:disabled:bg-white/10 disabled:border-transparent disabled:text-slate-500 dark:disabled:text-slate-400"
                   >
                     <Link2 className="h-3.5 w-3.5" />
                     {isConnecting
@@ -664,7 +664,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() => void handleDisconnect(acc.id)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-500 cursor-pointer"
+                                className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 dark:text-rose-200 transition cursor-pointer"
                               >
                                 <Trash2 className="h-3 w-3" />
                                 Xác nhận ngắt

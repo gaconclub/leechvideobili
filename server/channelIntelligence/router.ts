@@ -558,6 +558,7 @@ export function createChannelIntelligenceRouter(): express.Router {
         projectId: typeof body.projectId === 'string' && body.projectId ? body.projectId : null,
         saveToLibrary: body.saveToLibrary !== false,
         maxVideos: body.maxVideos ? Number(body.maxVideos) : 50,
+        sessdata: typeof body.sessdata === 'string' ? body.sessdata : undefined,
       });
       return res.status(201).json({ ok: true, data: channel });
     } catch (err: any) {
@@ -576,6 +577,7 @@ export function createChannelIntelligenceRouter(): express.Router {
         ownerId,
         channelId: req.params.id,
         maxVideos,
+        sessdata: typeof req.body?.sessdata === 'string' ? req.body.sessdata : undefined,
       });
       return sendOk(res, updated);
     } catch (err: any) {

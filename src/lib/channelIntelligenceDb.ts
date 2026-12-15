@@ -485,6 +485,17 @@ export async function fetchCiReferenceChannels(params?: {
   return (await ciApiFetch<CiReferenceChannel[]>(`/channels${suffix}`)).data || [];
 }
 
+function getStoredBiliSessdata(): string {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem('bilibatch_sessdata') || '';
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
 export async function analyzeCiChannel(payload: {
   channelUrl: string;
   channelNameHint?: string;
@@ -493,10 +504,12 @@ export async function analyzeCiChannel(payload: {
   projectId?: string | null;
   saveToLibrary?: boolean;
   maxVideos?: number;
+  sessdata?: string;
 }) {
+  const sessdata = payload.sessdata ?? getStoredBiliSessdata();
   const res = await ciApiFetch<CiReferenceChannel>('/channels/analyze', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, sessdata: sessdata || undefined }),
   });
   if (res.data) void syncCiReferenceChannelToFirestore(res.data).catch(() => {});
   return res.data!;
@@ -504,13 +517,15 @@ export async function analyzeCiChannel(payload: {
 
 export async function fetchFullCiChannelVideosApi(
   channelId: string,
-  maxVideos = 100
+  maxVideos = 100,
+  sessdata?: string
 ): Promise<CiReferenceChannel> {
+  const resolvedSessdata = sessdata ?? getStoredBiliSessdata();
   const res = await ciApiFetch<CiReferenceChannel>(
     `/channels/${encodeURIComponent(channelId)}/fetch-videos`,
     {
       method: 'POST',
-      body: JSON.stringify({ maxVideos }),
+      body: JSON.stringify({ maxVideos, sessdata: resolvedSessdata || undefined }),
     }
   );
   if (res.data) void syncCiReferenceChannelToFirestore(res.data).catch(() => {});

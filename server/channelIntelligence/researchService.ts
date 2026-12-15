@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
@@ -292,6 +293,529 @@ async function fetchYoutubeOembedFallback(safeUrl: string): Promise<{
   } finally {
     clearTimeout(timer);
   }
+}
+
+// =========================================================================
+// Bilibili Public Channel & List Scraper (Buvid3 + Medialist + WBI Search)
+// =========================================================================
+
+const BILI_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const BILI_MIXIN_KEY_ENC_TAB = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+  33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+  61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+  36, 20, 34, 44, 52,
+];
+
+let cachedCiBuvidCookie = '';
+let cachedCiBuvidExpiresAt = 0;
+let cachedCiWbiKeys: { imgKey: string; subKey: string; expiresAt: number } | null = null;
+
+async function getCiBiliBuvidCookie(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && cachedCiBuvidCookie && Date.now() < cachedCiBuvidExpiresAt) {
+    return cachedCiBuvidCookie;
+  }
+  try {
+    const res = await fetch('https://api.bilibili.com/x/frontend/finger/spi', {
+      headers: { 'User-Agent': BILI_USER_AGENT, Referer: 'https://www.bilibili.com/' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as any;
+      if (json?.code === 0 && json?.data?.b_3) {
+        const bNut = Math.floor(Date.now() / 1000);
+        cachedCiBuvidCookie = `buvid3=${json.data.b_3}; buvid4=${json.data.b_4 || ''}; b_nut=${bNut}`;
+        cachedCiBuvidExpiresAt = Date.now() + 30 * 60 * 1000;
+        return cachedCiBuvidCookie;
+      }
+    }
+  } catch {
+    // ignore spi failure
+  }
+  return cachedCiBuvidCookie;
+}
+
+async function getCiBiliHeaders(
+  sessdata?: string,
+  forceRefreshCookies = false
+): Promise<Record<string, string>> {
+  const buvid = await getCiBiliBuvidCookie(forceRefreshCookies);
+  const cookies: string[] = [];
+  if (buvid) cookies.push(buvid);
+  if (sessdata && sessdata.trim()) {
+    const clean = sessdata.trim().replace(/^SESSDATA=/i, '');
+    if (clean) cookies.push(`SESSDATA=${clean}`);
+  }
+  return {
+    'User-Agent': BILI_USER_AGENT,
+    Referer: 'https://www.bilibili.com/',
+    Origin: 'https://www.bilibili.com',
+    Accept: 'application/json, text/plain, */*',
+    ...(cookies.length > 0 ? { Cookie: cookies.join('; ') } : {}),
+  };
+}
+
+async function fetchCiBiliJson(url: string, sessdata?: string): Promise<any> {
+  let headers = await getCiBiliHeaders(sessdata, false);
+  let res = await fetch(url, { headers, signal: AbortSignal.timeout(9000) });
+  if (res.status === 412) {
+    headers = await getCiBiliHeaders(sessdata, true);
+    res = await fetch(url, { headers, signal: AbortSignal.timeout(9000) });
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Bilibili từ chối yêu cầu (HTTP ${res.status})`);
+  }
+  return JSON.parse(text);
+}
+
+async function getCiBiliWbiKeys(sessdata?: string): Promise<{ imgKey: string; subKey: string }> {
+  if (cachedCiWbiKeys && Date.now() < cachedCiWbiKeys.expiresAt) {
+    return { imgKey: cachedCiWbiKeys.imgKey, subKey: cachedCiWbiKeys.subKey };
+  }
+  const navJson = await fetchCiBiliJson('https://api.bilibili.com/x/web-interface/nav', sessdata);
+  const imgUrl: string = navJson?.data?.wbi_img?.img_url || '';
+  const subUrl: string = navJson?.data?.wbi_img?.sub_url || '';
+  const imgKey = imgUrl.split('/').pop()?.split('.')[0] || '';
+  const subKey = subUrl.split('/').pop()?.split('.')[0] || '';
+  if (!imgKey || !subKey) {
+    throw new Error('Không thể lấy khóa WBI từ Bilibili');
+  }
+  cachedCiWbiKeys = { imgKey, subKey, expiresAt: Date.now() + 30 * 60 * 1000 };
+  return { imgKey, subKey };
+}
+
+function encCiBiliWbi(
+  params: Record<string, string | number>,
+  imgKey: string,
+  subKey: string
+): string {
+  const orig = imgKey + subKey;
+  const mixinKey = BILI_MIXIN_KEY_ENC_TAB.map((n) => orig[n] || '').join('').slice(0, 32);
+  const currTime = Math.round(Date.now() / 1000);
+  const chrFilter = /[!'()*]/g;
+  const allParams: Record<string, string | number> = { ...params, wts: currTime };
+  const query = Object.keys(allParams)
+    .sort()
+    .map((key) => {
+      const val = String(allParams[key]).replace(chrFilter, '');
+      return `${encodeURIComponent(key)}=${encodeURIComponent(val)}`;
+    })
+    .join('&');
+  const wRid = crypto.createHash('md5').update(query + mixinKey).digest('hex');
+  return `${query}&w_rid=${wRid}`;
+}
+
+async function resolveCiBiliShortUrl(rawUrl: string): Promise<string> {
+  if (!/b23\.tv/i.test(rawUrl)) return rawUrl;
+  try {
+    const res = await fetch(rawUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { 'User-Agent': BILI_USER_AGENT },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (res.url) {
+      const { safeUrl } = validateSafeSocialUrl(res.url);
+      return safeUrl;
+    }
+  } catch {
+    // fallback to original URL
+  }
+  return rawUrl;
+}
+
+const CI_BILI_LOCALE_SEGMENT = '(?:[a-z]{2,5}(?:[-_][a-z]{2,8})?\\/)?';
+const CI_BILI_SPACE_MID_RE = new RegExp(
+  `(?:space\\.bilibili\\.com\\/${CI_BILI_LOCALE_SEGMENT}|m\\.bilibili\\.com\\/space\\/|bilibili\\.com\\/${CI_BILI_LOCALE_SEGMENT}list\\/)(\\d+)`,
+  'i'
+);
+const CI_BILI_SPACE_LISTS_RE = new RegExp(`^\\/${CI_BILI_LOCALE_SEGMENT}(\\d+)\\/lists\\/(\\d+)`, 'i');
+const CI_BILI_SPACE_COL_RE = new RegExp(`^\\/${CI_BILI_LOCALE_SEGMENT}(\\d+)\\/channel\\/collectiondetail`, 'i');
+const CI_BILI_SPACE_SERIES_RE = new RegExp(`^\\/${CI_BILI_LOCALE_SEGMENT}(\\d+)\\/channel\\/seriesdetail`, 'i');
+const CI_BILI_SPACE_FAV_RE = new RegExp(`^\\/${CI_BILI_LOCALE_SEGMENT}(\\d+)\\/favlist`, 'i');
+
+interface CiBiliListTarget {
+  kind: 'season' | 'series' | 'favlist' | 'auto';
+  mid?: string;
+  listId: string;
+}
+
+function extractCiBiliSpaceMid(urlStr: string): string | null {
+  const m = urlStr.match(CI_BILI_SPACE_MID_RE);
+  return m ? m[1] : null;
+}
+
+function extractCiBiliListTarget(urlStr: string): CiBiliListTarget | null {
+  try {
+    const u = new URL(urlStr);
+    if (!u.hostname.toLowerCase().includes('bilibili.com')) return null;
+
+    const spaceListsMatch = u.pathname.match(CI_BILI_SPACE_LISTS_RE);
+    if (spaceListsMatch) {
+      const typeParam = (u.searchParams.get('type') || '').toLowerCase();
+      return {
+        kind: typeParam === 'season' ? 'season' : typeParam === 'series' ? 'series' : 'auto',
+        mid: spaceListsMatch[1],
+        listId: spaceListsMatch[2],
+      };
+    }
+
+    const colMatch = u.pathname.match(CI_BILI_SPACE_COL_RE);
+    if (colMatch) {
+      const sid = u.searchParams.get('sid') || '';
+      if (/^\d+$/.test(sid)) return { kind: 'season', mid: colMatch[1], listId: sid };
+    }
+
+    const seriesMatch = u.pathname.match(CI_BILI_SPACE_SERIES_RE);
+    if (seriesMatch) {
+      const sid = u.searchParams.get('sid') || '';
+      if (/^\d+$/.test(sid)) return { kind: 'series', mid: seriesMatch[1], listId: sid };
+    }
+
+    const favMatch = u.pathname.match(CI_BILI_SPACE_FAV_RE);
+    if (favMatch) {
+      const fid = u.searchParams.get('fid') || '';
+      if (/^\d+$/.test(fid)) return { kind: 'favlist', mid: favMatch[1], listId: fid };
+    }
+
+    const mlMatch = u.pathname.match(new RegExp(`^\\/${CI_BILI_LOCALE_SEGMENT}list\\/ml(\\d+)`, 'i'));
+    if (mlMatch) return { kind: 'favlist', listId: mlMatch[1] };
+
+    const webListMatch = u.pathname.match(new RegExp(`^\\/${CI_BILI_LOCALE_SEGMENT}list\\/(\\d+)`, 'i'));
+    if (webListMatch) {
+      const sid = u.searchParams.get('sid') || '';
+      if (/^\d+$/.test(sid)) {
+        const typeParam = (u.searchParams.get('type') || '').toLowerCase();
+        return {
+          kind: typeParam === 'series' ? 'series' : typeParam === 'season' ? 'season' : 'auto',
+          mid: webListMatch[1],
+          listId: sid,
+        };
+      }
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
+function parseCiBiliDuration(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw);
+  }
+  const s = String(raw || '').trim();
+  if (!s) return undefined;
+  const parts = s.split(':').map((n) => parseInt(n, 10));
+  if (parts.some((n) => !Number.isFinite(n))) return undefined;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return undefined;
+}
+
+function normalizeBiliImageUrl(raw: unknown): string | undefined {
+  const s = String(raw || '').trim();
+  if (!s) return undefined;
+  if (s.startsWith('//')) return `https:${s}`;
+  if (s.startsWith('http://')) return s.replace(/^http:\/\//i, 'https://');
+  if (/^https:\/\//i.test(s)) return s;
+  return undefined;
+}
+
+function normalizeBiliNumericCount(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return raw;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+async function fetchBilibiliChannelData(
+  safeUrl: string,
+  maxVideos: number,
+  sessdata?: string
+): Promise<{
+  resolvedUrl: string;
+  channelName?: string;
+  handle?: string;
+  avatarUrl?: string;
+  subscriberCount?: number | null;
+  totalVideoCount?: number | null;
+  videos: CiSignalVideo[];
+} | null> {
+  const resolvedUrl = await resolveCiBiliShortUrl(safeUrl);
+  const listTarget = extractCiBiliListTarget(resolvedUrl);
+  let mid = listTarget?.mid || extractCiBiliSpaceMid(resolvedUrl) || '';
+
+  let channelName = '';
+  let avatarUrl: string | undefined;
+  let subscriberCount: number | null = null;
+  let totalVideoCount: number | null = null;
+
+  // If user pasted a Bilibili video URL (BV... / av...), resolve its uploader mid
+  if (!mid && !listTarget) {
+    const bvMatch = resolvedUrl.match(/BV[1-9A-HJ-NP-Za-km-z]{10}/);
+    const avMatch = resolvedUrl.match(/\/video\/av(\d+)/i);
+    if (bvMatch || avMatch) {
+      try {
+        const viewUrl = bvMatch
+          ? `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvMatch[0])}`
+          : `https://api.bilibili.com/x/web-interface/view?aid=${avMatch![1]}`;
+        const viewJson = await fetchCiBiliJson(viewUrl, sessdata);
+        if (viewJson?.code === 0 && viewJson?.data?.owner?.mid) {
+          mid = String(viewJson.data.owner.mid);
+          channelName = String(viewJson.data.owner.name || '').trim();
+          avatarUrl = normalizeBiliImageUrl(viewJson.data.owner.face);
+        }
+      } catch {
+        // ignore video owner resolve failure
+      }
+    }
+  }
+
+  // Fetch uploader card & subscriber stats when mid is available
+  if (mid) {
+    const [cardRes, relRes] = await Promise.allSettled([
+      fetchCiBiliJson(
+        `https://api.bilibili.com/x/web-interface/card?mid=${encodeURIComponent(mid)}`,
+        sessdata
+      ),
+      fetchCiBiliJson(
+        `https://api.bilibili.com/x/relation/stat?vmid=${encodeURIComponent(mid)}`,
+        sessdata
+      ),
+    ]);
+    if (cardRes.status === 'fulfilled' && cardRes.value?.code === 0 && cardRes.value?.data) {
+      const cardData = cardRes.value.data;
+      const cardName = String(cardData.card?.name || '').trim();
+      if (cardName) channelName = cardName;
+      avatarUrl = normalizeBiliImageUrl(cardData.card?.face) || avatarUrl;
+      const fans = Number(cardData.follower ?? cardData.card?.fans ?? 0);
+      if (Number.isFinite(fans) && fans > 0) subscriberCount = fans;
+      const arcCount = Number(cardData.archive_count ?? 0);
+      if (Number.isFinite(arcCount) && arcCount > 0) totalVideoCount = arcCount;
+    }
+    if (
+      !subscriberCount &&
+      relRes.status === 'fulfilled' &&
+      relRes.value?.code === 0 &&
+      typeof relRes.value?.data?.follower === 'number' &&
+      relRes.value.data.follower > 0
+    ) {
+      subscriberCount = relRes.value.data.follower;
+    }
+  }
+
+  const videos: CiSignalVideo[] = [];
+  const seenBvids = new Set<string>();
+  const pushBiliVideo = (raw: any) => {
+    if (videos.length >= maxVideos) return;
+    const bvidVal = String(raw?.bvid || raw?.bv_id || '').trim();
+    if (!bvidVal || seenBvids.has(bvidVal)) return;
+    seenBvids.add(bvidVal);
+
+    const author =
+      String(raw?.upper?.name || raw?.author || raw?.owner?.name || channelName || '').trim() ||
+      (mid ? `UID ${mid}` : 'Bilibili Creator');
+    if (!channelName && author && !/^UID\s+\d+$/i.test(author)) {
+      channelName = author;
+    }
+
+    videos.push({
+      id: bvidVal,
+      platform: 'bilibili',
+      title: String(raw?.title || bvidVal).trim(),
+      author,
+      url: `https://www.bilibili.com/video/${bvidVal}`,
+      thumbnailUrl: normalizeBiliImageUrl(raw?.pic || raw?.cover),
+      views: normalizeBiliNumericCount(raw?.stat?.view ?? raw?.cnt_info?.play ?? raw?.play),
+      likes: normalizeBiliNumericCount(raw?.stat?.like ?? raw?.cnt_info?.thumb_up),
+      comments: normalizeBiliNumericCount(raw?.stat?.reply ?? raw?.comment ?? raw?.video_review),
+      durationSec: parseCiBiliDuration(raw?.duration ?? raw?.length),
+      publishedAt: normalizeUploadDate(raw?.pubdate ?? raw?.pubtime ?? raw?.created ?? raw?.ctime),
+      description:
+        typeof raw?.intro === 'string' && raw.intro.trim()
+          ? raw.intro.trim().slice(0, 600)
+          : typeof raw?.description === 'string' && raw.description.trim()
+          ? raw.description.trim().slice(0, 600)
+          : undefined,
+    });
+  };
+
+  // Case A: Explicit Bilibili Season / Series / Favlist URL
+  if (listTarget) {
+    if (listTarget.kind === 'favlist') {
+      const ps = 20;
+      const maxPages = Math.ceil(maxVideos / ps) + 1;
+      for (let pn = 1; pn <= maxPages && videos.length < maxVideos; pn += 1) {
+        try {
+          const favJson = await fetchCiBiliJson(
+            `https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(
+              listTarget.listId
+            )}&pn=${pn}&ps=${ps}&platform=web`,
+            sessdata
+          );
+          if (favJson?.code !== 0 || !favJson?.data) break;
+          if (!channelName && favJson.data?.info?.title) {
+            channelName = String(favJson.data.info.title).trim();
+          }
+          const medias: any[] = Array.isArray(favJson.data.medias) ? favJson.data.medias : [];
+          if (medias.length === 0) break;
+          for (const m of medias) {
+            if (m?.attr === 9) continue;
+            pushBiliVideo(m);
+          }
+          if (!favJson.data.has_more) break;
+        } catch {
+          break;
+        }
+      }
+    } else {
+      const ps = 30;
+      const maxPages = Math.ceil(maxVideos / ps) + 1;
+      const trySeason = async () => {
+        for (let pn = 1; pn <= maxPages && videos.length < maxVideos; pn += 1) {
+          try {
+            const json = await fetchCiBiliJson(
+              `https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?mid=${encodeURIComponent(
+                listTarget.mid || '0'
+              )}&season_id=${encodeURIComponent(
+                listTarget.listId
+              )}&sort_reverse=false&page_num=${pn}&page_size=${ps}`,
+              sessdata
+            );
+            if (json?.code !== 0 || !json?.data) break;
+            const archives: any[] = Array.isArray(json.data.archives) ? json.data.archives : [];
+            if (archives.length === 0) break;
+            for (const a of archives) pushBiliVideo(a);
+            const total = Number(json.data?.page?.total ?? json.data?.meta?.total ?? archives.length);
+            if (pn * ps >= total || archives.length < ps) break;
+          } catch {
+            break;
+          }
+        }
+      };
+      const trySeries = async () => {
+        for (let pn = 1; pn <= maxPages && videos.length < maxVideos; pn += 1) {
+          try {
+            const json = await fetchCiBiliJson(
+              `https://api.bilibili.com/x/series/archives?mid=${encodeURIComponent(
+                listTarget.mid || '0'
+              )}&series_id=${encodeURIComponent(
+                listTarget.listId
+              )}&only_normal=true&sort=desc&pn=${pn}&ps=${ps}`,
+              sessdata
+            );
+            if (json?.code !== 0 || !json?.data) break;
+            const archives: any[] = Array.isArray(json.data.archives) ? json.data.archives : [];
+            if (archives.length === 0) break;
+            for (const a of archives) pushBiliVideo(a);
+            const total = Number(json.data?.page?.total ?? archives.length);
+            if (pn * ps >= total || archives.length < ps) break;
+          } catch {
+            break;
+          }
+        }
+      };
+      if (listTarget.kind === 'season') {
+        await trySeason();
+      } else if (listTarget.kind === 'series') {
+        await trySeries();
+      } else {
+        await trySeason();
+        if (videos.length === 0) await trySeries();
+      }
+    }
+  }
+
+  // Case B: Space MID uploader videos (Tier 1: medialist -> Tier 2: WBI arc/search -> Tier 3: yt-dlp canonical /video)
+  if (mid && videos.length === 0) {
+    let oid = '';
+    const maxRounds = Math.min(12, Math.ceil(maxVideos / 30) + 1);
+    for (let round = 0; round < maxRounds && videos.length < maxVideos; round += 1) {
+      try {
+        const medialistUrl = `https://api.bilibili.com/x/v2/medialist/resource/list?type=1&biz_id=${encodeURIComponent(
+          mid
+        )}&mobi_app=web&ps=30${oid ? `&oid=${encodeURIComponent(oid)}` : ''}`;
+        const mlJson = await fetchCiBiliJson(medialistUrl, sessdata);
+        if (mlJson?.code !== 0 || !Array.isArray(mlJson?.data?.media_list)) break;
+        const mediaList: any[] = mlJson.data.media_list;
+        if (mediaList.length === 0) break;
+        for (const m of mediaList) pushBiliVideo(m);
+        if (!mlJson.data.has_more) break;
+        const lastItem = mediaList[mediaList.length - 1];
+        if (!lastItem?.id || String(lastItem.id) === oid) break;
+        oid = String(lastItem.id);
+      } catch {
+        break;
+      }
+    }
+  }
+
+  if (mid && videos.length === 0) {
+    try {
+      const { imgKey, subKey } = await getCiBiliWbiKeys(sessdata);
+      const pageSize = 30;
+      const maxPages = Math.min(10, Math.ceil(maxVideos / pageSize) + 1);
+      for (let pn = 1; pn <= maxPages && videos.length < maxVideos; pn += 1) {
+        const qs = encCiBiliWbi(
+          { mid, ps: pageSize, tid: 0, pn, order: 'pubdate' },
+          imgKey,
+          subKey
+        );
+        const arcJson = await fetchCiBiliJson(
+          `https://api.bilibili.com/x/space/wbi/arc/search?${qs}`,
+          sessdata
+        );
+        if (arcJson?.code !== 0 || !Array.isArray(arcJson?.data?.list?.vlist)) break;
+        const vlist: any[] = arcJson.data.list.vlist;
+        if (vlist.length === 0) break;
+        const totalCount = Number(arcJson.data.page?.count || vlist.length);
+        if (!totalVideoCount && totalCount > 0) totalVideoCount = totalCount;
+        for (const v of vlist) pushBiliVideo(v);
+        if (pn * pageSize >= totalCount) break;
+      }
+    } catch {
+      // ignore WBI search fallback error
+    }
+  }
+
+  if (mid && videos.length === 0) {
+    const canonicalSpaceUrl = `https://space.bilibili.com/${mid}/video`;
+    const ytJson = await runSafeYtDlpJson(canonicalSpaceUrl, 'channel', 25_000, maxVideos);
+    if (ytJson && typeof ytJson === 'object') {
+      if (!channelName) {
+        channelName = String(ytJson.channel || ytJson.uploader || '').trim();
+      }
+      const extracted = extractVideosFromYtDlpPayload(
+        ytJson,
+        'bilibili',
+        channelName || `UID ${mid}`,
+        canonicalSpaceUrl,
+        maxVideos
+      );
+      for (const item of extracted) {
+        if (!seenBvids.has(item.id) && videos.length < maxVideos) {
+          seenBvids.add(item.id);
+          videos.push(item);
+        }
+      }
+    }
+  }
+
+  if (!mid && videos.length === 0 && !channelName) {
+    return null;
+  }
+
+  return {
+    resolvedUrl: mid ? `https://space.bilibili.com/${mid}` : resolvedUrl,
+    channelName: channelName || (mid ? `Bilibili UID ${mid}` : undefined),
+    handle: mid ? `UID ${mid}` : undefined,
+    avatarUrl,
+    subscriberCount,
+    totalVideoCount: totalVideoCount ?? (videos.length > 0 ? videos.length : null),
+    videos,
+  };
 }
 
 function normalizeUploadDate(raw: any): string | undefined {
@@ -712,13 +1236,14 @@ export async function analyzeChannelByUrl(params: {
   projectId?: string | null;
   saveToLibrary?: boolean;
   maxVideos?: number;
+  sessdata?: string;
 }): Promise<CiReferenceChannel> {
   const { safeUrl, platform } = validateSafeSocialUrl(params.channelUrl);
   const maxVideos = Math.max(20, Math.min(200, Math.round(Number(params.maxVideos) || 50)));
 
-  // Step 1: Attempt real public ingestion via safe yt-dlp subprocess
+  // Step 1: Attempt real public ingestion (dedicated Bilibili Space/WBI/Medialist API for Bilibili, yt-dlp for others)
   const timeoutMs = maxVideos > 80 ? 45_000 : 28_000;
-  let rawJson = await runSafeYtDlpJson(safeUrl, 'channel', timeoutMs, maxVideos);
+  let effectiveChannelUrl = safeUrl;
   let collectionMode: CiChannelObservedMetrics['dataCollectionMode'] = 'manual_context';
   let channelName = String(params.channelNameHint || '').trim();
   let handle = '';
@@ -727,62 +1252,85 @@ export async function analyzeChannelByUrl(params: {
   let totalVideoCount: number | null = null;
   const sampledVideos: CiSignalVideo[] = [];
 
-  if (rawJson && typeof rawJson === 'object') {
-    collectionMode = 'yt_dlp_public';
-    channelName =
-      String(rawJson.channel || rawJson.uploader || rawJson.title || channelName || 'Kênh công khai')
-        .replace(/\s*-\s*Videos$/i, '')
-        .trim();
-    handle = String(rawJson.uploader_id || rawJson.channel_id || '').trim();
-    if (typeof rawJson.channel_follower_count === 'number' && rawJson.channel_follower_count > 0) {
-      subscriberCount = rawJson.channel_follower_count;
-    }
-    if (Array.isArray(rawJson.thumbnails) && rawJson.thumbnails.length > 0) {
-      const thumb = rawJson.thumbnails[rawJson.thumbnails.length - 1]?.url;
-      if (typeof thumb === 'string' && /^https?:\/\//i.test(thumb)) {
-        avatarUrl = thumb;
+  if (platform === 'bilibili') {
+    const biliData = await fetchBilibiliChannelData(safeUrl, maxVideos, params.sessdata);
+    if (biliData) {
+      effectiveChannelUrl = biliData.resolvedUrl || safeUrl;
+      if (biliData.channelName) channelName = biliData.channelName;
+      if (biliData.handle) handle = biliData.handle;
+      if (biliData.avatarUrl) avatarUrl = biliData.avatarUrl;
+      if (biliData.subscriberCount) subscriberCount = biliData.subscriberCount;
+      if (biliData.totalVideoCount) totalVideoCount = biliData.totalVideoCount;
+      if (biliData.videos.length > 0) {
+        collectionMode = 'yt_dlp_public';
+        sampledVideos.push(...biliData.videos);
+      } else if (biliData.channelName) {
+        collectionMode = 'oembed_partial';
       }
     }
-    if (typeof rawJson.playlist_count === 'number') {
-      totalVideoCount = rawJson.playlist_count;
-    }
+  } else {
+    const rawJson = await runSafeYtDlpJson(safeUrl, 'channel', timeoutMs, maxVideos);
+    if (rawJson && typeof rawJson === 'object') {
+      collectionMode = 'yt_dlp_public';
+      channelName =
+        String(rawJson.channel || rawJson.uploader || rawJson.title || channelName || 'Kênh công khai')
+          .replace(/\s*-\s*Videos$/i, '')
+          .trim();
+      handle = String(rawJson.uploader_id || rawJson.channel_id || '').trim();
+      if (typeof rawJson.channel_follower_count === 'number' && rawJson.channel_follower_count > 0) {
+        subscriberCount = rawJson.channel_follower_count;
+      }
+      if (Array.isArray(rawJson.thumbnails) && rawJson.thumbnails.length > 0) {
+        const thumb = rawJson.thumbnails[rawJson.thumbnails.length - 1]?.url;
+        if (typeof thumb === 'string' && /^https?:\/\//i.test(thumb)) {
+          avatarUrl = thumb;
+        }
+      }
+      if (typeof rawJson.playlist_count === 'number') {
+        totalVideoCount = rawJson.playlist_count;
+      }
 
-    const extracted = extractVideosFromYtDlpPayload(
-      rawJson,
-      platform,
-      channelName,
-      safeUrl,
-      maxVideos
-    );
-    sampledVideos.push(...extracted);
-    if (!totalVideoCount && extracted.length > 0) {
-      totalVideoCount = extracted.length;
-    }
-  } else if (platform === 'youtube') {
-    const oembed = await fetchYoutubeOembedFallback(safeUrl);
-    if (oembed) {
-      collectionMode = 'oembed_partial';
-      channelName = oembed.authorName || channelName || 'YouTube Channel';
-      avatarUrl = oembed.thumbnailUrl;
-      if (oembed.title) {
-        sampledVideos.push({
-          id: generateCiId('vid'),
-          platform: 'youtube',
-          title: oembed.title,
-          author: channelName,
-          url: safeUrl,
-          thumbnailUrl: oembed.thumbnailUrl,
-        });
+      const extracted = extractVideosFromYtDlpPayload(
+        rawJson,
+        platform,
+        channelName,
+        safeUrl,
+        maxVideos
+      );
+      sampledVideos.push(...extracted);
+      if (!totalVideoCount && extracted.length > 0) {
+        totalVideoCount = extracted.length;
+      }
+    } else if (platform === 'youtube') {
+      const oembed = await fetchYoutubeOembedFallback(safeUrl);
+      if (oembed) {
+        collectionMode = 'oembed_partial';
+        channelName = oembed.authorName || channelName || 'YouTube Channel';
+        avatarUrl = oembed.thumbnailUrl;
+        if (oembed.title) {
+          sampledVideos.push({
+            id: generateCiId('vid'),
+            platform: 'youtube',
+            title: oembed.title,
+            author: channelName,
+            url: safeUrl,
+            thumbnailUrl: oembed.thumbnailUrl,
+          });
+        }
       }
     }
   }
 
   if (!channelName) {
     try {
-      const u = new URL(safeUrl);
-      const seg = u.pathname.split('/').filter(Boolean)[0] || u.hostname;
+      const u = new URL(effectiveChannelUrl);
+      const segments = u.pathname
+        .split('/')
+        .filter(Boolean)
+        .filter((s) => !/^(zh-hans|zh-hant|zh-cn|zh-tw|vi|en|ja|ko|th|id)$/i.test(s));
+      const seg = segments[0] || u.hostname;
       channelName = decodeURIComponent(seg);
-      handle = seg.startsWith('@') ? seg : '';
+      handle = seg.startsWith('@') ? seg : handle;
     } catch {
       channelName = 'Kênh tham khảo';
     }
@@ -941,6 +1489,10 @@ export async function analyzeChannelByUrl(params: {
         ? 'YouTube Partner Program (Ước tính)'
         : platform === 'tiktok'
         ? 'TikTok Creator Rewards / Affiliate (Ước tính)'
+        : platform === 'bilibili'
+        ? 'BiliBili 创作激励 / 花火商单 (Ước tính)'
+        : platform === 'douyin'
+        ? 'Douyin 中视频 / 星图商单 (Ước tính)'
         : 'Facebook In-Stream / Reels Bonus (Ước tính)',
     isActualOwnerData: false,
     eligibleMonetizedViews: estViews,
@@ -955,7 +1507,7 @@ export async function analyzeChannelByUrl(params: {
     ownerId: params.ownerId,
     projectId: params.projectId || null,
     platform,
-    channelUrl: safeUrl,
+    channelUrl: effectiveChannelUrl,
     channelName,
     handle,
     avatarUrl,
@@ -1033,6 +1585,7 @@ export async function fetchFullChannelVideos(params: {
   ownerId: string;
   channelId: string;
   maxVideos?: number;
+  sessdata?: string;
 }): Promise<CiReferenceChannel> {
   const existing = getCiReferenceChannelById(params.ownerId, params.channelId);
   if (!existing) {
@@ -1043,22 +1596,61 @@ export async function fetchFullChannelVideos(params: {
   const maxVideos = Math.max(20, Math.min(200, Math.round(Number(params.maxVideos) || 100)));
   const timeoutMs = maxVideos > 100 ? 50_000 : 35_000;
 
-  const rawJson = await runSafeYtDlpJson(safeUrl, 'channel', timeoutMs, maxVideos);
-  if (!rawJson || typeof rawJson !== 'object') {
-    throw new Error(
-      'Không thể quét thêm video công khai từ liên kết kênh này (nền tảng có thể giới hạn hoặc cần dán URL mục /videos của kênh).'
-    );
-  }
+  let freshVideos: CiSignalVideo[] = [];
+  let updatedChannelName = existing.channelName;
+  let updatedHandle = existing.handle;
+  let updatedAvatarUrl = existing.avatarUrl;
+  let subscriberCount = existing.subscriberCount;
+  let totalVideoCount = existing.totalVideoCount;
 
-  const freshVideos = extractVideosFromYtDlpPayload(
-    rawJson,
-    platform,
-    existing.channelName,
-    safeUrl,
-    maxVideos
-  );
-  if (freshVideos.length === 0) {
-    throw new Error('Không tìm thấy danh sách video công khai mới từ URL kênh này.');
+  if (platform === 'bilibili') {
+    const biliData = await fetchBilibiliChannelData(safeUrl, maxVideos, params.sessdata);
+    if (!biliData || biliData.videos.length === 0) {
+      throw new Error(
+        'Không thể lấy danh sách video công khai từ kênh Bilibili này (hãy kiểm tra link space.bilibili.com/<UID> hoặc thêm Cookie Bilibili SESSDATA trong Cấu hình chung).'
+      );
+    }
+    freshVideos = biliData.videos;
+    if (
+      biliData.channelName &&
+      (!updatedChannelName ||
+        /^(zh-hans|zh-hant|vi|en|kênh tham khảo|bilibili uid)/i.test(updatedChannelName.trim()))
+    ) {
+      updatedChannelName = biliData.channelName;
+    }
+    if (biliData.handle) updatedHandle = biliData.handle;
+    if (biliData.avatarUrl) updatedAvatarUrl = biliData.avatarUrl;
+    if (biliData.subscriberCount && biliData.subscriberCount > 0) {
+      subscriberCount = biliData.subscriberCount;
+    }
+    if (biliData.totalVideoCount && biliData.totalVideoCount > 0) {
+      totalVideoCount = biliData.totalVideoCount;
+    }
+  } else {
+    const rawJson = await runSafeYtDlpJson(safeUrl, 'channel', timeoutMs, maxVideos);
+    if (!rawJson || typeof rawJson !== 'object') {
+      throw new Error(
+        'Không thể quét thêm video công khai từ liên kết kênh này (nền tảng có thể giới hạn hoặc cần dán URL mục /videos của kênh).'
+      );
+    }
+
+    freshVideos = extractVideosFromYtDlpPayload(
+      rawJson,
+      platform,
+      existing.channelName,
+      safeUrl,
+      maxVideos
+    );
+    if (freshVideos.length === 0) {
+      throw new Error('Không tìm thấy danh sách video công khai mới từ URL kênh này.');
+    }
+
+    if (typeof rawJson.channel_follower_count === 'number' && rawJson.channel_follower_count > 0) {
+      subscriberCount = rawJson.channel_follower_count;
+    }
+    if (typeof rawJson.playlist_count === 'number' && rawJson.playlist_count > 0) {
+      totalVideoCount = rawJson.playlist_count;
+    }
   }
 
   const mergedMap = new Map<string, CiSignalVideo>();
@@ -1072,21 +1664,18 @@ export async function fetchFullChannelVideos(params: {
     }
   }
   const mergedVideos = Array.from(mergedMap.values());
-
-  const subscriberCount =
-    typeof rawJson.channel_follower_count === 'number' && rawJson.channel_follower_count > 0
-      ? rawJson.channel_follower_count
-      : existing.subscriberCount;
-  const totalVideoCount =
-    typeof rawJson.playlist_count === 'number' && rawJson.playlist_count > 0
-      ? rawJson.playlist_count
-      : Math.max(existing.totalVideoCount || 0, mergedVideos.length);
+  if (!totalVideoCount || totalVideoCount < mergedVideos.length) {
+    totalVideoCount = mergedVideos.length;
+  }
 
   const observedMetrics = computeObservedMetrics(mergedVideos, subscriberCount, 'yt_dlp_public');
   const now = new Date().toISOString();
 
   const updated: CiReferenceChannel = {
     ...existing,
+    channelName: updatedChannelName,
+    handle: updatedHandle,
+    avatarUrl: updatedAvatarUrl,
     subscriberCount,
     totalVideoCount,
     sampledVideos: mergedVideos,
