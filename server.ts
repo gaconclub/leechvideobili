@@ -2890,13 +2890,16 @@ interface FbPaginationDocIds {
 
 let cachedFbDocIds: FbPaginationDocIds | null = null;
 
-async function resolveFacebookPaginationDocIds(html: string): Promise<{
+async function resolveFacebookPaginationDocIds(
+  html: string,
+  forceRefresh = false
+): Promise<{
   reelsDocId: string;
   allVideosDocId: string;
   latestVideosDocId: string;
 }> {
   const now = Date.now();
-  if (cachedFbDocIds && now - cachedFbDocIds.fetchedAt < 30 * 60 * 1000) {
+  if (!forceRefresh && cachedFbDocIds && now - cachedFbDocIds.fetchedAt < 30 * 60 * 1000) {
     return {
       reelsDocId: cachedFbDocIds.reelsDocId,
       allVideosDocId: cachedFbDocIds.allVideosDocId,
@@ -2904,18 +2907,12 @@ async function resolveFacebookPaginationDocIds(html: string): Promise<{
     };
   }
 
-  let reelsDocId = '29259931620295125';
+  let reelsDocId = '30154247634263636';
   let allVideosDocId = '29643863005208862';
   let latestVideosDocId = '28893630133641002';
 
-  const targetUrls = new Set<string>();
-  for (const pm of html.matchAll(
-    /<(?:link|script)[^>]+(?:href|src)="(https:\/\/static\.xx\.fbcdn\.net\/rsrc\.php\/[^"]+\.js[^"]*)"/g
-  )) {
-    targetUrls.add(pm[1].replace(/&amp;/g, '&'));
-  }
-
-  // Also resolve JS bundles mapped to Reels/Videos root components via rsrcMap/compMap
+  // Extract rsrcMap/compMap first so Reels/Videos component JS bundles are scanned FIRST
+  // (logged-in pages have 60-120+ unrelated <link>/<script> bundles that would push Reels bundles past slice limits)
   const rsrcMap: Record<string, any> = {};
   const compMap: Record<string, any> = {};
   const scriptRe = /<script[^>]*>([\s\S]*?)<\/script>/gi;
@@ -2939,56 +2936,89 @@ async function resolveFacebookPaginationDocIds(html: string): Promise<{
     }
   }
 
-  for (const compName of [
+  const priorityUrls = new Set<string>();
+  const secondaryUrls = new Set<string>();
+
+  const priorityCompNames = new Set<string>([
     'ProfileCometCollectionRoot.react',
     'CometProfilePlusVideosRoot.react',
     'ProfileCometRoot.react',
-  ]) {
+    ...Object.keys(compMap).filter((k) => /Collection|Reel|Short|VideosRoot|ChannelTab/i.test(k)),
+  ]);
+
+  for (const compName of priorityCompNames) {
     const rList: string[] = Array.isArray(compMap[compName]?.r) ? compMap[compName].r : [];
     for (const rk of rList) {
       const entry = rsrcMap[rk];
       if (entry?.type === 'js' && typeof entry.src === 'string') {
-        targetUrls.add(entry.src);
+        priorityUrls.add(entry.src);
       }
     }
   }
 
-  const urlsToFetch = Array.from(targetUrls).slice(0, 28);
-  let foundAny = false;
-  await Promise.all(
-    urlsToFetch.map(async (jsUrl) => {
-      try {
-        const r = await fetch(jsUrl, { signal: AbortSignal.timeout(5000) });
-        if (!r.ok) return;
-        const js = await r.text();
-        const reelsM = js.match(
-          /"ProfileCometAppCollectionReelsRendererPaginationQuery_facebookRelayOperation",\s*\[\],\s*\(function\([^)]*\)\{[^}]{0,60}="(\d{10,25})"/
-        );
-        if (reelsM?.[1]) {
-          reelsDocId = reelsM[1];
-          foundAny = true;
-        }
-        const allVidM = js.match(
-          /"PagesCometChannelTabAllVideosCardImplPaginationQuery_facebookRelayOperation",\s*\[\],\s*\(function\([^)]*\)\{[^}]{0,60}="(\d{10,25})"/
-        );
-        if (allVidM?.[1]) {
-          allVideosDocId = allVidM[1];
-          foundAny = true;
-        }
-        const latestVidM = js.match(
-          /"CometChannelTabLatestVideosCardPaginationQuery_facebookRelayOperation",\s*\[\],\s*\(function\([^)]*\)\{[^}]{0,60}="(\d{10,25})"/
-        );
-        if (latestVidM?.[1]) {
-          latestVideosDocId = latestVidM[1];
-          foundAny = true;
-        }
-      } catch {
-        // ignore single bundle fetch failure
-      }
-    })
-  );
+  for (const pm of html.matchAll(
+    /<(?:link|script)[^>]+(?:href|src)="(https:\/\/static\.xx\.fbcdn\.net\/rsrc\.php\/[^"]+\.js[^"]*)"/g
+  )) {
+    const u = pm[1].replace(/&amp;/g, '&');
+    if (!priorityUrls.has(u)) secondaryUrls.add(u);
+  }
 
-  if (foundAny) {
+  for (const entry of Object.values(rsrcMap)) {
+    if (entry?.type === 'js' && typeof entry.src === 'string' && !priorityUrls.has(entry.src)) {
+      secondaryUrls.add(entry.src);
+    }
+  }
+
+  const urlsToFetch = [...Array.from(priorityUrls), ...Array.from(secondaryUrls)].slice(0, 88);
+  let foundReels = false;
+  let foundAllVideos = false;
+  let foundLatestVideos = false;
+
+  for (let i = 0; i < urlsToFetch.length; i += 16) {
+    const batch = urlsToFetch.slice(i, i + 16);
+    await Promise.all(
+      batch.map(async (jsUrl) => {
+        try {
+          const r = await fetch(jsUrl, { signal: AbortSignal.timeout(8000) });
+          if (!r.ok) return;
+          const js = await r.text();
+          if (!foundReels) {
+            const reelsM = js.match(
+              /"ProfileCometAppCollectionReelsRendererPaginationQuery_facebookRelayOperation",\s*\[\],\s*\(function\([^)]*\)\{[^}]{0,220}="(\d{10,25})"/
+            );
+            if (reelsM?.[1]) {
+              reelsDocId = reelsM[1];
+              foundReels = true;
+            }
+          }
+          if (!foundAllVideos) {
+            const allVidM = js.match(
+              /"PagesCometChannelTabAllVideosCardImplPaginationQuery_facebookRelayOperation",\s*\[\],\s*\(function\([^)]*\)\{[^}]{0,220}="(\d{10,25})"/
+            );
+            if (allVidM?.[1]) {
+              allVideosDocId = allVidM[1];
+              foundAllVideos = true;
+            }
+          }
+          if (!foundLatestVideos) {
+            const latestVidM = js.match(
+              /"CometChannelTabLatestVideosCardPaginationQuery_facebookRelayOperation",\s*\[\],\s*\(function\([^)]*\)\{[^}]{0,220}="(\d{10,25})"/
+            );
+            if (latestVidM?.[1]) {
+              latestVideosDocId = latestVidM[1];
+              foundLatestVideos = true;
+            }
+          }
+        } catch {
+          // ignore single bundle fetch failure
+        }
+      })
+    );
+    // Stop early once we have reelsDocId and scanned priority + first secondary batch
+    if (foundReels && (foundAllVideos || i >= 32)) break;
+  }
+
+  if (foundReels || foundAllVideos || foundLatestVideos) {
     cachedFbDocIds = { reelsDocId, allVideosDocId, latestVideosDocId, fetchedAt: now };
   }
   return { reelsDocId, allVideosDocId, latestVideosDocId };
@@ -3223,7 +3253,7 @@ async function extractFacebookListViaBrowserCdp(
     await new Promise((r) => setTimeout(r, 2800));
 
     let stagnantRounds = 0;
-    const maxScrollRounds = 12;
+    const maxScrollRounds = 20;
 
     for (let round = 0; round < maxScrollRounds; round += 1) {
       const beforeCount = videoMap.size;
@@ -3263,8 +3293,9 @@ async function extractFacebookListViaBrowserCdp(
                   title: aria
                 });
               });
-              window.scrollTo(0, document.body.scrollHeight);
-              window.scrollBy(0, 2000);
+              const maxH = Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0);
+              window.scrollTo(0, maxH);
+              window.scrollBy(0, 2400);
               return { title, items };
             } catch (e) {
               return { title: '', items: [] };
@@ -3292,17 +3323,21 @@ async function extractFacebookListViaBrowserCdp(
 
       if (videoMap.size >= maxItems) break;
 
-      await new Promise((r) => setTimeout(r, 1500));
+      // Facebook Reels GraphQL responses can be ~19MB each; wait for in-flight GraphQL requests to complete
+      await new Promise((r) => setTimeout(r, 2200));
+      for (let waitStep = 0; waitStep < 4 && gqlRequestIds.size > 0; waitStep += 1) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
 
       if (videoMap.size === beforeCount) {
         stagnantRounds += 1;
-        if (stagnantRounds >= 3) break;
+        if (stagnantRounds >= 4) break;
       } else {
         stagnantRounds = 0;
       }
     }
 
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 600));
 
     return {
       items: buildFbListItemsFromMap(videoMap, pageAuthor, maxItems),
@@ -3495,13 +3530,24 @@ async function extractFacebookListFromHtml(
         }
       }
 
-      // GraphQL pagination works BOTH logged-out (using lsd) and logged-in (using fb_dtsg + lsd + c_user) for up to 100 Reels/Videos
+      // GraphQL pagination works BOTH logged-out (using lsd) and logged-in (using fb_dtsg + lsd + c_user) for up to 150 Reels/Videos
       const fbDtsg =
         html.match(/"DTSGInitialData",\[\],\{"token":"([^"]+)"/)?.[1] ||
         html.match(/"DTSGInitData",\[\],\{"token":"([^"]+)"/)?.[1] ||
+        html.match(/"dtsg"\s*:\s*\{"token"\s*:\s*"([^"]+)"/)?.[1] ||
+        html.match(/name="fb_dtsg"\s+value="([^"]+)"/)?.[1] ||
         '';
-      const lsd = html.match(/"LSD",\[\],\{"token":"([^"]+)"/)?.[1] || '';
+      const lsd =
+        html.match(/"LSD",\[\],\{"token":"([^"]+)"/)?.[1] ||
+        html.match(/"lsd"\s*:\s*"([^"]+)"/)?.[1] ||
+        html.match(/name="lsd"\s+value="([^"]+)"/)?.[1] ||
+        '';
+      const htmlJazoest =
+        html.match(/"jazoest"\s*:\s*"(\d+)"/)?.[1] ||
+        html.match(/[?&]jazoest=(\d+)/)?.[1] ||
+        '';
       const cUser = combinedCookieHeader.match(/(?:^|;\s*)c_user=(\d+)/)?.[1] || '0';
+      const iUser = combinedCookieHeader.match(/(?:^|;\s*)i_user=(\d+)/)?.[1] || '';
       const hasAuthOrLsd = Boolean(lsd || fbDtsg);
       const canPaginateReels = Boolean(hasAuthOrLsd && reelsCollectionId && reelsHasNextPage && reelsEndCursor);
       const canPaginateVideos = Boolean(
@@ -3510,68 +3556,132 @@ async function extractFacebookListFromHtml(
           ((allVideosHasNextPage && allVideosEndCursor) || (latestVideosHasNextPage && latestVideosEndCursor))
       );
 
-      if ((canPaginateReels || canPaginateVideos) && videoMap.size < 100) {
+      const MAX_FB_LIST_ITEMS = 150;
+      const paginationStartedAt = Date.now();
+      const MAX_PAGINATION_BUDGET_MS = 55_000;
+
+      if ((canPaginateReels || canPaginateVideos) && videoMap.size < MAX_FB_LIST_ITEMS) {
         try {
-          const { reelsDocId, allVideosDocId, latestVideosDocId } = await resolveFacebookPaginationDocIds(html);
+          let docIds = await resolveFacebookPaginationDocIds(html);
           const pvVars: Record<string, boolean> = {};
           for (const m of html.matchAll(/"(__relay_internal__pv__[^"]+)"\s*:\s*(true|false)/g)) {
             pvVars[m[1]] = m[2] === 'true';
           }
           const rev = html.match(/"client_revision":(\d+)/)?.[1] || '';
           const hs = html.match(/"haste_session":"([^"]+)"/)?.[1] || '';
+          const jazoestSeed = fbDtsg || lsd;
+          const computedJazoest =
+            htmlJazoest ||
+            (jazoestSeed ? '2' + Array.from(jazoestSeed).reduce((s, ch) => s + ch.charCodeAt(0), 0) : '');
 
           const postFbGraphql = async (
             friendlyName: string,
             docId: string,
             variables: Record<string, any>
-          ): Promise<any | null> => {
-            const form = new URLSearchParams();
-            if (cUser !== '0') form.set('av', cUser);
-            form.set('__user', cUser);
-            form.set('__a', '1');
-            form.set('__comet_req', '15');
-            if (hs) form.set('__hs', hs);
-            if (rev) form.set('__rev', rev);
-            form.set('dpr', '1');
-            if (fbDtsg) form.set('fb_dtsg', fbDtsg);
-            if (lsd) form.set('lsd', lsd);
-            if (fbDtsg && lsd) {
-              const jazoest = '2' + Array.from(lsd).reduce((s, ch) => s + ch.charCodeAt(0), 0);
-              form.set('jazoest', jazoest);
-            }
-            form.set('fb_api_caller_class', 'RelayModern');
-            form.set('fb_api_req_friendly_name', friendlyName);
-            form.set('server_timestamps', 'true');
-            form.set('variables', JSON.stringify(variables));
-            form.set('doc_id', docId);
+          ): Promise<{ payloads: any[]; fatalError: boolean }> => {
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              try {
+                const form = new URLSearchParams();
+                if (cUser !== '0') form.set('av', iUser || cUser);
+                form.set('__user', cUser);
+                form.set('__a', '1');
+                form.set('__comet_req', '15');
+                if (hs) form.set('__hs', hs);
+                if (rev) form.set('__rev', rev);
+                form.set('dpr', '1');
+                if (fbDtsg) form.set('fb_dtsg', fbDtsg);
+                if (lsd) form.set('lsd', lsd);
+                if (computedJazoest) form.set('jazoest', computedJazoest);
+                form.set('fb_api_caller_class', 'RelayModern');
+                form.set('fb_api_req_friendly_name', friendlyName);
+                form.set('server_timestamps', 'true');
+                form.set('variables', JSON.stringify(variables));
+                form.set('doc_id', docId);
 
-            const gRes = await fetch('https://www.facebook.com/api/graphql/', {
-              method: 'POST',
-              headers: {
-                'User-Agent': USER_AGENT,
-                'Content-Type': 'application/x-www-form-urlencoded',
-                ...(lsd ? { 'X-FB-LSD': lsd } : {}),
-                'X-FB-Friendly-Name': friendlyName,
-                'X-ASBD-ID': '129477',
-                'Sec-Fetch-Dest': 'empty',
-                'Sec-Fetch-Mode': 'cors',
-                'Sec-Fetch-Site': 'same-origin',
-                Origin: 'https://www.facebook.com',
-                Referer: finalUrl,
-                ...(combinedCookieHeader ? { Cookie: combinedCookieHeader } : {}),
-              },
-              body: form.toString(),
-              signal: AbortSignal.timeout(12_000),
-            });
-            if (!gRes.ok) return null;
-            const gText = (await gRes.text()).replace(/^for\s*\(;;\);/, '');
-            const firstLine = gText.split(/\r?\n/).find((l) => l.trim().startsWith('{'));
-            if (!firstLine) return null;
-            const gJson = JSON.parse(firstLine);
-            if (gJson?.error || (Array.isArray(gJson?.errors) && gJson.errors.length > 0 && !gJson?.data)) {
-              return null;
+                const gRes = await fetch('https://www.facebook.com/api/graphql/', {
+                  method: 'POST',
+                  headers: {
+                    'User-Agent': USER_AGENT,
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    ...(lsd ? { 'X-FB-LSD': lsd } : {}),
+                    'X-FB-Friendly-Name': friendlyName,
+                    'X-ASBD-ID': '129477',
+                    'Sec-Fetch-Dest': 'empty',
+                    'Sec-Fetch-Mode': 'cors',
+                    'Sec-Fetch-Site': 'same-origin',
+                    Origin: 'https://www.facebook.com',
+                    Referer: finalUrl,
+                    ...(combinedCookieHeader ? { Cookie: combinedCookieHeader } : {}),
+                  },
+                  body: form.toString(),
+                  signal: AbortSignal.timeout(28_000),
+                });
+                if (!gRes.ok) {
+                  if (attempt === 0 && gRes.status >= 500) {
+                    await new Promise((r) => setTimeout(r, 400));
+                    continue;
+                  }
+                  return { payloads: [], fatalError: true };
+                }
+                const gText = (await gRes.text()).replace(/^for\s*\(;;\);/, '');
+                const payloads: any[] = [];
+                for (const line of gText.split(/\r?\n/)) {
+                  const trimmedLine = line.trim();
+                  if (!trimmedLine.startsWith('{')) continue;
+                  try {
+                    payloads.push(JSON.parse(trimmedLine));
+                  } catch {
+                    // ignore partial line
+                  }
+                }
+                if (payloads.length === 0) {
+                  return { payloads: [], fatalError: true };
+                }
+                const first = payloads[0];
+                const hasData = payloads.some((p) => p?.data && typeof p.data === 'object');
+                const fatalError = Boolean(
+                  first?.error || (Array.isArray(first?.errors) && first.errors.length > 0 && !hasData)
+                );
+                if (fatalError) {
+                  return { payloads, fatalError: true };
+                }
+                return { payloads, fatalError: false };
+              } catch {
+                if (attempt === 0) {
+                  await new Promise((r) => setTimeout(r, 400));
+                  continue;
+                }
+                return { payloads: [], fatalError: true };
+              }
             }
-            return gJson;
+            return { payloads: [], fatalError: true };
+          };
+
+          const extractAggregatedReelsFromPayloads = (
+            payloads: any[]
+          ): { edgesCount: number; endCursor: string; hasNextPage: boolean } => {
+            let edgesCount = 0;
+            let endCursor = '';
+            let hasNextPage = false;
+            for (const p of payloads) {
+              if (!p || typeof p !== 'object') continue;
+              collectFacebookVideosFromJsonObject(p, upsertVideo, pageAuthor);
+              const agg = p?.data?.node?.aggregated_fb_shorts || p?.data?.aggregated_fb_shorts;
+              if (agg && typeof agg === 'object') {
+                if (Array.isArray(agg.edges)) edgesCount += agg.edges.length;
+                if (agg.page_info?.end_cursor) endCursor = String(agg.page_info.end_cursor);
+                if (typeof agg.page_info?.has_next_page === 'boolean') {
+                  hasNextPage = agg.page_info.has_next_page;
+                }
+              }
+              if (p?.data?.page_info?.end_cursor) {
+                endCursor = String(p.data.page_info.end_cursor);
+                if (typeof p.data.page_info.has_next_page === 'boolean') {
+                  hasNextPage = p.data.page_info.has_next_page;
+                }
+              }
+            }
+            return { edgesCount, endCursor, hasNextPage };
           };
 
           // 1) Paginate Reels tab (aggregated_fb_shorts) — works both logged-out and logged-in
@@ -3579,12 +3689,21 @@ async function extractFacebookListFromHtml(
             let cursor = reelsEndCursor;
             let hasNext: boolean = reelsHasNextPage;
             let stagnantPages = 0;
+            let refreshedDocIdOnce = false;
 
-            for (let page = 0; page < 10 && hasNext && cursor && videoMap.size < 100; page += 1) {
+            for (
+              let page = 0;
+              page < 16 &&
+              hasNext &&
+              cursor &&
+              videoMap.size < MAX_FB_LIST_ITEMS &&
+              Date.now() - paginationStartedAt < MAX_PAGINATION_BUDGET_MS;
+              page += 1
+            ) {
               const beforeSize = videoMap.size;
-              const gJson = await postFbGraphql(
+              let { payloads, fatalError } = await postFbGraphql(
                 'ProfileCometAppCollectionReelsRendererPaginationQuery',
-                reelsDocId,
+                docIds.reelsDocId,
                 {
                   count: 10,
                   cursor,
@@ -3595,26 +3714,53 @@ async function extractFacebookListFromHtml(
                   ...pvVars,
                 }
               );
-              const agg = gJson?.data?.node?.aggregated_fb_shorts;
-              if (!agg || !Array.isArray(agg.edges) || agg.edges.length === 0) break;
 
-              collectFacebookVideosFromJsonObject(agg, upsertVideo, pageAuthor);
-              cursor = String(agg.page_info?.end_cursor || '');
-              hasNext = Boolean(agg.page_info?.has_next_page);
+              // If cached doc_id expired or returned empty, force-refresh doc_id from current HTML once and retry
+              if ((fatalError || payloads.length === 0) && !refreshedDocIdOnce) {
+                refreshedDocIdOnce = true;
+                cachedFbDocIds = null;
+                docIds = await resolveFacebookPaginationDocIds(html, true);
+                const retried = await postFbGraphql(
+                  'ProfileCometAppCollectionReelsRendererPaginationQuery',
+                  docIds.reelsDocId,
+                  {
+                    count: 10,
+                    cursor,
+                    id: reelsCollectionId,
+                    renderLocation: null,
+                    scale: 1,
+                    useDefaultActor: false,
+                    ...pvVars,
+                  }
+                );
+                payloads = retried.payloads;
+                fatalError = retried.fatalError;
+              }
+
+              if (fatalError || payloads.length === 0) break;
+              const pageRes = extractAggregatedReelsFromPayloads(payloads);
+              if (pageRes.edgesCount === 0 && videoMap.size === beforeSize) break;
+
+              cursor = pageRes.endCursor;
+              hasNext = pageRes.hasNextPage;
               if (videoMap.size === beforeSize) {
                 stagnantPages += 1;
                 if (stagnantPages >= 2) break;
               } else {
                 stagnantPages = 0;
               }
-              if (hasNext && cursor && videoMap.size < 100) {
-                await new Promise((r) => setTimeout(r, 140));
+              if (hasNext && cursor && videoMap.size < MAX_FB_LIST_ITEMS) {
+                await new Promise((r) => setTimeout(r, 120));
               }
             }
           }
 
           // 2) Paginate Videos tab (all_videos / latest_videos)
-          if (canPaginateVideos && videoMap.size < 100) {
+          if (
+            canPaginateVideos &&
+            videoMap.size < MAX_FB_LIST_ITEMS &&
+            Date.now() - paginationStartedAt < MAX_PAGINATION_BUDGET_MS
+          ) {
             const videoStreams: {
               name: string;
               docId: string;
@@ -3625,7 +3771,7 @@ async function extractFacebookListFromHtml(
             if (allVideosHasNextPage && allVideosEndCursor) {
               videoStreams.push({
                 name: 'PagesCometChannelTabAllVideosCardImplPaginationQuery',
-                docId: allVideosDocId,
+                docId: docIds.allVideosDocId,
                 cursor: allVideosEndCursor,
                 hasNext: allVideosHasNextPage,
                 field: 'all_videos',
@@ -3634,7 +3780,7 @@ async function extractFacebookListFromHtml(
             if (latestVideosHasNextPage && latestVideosEndCursor) {
               videoStreams.push({
                 name: 'CometChannelTabLatestVideosCardPaginationQuery',
-                docId: latestVideosDocId,
+                docId: docIds.latestVideosDocId,
                 cursor: latestVideosEndCursor,
                 hasNext: latestVideosHasNextPage,
                 field: 'latest_videos',
@@ -3645,9 +3791,17 @@ async function extractFacebookListFromHtml(
               let cursor = stream.cursor;
               let hasNext = stream.hasNext;
               let stagnantPages = 0;
-              for (let page = 0; page < 10 && hasNext && cursor && videoMap.size < 100; page += 1) {
+              for (
+                let page = 0;
+                page < 14 &&
+                hasNext &&
+                cursor &&
+                videoMap.size < MAX_FB_LIST_ITEMS &&
+                Date.now() - paginationStartedAt < MAX_PAGINATION_BUDGET_MS;
+                page += 1
+              ) {
                 const beforeSize = videoMap.size;
-                const gJson = await postFbGraphql(stream.name, stream.docId, {
+                const { payloads, fatalError } = await postFbGraphql(stream.name, stream.docId, {
                   alwaysIncludeAudioRooms: false,
                   count: 9,
                   cursor,
@@ -3658,13 +3812,18 @@ async function extractFacebookListFromHtml(
                   useDefaultActor: false,
                   ...pvVars,
                 });
-                const conn =
-                  gJson?.data?.node?.[stream.field] ||
-                  gJson?.data?.page?.[stream.field] ||
-                  gJson?.data?.[stream.field];
+                if (fatalError || payloads.length === 0) break;
+                let conn: any = null;
+                for (const p of payloads) {
+                  collectFacebookVideosFromJsonObject(p, upsertVideo, pageAuthor);
+                  const foundConn =
+                    p?.data?.node?.[stream.field] ||
+                    p?.data?.page?.[stream.field] ||
+                    p?.data?.[stream.field];
+                  if (foundConn) conn = foundConn;
+                }
                 if (!conn || !Array.isArray(conn.edges) || conn.edges.length === 0) break;
 
-                collectFacebookVideosFromJsonObject(conn, upsertVideo, pageAuthor);
                 cursor = String(conn.page_info?.end_cursor || '');
                 hasNext = Boolean(conn.page_info?.has_next_page);
                 if (videoMap.size === beforeSize) {
@@ -3673,14 +3832,14 @@ async function extractFacebookListFromHtml(
                 } else {
                   stagnantPages = 0;
                 }
-                if (hasNext && cursor && videoMap.size < 100) {
-                  await new Promise((r) => setTimeout(r, 140));
+                if (hasNext && cursor && videoMap.size < MAX_FB_LIST_ITEMS) {
+                  await new Promise((r) => setTimeout(r, 120));
                 }
               }
             }
           }
-        } catch {
-          // ignore pagination error and keep SSR items
+        } catch (pgErr: any) {
+          console.warn('[Facebook Reels Pagination] Fallback to SSR items:', pgErr?.message || pgErr);
         }
       }
 
@@ -3694,13 +3853,13 @@ async function extractFacebookListFromHtml(
             id: m[1],
             sourceUrl: `https://www.facebook.com/reel/${m[1]}`,
           });
-          if (videoMap.size >= 100) break;
+          if (videoMap.size >= MAX_FB_LIST_ITEMS) break;
         }
       }
 
       if (videoMap.size > 0) {
         return {
-          items: buildFbListItemsFromMap(videoMap, pageAuthor, 100),
+          items: buildFbListItemsFromMap(videoMap, pageAuthor, MAX_FB_LIST_ITEMS),
           loginRequired: false,
           isGlobalReelsFeed,
         };
@@ -3858,7 +4017,7 @@ async function inspectFacebookUrl(rawUrl: string, rawCookies?: string): Promise<
             }
           }
         }
-        return Array.from(merged.values()).slice(0, 100);
+        return Array.from(merged.values()).slice(0, 150);
       };
 
       const htmlList = await extractFacebookListFromHtml(listTargetUrl, rawCookies);
@@ -3866,9 +4025,26 @@ async function inspectFacebookUrl(rawUrl: string, rawCookies?: string): Promise<
         return htmlList.items;
       }
 
-      // If /videos tab hit Facebook's anonymous rate-limit (returning only ~9 SSR items),
-      // also fetch the sibling /reels tab (which paginates up to 100 videos even without cookies) and merge.
       let combinedHtmlItems = htmlList.items;
+
+      // If logged-in cookies stalled at only ~10 SSR videos (e.g. stale/throttled cookie or logged-in schema drift),
+      // try clean anonymous public pagination which fetches up to 150 Reels on public pages!
+      if (buildFacebookCookieHeader(rawCookies) && combinedHtmlItems.length < 25) {
+        try {
+          const anonList = await extractFacebookListFromHtml(listTargetUrl, '');
+          if (anonList.items.length > 0) {
+            combinedHtmlItems = mergeFbItemLists(combinedHtmlItems, anonList.items);
+            if (combinedHtmlItems.length >= 25) {
+              return combinedHtmlItems;
+            }
+          }
+        } catch {
+          // ignore anonymous fallback error
+        }
+      }
+
+      // If /videos tab hit Facebook's anonymous rate-limit (returning only ~9 SSR items),
+      // also fetch the sibling /reels tab (which paginates up to 150 videos even without cookies) and merge.
       let siblingUrl = '';
       if (/\/videos(?:\/)?(?:[?#]|$)/i.test(listTargetUrl)) {
         siblingUrl = listTargetUrl.replace(/\/videos(\/)?(?=[?#]|$)/i, '/reels');
@@ -3895,7 +4071,7 @@ async function inspectFacebookUrl(rawUrl: string, rawCookies?: string): Promise<
       }
 
       // Use local Edge/Chrome headless CDP scroll to paginate beyond Facebook's initial ~10 SSR items
-      const cdpList = await extractFacebookListViaBrowserCdp(listTargetUrl, rawCookies, 100);
+      const cdpList = await extractFacebookListViaBrowserCdp(listTargetUrl, rawCookies, 150);
       if (cdpList.items.length > 0 || combinedHtmlItems.length > 0) {
         const mergedItems = mergeFbItemLists(combinedHtmlItems, cdpList.items);
         if (mergedItems.length > 0) {
