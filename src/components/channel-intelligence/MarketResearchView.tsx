@@ -93,18 +93,14 @@ export const MarketResearchView: React.FC<MarketResearchViewProps> = ({
       ]);
       setReports(repList);
       setProjects(projRes.data || []);
-      if (!selectedId && repList.length > 0) {
-        setSelectedId(repList[0].id);
-      }
-      if (!memoryProjectId && (projRes.data || []).length > 0) {
-        setMemoryProjectId(projRes.data![0].id);
-      }
+      setSelectedId((prev) => prev || repList[0]?.id || null);
+      setMemoryProjectId((prev) => prev || projRes.data?.[0]?.id || '');
     } catch (err: any) {
       setError(err?.message || 'Không thể tải báo cáo thị trường.');
     } finally {
       setLoading(false);
     }
-  }, [selectedId, memoryProjectId]);
+  }, []);
 
   useEffect(() => {
     void loadData();

@@ -692,7 +692,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
       </div>
 
       {/* Mode 1: Per-Channel Detailed Performance & Recommended Videos */}
-      {viewMode === 'channels' ? (
+      <div className={viewMode === 'channels' ? 'block' : 'hidden'}>
         <ChannelPerformanceDetailPanel
           socialAccounts={accounts}
           onNavigateScreen={onNavigateScreen}
@@ -702,8 +702,9 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
           }}
           batchDownloadBridge={batchDownloadBridge}
         />
-      ) : (
-        <>
+      </div>
+
+      <div className={viewMode === 'overview' ? 'block space-y-4' : 'hidden'}>
 
       {/* Feedback Alerts */}
       {errorMsg && (
@@ -1529,8 +1530,7 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
           </div>
         )}
       </div>
-        </>
-      )}
+      </div>
     </div>
   );
 };

@@ -163,6 +163,9 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
   batchDownloadBridge,
 }) => {
   const [activeScreen, setActiveScreen] = useState<CiScreenId>('CI-01');
+  const [mountedScreens, setMountedScreens] = useState<Partial<Record<CiScreenId, boolean>>>({
+    'CI-01': true,
+  });
   const [overview, setOverview] = useState<CiDashboardOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
@@ -173,6 +176,18 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
     contentId?: string;
   } | null>(null);
   const [tickingScheduler, setTickingScheduler] = useState(false);
+
+  useEffect(() => {
+    setMountedScreens((prev) => (prev[activeScreen] ? prev : { ...prev, [activeScreen]: true }));
+  }, [activeScreen]);
+
+  const clearPendingProject = useCallback(() => setPendingProjectId(null), []);
+  const clearPendingChannel = useCallback(() => setPendingChannelId(null), []);
+  const clearPendingPerfProject = useCallback(() => setPendingPerfProjectId(null), []);
+  const clearPendingContentTarget = useCallback(() => setPendingContentTarget(null), []);
+  const handleOpenSocialAccounts = useCallback(() => setActiveScreen('CI-08'), []);
+  const handleOpenPublishingCenter = useCallback(() => setActiveScreen('CI-09'), []);
+  const handleNavigateReferenceLibrary = useCallback(() => setActiveScreen('CI-06'), []);
 
   const loadDashboard = useCallback(async () => {
     setLoadingOverview(true);
@@ -379,111 +394,135 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
         </div>
       </div>
 
-      {/* Active Screen Viewport */}
-      {activeScreen === 'CI-01' && (
-        <DashboardView
-          overview={overview}
-          loading={loadingOverview}
-          onRefresh={loadDashboard}
-          onNavigate={setActiveScreen}
-          onOpenProject={handleOpenProject}
-          onRunSchedulerTick={handleRunSchedulerTick}
-          isTickingScheduler={tickingScheduler}
-        />
+      {/* Active Screen Viewport (Lazy-mount + CSS hidden so incomplete tasks keep running across tab switches) */}
+      {mountedScreens['CI-01'] && (
+        <div className={activeScreen === 'CI-01' ? 'block' : 'hidden'}>
+          <DashboardView
+            overview={overview}
+            loading={loadingOverview}
+            onRefresh={loadDashboard}
+            onNavigate={setActiveScreen}
+            onOpenProject={handleOpenProject}
+            onRunSchedulerTick={handleRunSchedulerTick}
+            isTickingScheduler={tickingScheduler}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-02' && (
-        <MarketResearchView
-          onDataChanged={loadDashboard}
-          onNavigateReferenceLibrary={() => setActiveScreen('CI-06')}
-        />
+      {mountedScreens['CI-02'] && (
+        <div className={activeScreen === 'CI-02' ? 'block' : 'hidden'}>
+          <MarketResearchView
+            onDataChanged={loadDashboard}
+            onNavigateReferenceLibrary={handleNavigateReferenceLibrary}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-03' && (
-        <ChannelAnalyzerView
-          initialChannelId={pendingChannelId}
-          onClearInitialChannel={() => setPendingChannelId(null)}
-          onOpenStudioWithIdea={onOpenStudioWithIdea}
-          onDataChanged={loadDashboard}
-          batchDownloadBridge={batchDownloadBridge}
-        />
+      {mountedScreens['CI-03'] && (
+        <div className={activeScreen === 'CI-03' ? 'block' : 'hidden'}>
+          <ChannelAnalyzerView
+            initialChannelId={pendingChannelId}
+            onClearInitialChannel={clearPendingChannel}
+            onOpenStudioWithIdea={onOpenStudioWithIdea}
+            onDataChanged={loadDashboard}
+            batchDownloadBridge={batchDownloadBridge}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-04' && (
-        <TopicDiscoveryView
-          onOpenProject={handleOpenProject}
-          onOpenStudioWithIdea={onOpenStudioWithIdea}
-          onDataChanged={loadDashboard}
-        />
+      {mountedScreens['CI-04'] && (
+        <div className={activeScreen === 'CI-04' ? 'block' : 'hidden'}>
+          <TopicDiscoveryView
+            onOpenProject={handleOpenProject}
+            onOpenStudioWithIdea={onOpenStudioWithIdea}
+            onDataChanged={loadDashboard}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-05' && (
-        <ProjectsView
-          initialProjectId={pendingProjectId}
-          onClearInitialProject={() => setPendingProjectId(null)}
-          onOpenStudioWithIdea={onOpenStudioWithIdea}
-          onOpenContentLibrary={handleOpenContentLibrary}
-          onOpenSocialAccounts={() => setActiveScreen('CI-08')}
-          onOpenPublishingCenter={() => setActiveScreen('CI-09')}
-          onOpenPerformanceCenter={handleOpenPerformanceCenter}
-          onProjectsMutated={loadDashboard}
-        />
+      {mountedScreens['CI-05'] && (
+        <div className={activeScreen === 'CI-05' ? 'block' : 'hidden'}>
+          <ProjectsView
+            initialProjectId={pendingProjectId}
+            onClearInitialProject={clearPendingProject}
+            onOpenStudioWithIdea={onOpenStudioWithIdea}
+            onOpenContentLibrary={handleOpenContentLibrary}
+            onOpenSocialAccounts={handleOpenSocialAccounts}
+            onOpenPublishingCenter={handleOpenPublishingCenter}
+            onOpenPerformanceCenter={handleOpenPerformanceCenter}
+            onProjectsMutated={loadDashboard}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-06' && (
-        <ReferenceLibraryView
-          onOpenChannelInAnalyzer={handleOpenChannelInAnalyzer}
-          onOpenStudioWithIdea={onOpenStudioWithIdea}
-          onDataChanged={loadDashboard}
-        />
+      {mountedScreens['CI-06'] && (
+        <div className={activeScreen === 'CI-06' ? 'block' : 'hidden'}>
+          <ReferenceLibraryView
+            onOpenChannelInAnalyzer={handleOpenChannelInAnalyzer}
+            onOpenStudioWithIdea={onOpenStudioWithIdea}
+            onDataChanged={loadDashboard}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-07' && (
-        <ContentLibraryView
-          initialProjectId={pendingContentTarget?.projectId || null}
-          initialContentId={pendingContentTarget?.contentId || null}
-          onClearInitialTarget={() => setPendingContentTarget(null)}
-          onOpenStudioWithIdea={onOpenStudioWithIdea}
-          onDataChanged={loadDashboard}
-        />
+      {mountedScreens['CI-07'] && (
+        <div className={activeScreen === 'CI-07' ? 'block' : 'hidden'}>
+          <ContentLibraryView
+            initialProjectId={pendingContentTarget?.projectId || null}
+            initialContentId={pendingContentTarget?.contentId || null}
+            onClearInitialTarget={clearPendingContentTarget}
+            onOpenStudioWithIdea={onOpenStudioWithIdea}
+            onDataChanged={loadDashboard}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-08' && (
-        <SocialAccountsView
-          onNavigateScreen={setActiveScreen}
-          onDataChanged={loadDashboard}
-        />
+      {mountedScreens['CI-08'] && (
+        <div className={activeScreen === 'CI-08' ? 'block' : 'hidden'}>
+          <SocialAccountsView
+            onNavigateScreen={setActiveScreen}
+            onDataChanged={loadDashboard}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-09' && (
-        <PublishingCenterView
-          onNavigateScreen={setActiveScreen}
-          onDataChanged={loadDashboard}
-        />
+      {mountedScreens['CI-09'] && (
+        <div className={activeScreen === 'CI-09' ? 'block' : 'hidden'}>
+          <PublishingCenterView
+            onNavigateScreen={setActiveScreen}
+            onDataChanged={loadDashboard}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-10' && (
-        <PerformanceCenterView
-          initialProjectId={pendingPerfProjectId}
-          onClearInitialProject={() => setPendingPerfProjectId(null)}
-          onNavigateScreen={setActiveScreen}
-          onDataChanged={loadDashboard}
-          batchDownloadBridge={batchDownloadBridge}
-        />
+      {mountedScreens['CI-10'] && (
+        <div className={activeScreen === 'CI-10' ? 'block' : 'hidden'}>
+          <PerformanceCenterView
+            initialProjectId={pendingPerfProjectId}
+            onClearInitialProject={clearPendingPerfProject}
+            onNavigateScreen={setActiveScreen}
+            onDataChanged={loadDashboard}
+            batchDownloadBridge={batchDownloadBridge}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-11' && (
-        <AiControlCenterView
-          onOpenGlobalSettings={onOpenGlobalSettings}
-          onDataChanged={loadDashboard}
-        />
+      {mountedScreens['CI-11'] && (
+        <div className={activeScreen === 'CI-11' ? 'block' : 'hidden'}>
+          <AiControlCenterView
+            onOpenGlobalSettings={onOpenGlobalSettings}
+            onDataChanged={loadDashboard}
+          />
+        </div>
       )}
 
-      {activeScreen === 'CI-12' && (
-        <CiSettingsView
-          onOpenGlobalSettings={onOpenGlobalSettings}
-          onSynced={loadDashboard}
-        />
+      {mountedScreens['CI-12'] && (
+        <div className={activeScreen === 'CI-12' ? 'block' : 'hidden'}>
+          <CiSettingsView
+            onOpenGlobalSettings={onOpenGlobalSettings}
+            onSynced={loadDashboard}
+          />
+        </div>
       )}
     </div>
   );

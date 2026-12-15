@@ -172,9 +172,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   useEffect(() => {
     if (initialProjectId) {
       setSelectedProjectId(initialProjectId);
+      void loadProjects();
       onClearInitialProject?.();
     }
-  }, [initialProjectId, onClearInitialProject]);
+  }, [initialProjectId, loadProjects, onClearInitialProject]);
 
   const [projectContentItems, setProjectContentItems] = useState<CiContentItem[]>([]);
   const [projectAccounts, setProjectAccounts] = useState<CiSocialAccount[]>([]);

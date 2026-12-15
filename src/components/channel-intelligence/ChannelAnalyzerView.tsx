@@ -187,28 +187,28 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       setChannels(chList);
       setProjects(projRes.data || []);
       setFolders(folderList);
-      if (initialChannelId && chList.some((c) => c.id === initialChannelId)) {
-        setSelectedId(initialChannelId);
-        onClearInitialChannel?.();
-      } else if (!selectedId && chList.length > 0) {
-        setSelectedId(chList[0].id);
-      }
-      if (!memoryProjectId && (projRes.data || []).length > 0) {
-        setMemoryProjectId(projRes.data![0].id);
-      }
-      if (!activeFolderId && folderList.length > 0) {
-        setActiveFolderId(folderList[0].id);
-      }
+      setSelectedId((prev) => prev || chList[0]?.id || null);
+      setMemoryProjectId((prev) => prev || projRes.data?.[0]?.id || '');
+      setActiveFolderId((prev) => prev || folderList[0]?.id || null);
     } catch (err: any) {
       setError(err?.message || 'Không thể tải danh sách kênh đã phân tích.');
     } finally {
       setLoading(false);
     }
-  }, [initialChannelId, onClearInitialChannel, selectedId, memoryProjectId, activeFolderId]);
+  }, []);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (!initialChannelId) return;
+    setSelectedId(initialChannelId);
+    if (!channels.some((c) => c.id === initialChannelId)) {
+      void loadData();
+    }
+    onClearInitialChannel?.();
+  }, [initialChannelId, channels, loadData, onClearInitialChannel]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === selectedId) || channels[0] || null,
