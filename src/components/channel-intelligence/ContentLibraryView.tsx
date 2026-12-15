@@ -250,9 +250,10 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
       setSelectedId(initialContentId);
     }
     if (initialProjectId || initialContentId) {
+      void loadAll();
       onClearInitialTarget?.();
     }
-  }, [initialProjectId, initialContentId, onClearInitialTarget]);
+  }, [initialProjectId, initialContentId, loadAll, onClearInitialTarget]);
 
   const selectedItem = useMemo(
     () => items.find((i) => i.id === selectedId) || null,

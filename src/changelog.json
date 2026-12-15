@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.80",
+    "version": "1.0.81",
     "date": "15/12/2026",
-    "title": "feat(channel): add Bilibili public channel scraper and SESSDATA support",
+    "title": "refactor(channel-intelligence): optimize screen mounting and state updates",
     "changes": [
-      "feat(channel): add Bilibili public channel scraper and SESSDATA support"
+      "refactor(channel-intelligence): optimize screen mounting and state updates"
     ]
   },
   {

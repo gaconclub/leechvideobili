@@ -74,15 +74,13 @@ export const TopicDiscoveryView: React.FC<TopicDiscoveryViewProps> = ({
     try {
       const list = await fetchCiTopics();
       setTopics(list);
-      if (!selectedId && list.length > 0) {
-        setSelectedId(list[0].id);
-      }
+      setSelectedId((prev) => prev || list[0]?.id || null);
     } catch (err: any) {
       setError(err?.message || 'Không thể tải danh sách chủ đề.');
     } finally {
       setLoading(false);
     }
-  }, [selectedId]);
+  }, []);
 
   useEffect(() => {
     void loadTopics();

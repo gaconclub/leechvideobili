@@ -80,18 +80,14 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
       setChannels(chList);
       setVideos(vidList);
       setProjects(projRes.data || []);
-      if (!selectedVideoId && vidList.length > 0) {
-        setSelectedVideoId(vidList[0].id);
-      }
-      if (!memoryProjectId && (projRes.data || []).length > 0) {
-        setMemoryProjectId(projRes.data![0].id);
-      }
+      setSelectedVideoId((prev) => prev || vidList[0]?.id || null);
+      setMemoryProjectId((prev) => prev || projRes.data?.[0]?.id || '');
     } catch (err: any) {
       setError(err?.message || 'Không thể tải thư viện tham khảo.');
     } finally {
       setLoading(false);
     }
-  }, [selectedVideoId, memoryProjectId]);
+  }, []);
 
   useEffect(() => {
     void loadAll();
