@@ -8,6 +8,7 @@ import type {
   CiPublishJob,
   CiPublishLogEntry,
   CiPublishPreflightCheck,
+  CiPublishScheduleMode,
   CiPublishVisibility,
   CiSocialAccount,
 } from '../../src/types/channelIntelligence';
@@ -20,7 +21,10 @@ import {
   sanitizePublicDescription,
   sanitizePublicHashtags,
 } from './productionService';
-import { getDecryptedSocialToken } from './socialOAuthService';
+import {
+  getDecryptedSocialToken,
+  refreshSocialAccountHealthOrToken,
+} from './socialOAuthService';
 import {
   addCiMemory,
   appendCiAuditLog,
@@ -29,7 +33,9 @@ import {
   getCiProjectById,
   getCiPublishJobById,
   getCiSocialAccountById,
+  listAllDueScheduledPublishJobs,
   listCiMemories,
+  recoverStalePublishingJobs,
   saveCiPublishJob,
   updateCiContentItemRecord,
 } from './store';
@@ -308,7 +314,9 @@ export function evaluatePublishPreflight(params: {
     });
   }
 
-  // 5. Schedule time validity
+  // 5. Schedule time & mode validity
+  const scheduleMode: CiPublishScheduleMode =
+    job.scheduleMode === 'platform_native' ? 'platform_native' : 'server_queue';
   if (job.scheduledAt) {
     const ms = Date.parse(job.scheduledAt);
     if (!Number.isFinite(ms)) {
@@ -318,12 +326,45 @@ export function evaluatePublishPreflight(params: {
         status: 'fail',
         detail: 'Định dạng thời gian hẹn đăng không hợp lệ.',
       });
+    } else if (scheduleMode === 'platform_native') {
+      const leadMs = ms - Date.now();
+      if (job.platform === 'tiktok') {
+        checks.push({
+          code: 'SCHEDULE_TIME',
+          label: 'Thời gian lên lịch',
+          status: 'warn',
+          detail:
+            'TikTok API không hỗ trợ đẩy lịch sẵn khi tắt máy; hệ thống sẽ tự đăng theo hàng đợi máy chủ.',
+        });
+      } else if (leadMs < 10 * 60 * 1000) {
+        checks.push({
+          code: 'SCHEDULE_TIME',
+          label: 'Thời gian lên lịch',
+          status: 'warn',
+          detail:
+            'Lên lịch trực tiếp trên YouTube/Facebook cần cách hiện tại ít nhất 10–15 phút. Nếu cận giờ, hãy dùng Hàng đợi máy chủ.',
+        });
+      } else if (job.platform === 'facebook' && leadMs > 30 * 24 * 60 * 60 * 1000) {
+        checks.push({
+          code: 'SCHEDULE_TIME',
+          label: 'Thời gian lên lịch',
+          status: 'fail',
+          detail: 'Facebook Page API chỉ cho phép hẹn lịch tối đa trước 30 ngày.',
+        });
+      } else {
+        checks.push({
+          code: 'SCHEDULE_TIME',
+          label: 'Thời gian lên lịch',
+          status: 'pass',
+          detail: `Đẩy lịch trực tiếp lên ${job.platform.toUpperCase()} (${new Date(ms).toLocaleString('vi-VN')}) — tắt máy vẫn tự đăng.`,
+        });
+      }
     } else {
       checks.push({
         code: 'SCHEDULE_TIME',
         label: 'Thời gian lên lịch',
         status: 'pass',
-        detail: `Đã đặt lịch: ${new Date(ms).toLocaleString('vi-VN')}.`,
+        detail: `Hàng đợi máy chủ tự động đăng lúc ${new Date(ms).toLocaleString('vi-VN')} (chạy ngầm khi đóng trình duyệt, yêu cầu máy chủ hoạt động).`,
       });
     }
   } else {
@@ -339,6 +380,18 @@ export function evaluatePublishPreflight(params: {
   return { passed, checks };
 }
 
+function normalizeScheduleMode(
+  mode: CiPublishScheduleMode | undefined,
+  platform: CiPlatformId,
+  scheduledAt: string | null
+): CiPublishScheduleMode {
+  if (!scheduledAt) return 'server_queue';
+  if (mode === 'platform_native' && (platform === 'youtube' || platform === 'facebook')) {
+    return 'platform_native';
+  }
+  return 'server_queue';
+}
+
 export function createPublishJobValidated(params: {
   ownerId: string;
   contentItemId: string;
@@ -349,6 +402,7 @@ export function createPublishJobValidated(params: {
   publishHashtags?: string[];
   pinnedComment?: string;
   scheduledAt?: string | null;
+  scheduleMode?: CiPublishScheduleMode;
 }): CiPublishJob {
   const content = getCiContentItemById(params.ownerId, params.contentItemId);
   if (!content) {
@@ -402,6 +456,7 @@ export function createPublishJobValidated(params: {
     scheduledAt = new Date(parsed).toISOString();
   }
 
+  const scheduleMode = normalizeScheduleMode(params.scheduleMode, account.platform, scheduledAt);
   const nowIso = new Date().toISOString();
   const job: CiPublishJob = {
     id: generateCiId('pub'),
@@ -418,6 +473,8 @@ export function createPublishJobValidated(params: {
     publishHashtags: hashtags,
     pinnedComment,
     scheduledAt,
+    scheduleMode,
+    scheduledOnPlatform: false,
     status: 'awaiting_confirmation',
     preflightPassed: false,
     preflightChecks: [],
@@ -465,12 +522,13 @@ export function updatePublishJobValidated(
   ownerId: string,
   jobId: string,
   patch: Partial<{
-    visibility: CiPublishVisibility;
-    publishTitle: string;
-    publishDescription: string;
-    publishHashtags: string[];
-    pinnedComment: string;
-    scheduledAt: string | null;
+    visibility?: CiPublishVisibility;
+    publishTitle?: string;
+    publishDescription?: string;
+    publishHashtags?: string[];
+    pinnedComment?: string;
+    scheduledAt?: string | null;
+    scheduleMode?: CiPublishScheduleMode;
   }>
 ): CiPublishJob {
   const existing = getCiPublishJobById(ownerId, jobId);
@@ -493,6 +551,12 @@ export function updatePublishJobValidated(
       nextScheduledAt = new Date(ms).toISOString();
     }
   }
+
+  const nextScheduleMode = normalizeScheduleMode(
+    patch.scheduleMode !== undefined ? patch.scheduleMode : existing.scheduleMode,
+    existing.platform,
+    nextScheduledAt
+  );
 
   // Editing metadata/schedule resets explicit user confirmation so user must re-confirm final payload!
   const updated: CiPublishJob = {
@@ -517,6 +581,7 @@ export function updatePublishJobValidated(
         ? patch.pinnedComment.trim().slice(0, 500)
         : existing.pinnedComment,
     scheduledAt: nextScheduledAt,
+    scheduleMode: nextScheduleMode,
     confirmedByUser: false,
     confirmedAt: null,
     status: existing.status === 'cancelled' ? 'cancelled' : 'awaiting_confirmation',
@@ -946,7 +1011,7 @@ async function uploadToYouTubeReal(params: {
   accessToken: string;
   localFilePath: string;
   job: CiPublishJob;
-}): Promise<{ externalPostId: string; externalPostUrl: string }> {
+}): Promise<{ externalPostId: string; externalPostUrl: string; scheduledOnPlatform?: boolean }> {
   const stat = fs.statSync(params.localFilePath);
   const fullDesc = [
     params.job.publishDescription,
@@ -954,6 +1019,24 @@ async function uploadToYouTubeReal(params: {
   ]
     .filter(Boolean)
     .join('\n\n');
+
+  const schedMs = params.job.scheduledAt ? Date.parse(params.job.scheduledAt) : NaN;
+  const useNativeSchedule =
+    params.job.scheduleMode === 'platform_native' &&
+    Number.isFinite(schedMs) &&
+    schedMs > Date.now() + 2 * 60 * 1000;
+
+  const statusPayload: Record<string, unknown> = useNativeSchedule
+    ? {
+        // YouTube Data API v3 requires privacyStatus: 'private' when publishAt is set
+        privacyStatus: 'private',
+        publishAt: new Date(schedMs).toISOString(),
+        selfDeclaredMadeForKids: false,
+      }
+    : {
+        privacyStatus: params.job.visibility,
+        selfDeclaredMadeForKids: false,
+      };
 
   const initRes = await fetch(
     'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
@@ -971,10 +1054,7 @@ async function uploadToYouTubeReal(params: {
           description: fullDesc.slice(0, 5000),
           tags: params.job.publishHashtags.map((t) => t.replace(/^#/, '')).slice(0, 15),
         },
-        status: {
-          privacyStatus: params.job.visibility,
-          selfDeclaredMadeForKids: false,
-        },
+        status: statusPayload,
       }),
       signal: AbortSignal.timeout(25_000),
     }
@@ -1011,6 +1091,7 @@ async function uploadToYouTubeReal(params: {
   return {
     externalPostId: String(uploadJson.id),
     externalPostUrl: `https://www.youtube.com/watch?v=${uploadJson.id}`,
+    scheduledOnPlatform: useNativeSchedule,
   };
 }
 
@@ -1122,24 +1203,37 @@ async function uploadToFacebookReal(params: {
   localFilePath: string | null;
   publicVideoUrl: string | null;
   job: CiPublishJob;
-}): Promise<{ externalPostId: string; externalPostUrl: string }> {
+}): Promise<{ externalPostId: string; externalPostUrl: string; scheduledOnPlatform?: boolean }> {
   const description = [params.job.publishDescription, params.job.publishHashtags.join(' ')]
     .filter(Boolean)
     .join('\n\n');
 
+  const schedMs = params.job.scheduledAt ? Date.parse(params.job.scheduledAt) : NaN;
+  const nowMs = Date.now();
+  const useNativeSchedule =
+    params.job.scheduleMode === 'platform_native' &&
+    Number.isFinite(schedMs) &&
+    schedMs >= nowMs + 10 * 60 * 1000 &&
+    schedMs <= nowMs + 30 * 24 * 60 * 60 * 1000;
+  const scheduledUnixSec = useNativeSchedule ? String(Math.floor(schedMs / 1000)) : null;
+
   if (params.publicVideoUrl && !params.localFilePath) {
+    const bodyParams = new URLSearchParams({
+      access_token: params.pageAccessToken,
+      file_url: params.publicVideoUrl,
+      title: params.job.publishTitle,
+      description,
+      published: useNativeSchedule ? 'false' : params.job.visibility === 'public' ? 'true' : 'false',
+    });
+    if (scheduledUnixSec) {
+      bodyParams.set('scheduled_publish_time', scheduledUnixSec);
+    }
     const res = await fetch(
       `https://graph-video.facebook.com/v21.0/${encodeURIComponent(params.pageId)}/videos`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          access_token: params.pageAccessToken,
-          file_url: params.publicVideoUrl,
-          title: params.job.publishTitle,
-          description,
-          published: params.job.visibility === 'public' ? 'true' : 'false',
-        }),
+        body: bodyParams,
         signal: AbortSignal.timeout(60_000),
       }
     );
@@ -1152,6 +1246,7 @@ async function uploadToFacebookReal(params: {
     return {
       externalPostId: String(json.id),
       externalPostUrl: `https://www.facebook.com/${json.id}`,
+      scheduledOnPlatform: useNativeSchedule,
     };
   }
 
@@ -1162,7 +1257,13 @@ async function uploadToFacebookReal(params: {
     form.append('access_token', params.pageAccessToken);
     form.append('title', params.job.publishTitle);
     form.append('description', description);
-    form.append('published', params.job.visibility === 'public' ? 'true' : 'false');
+    form.append(
+      'published',
+      useNativeSchedule ? 'false' : params.job.visibility === 'public' ? 'true' : 'false'
+    );
+    if (scheduledUnixSec) {
+      form.append('scheduled_publish_time', scheduledUnixSec);
+    }
     form.append('source', blob, path.basename(params.localFilePath));
 
     const res = await fetch(
@@ -1182,10 +1283,31 @@ async function uploadToFacebookReal(params: {
     return {
       externalPostId: String(json.id),
       externalPostUrl: `https://www.facebook.com/${json.id}`,
+      scheduledOnPlatform: useNativeSchedule,
     };
   }
 
   throw new Error('Không tìm thấy tệp video MP4 hoặc URL video công khai hợp lệ để đăng Facebook.');
+}
+
+async function ensureFreshSocialAccountForPublish(
+  ownerId: string,
+  account: CiSocialAccount
+): Promise<CiSocialAccount> {
+  const expMs = account.tokenExpiresAt ? Date.parse(account.tokenExpiresAt) : NaN;
+  const expiresSoonOrExpired =
+    Number.isFinite(expMs) && expMs - Date.now() <= 30 * 60 * 1000;
+  if (
+    account.hasRefreshToken &&
+    (expiresSoonOrExpired || account.status === 'expiring_soon' || account.status === 'expired')
+  ) {
+    try {
+      return await refreshSocialAccountHealthOrToken(ownerId, account.id);
+    } catch {
+      return account;
+    }
+  }
+  return account;
 }
 
 export async function executePublishJobNow(
@@ -1209,7 +1331,10 @@ export async function executePublishJobNow(
   }
 
   const content = getCiContentItemById(ownerId, existing.contentItemId);
-  const account = getCiSocialAccountById(ownerId, existing.socialAccountId);
+  let account = getCiSocialAccountById(ownerId, existing.socialAccountId);
+  if (account) {
+    account = await ensureFreshSocialAccountForPublish(ownerId, account);
+  }
   const preflight = evaluatePublishPreflight({ ownerId, job: existing, content, account });
 
   const startIso = new Date().toISOString();
@@ -1260,7 +1385,11 @@ export async function executePublishJobNow(
       );
     }
 
-    let result: { externalPostId: string; externalPostUrl: string };
+    let result: {
+      externalPostId: string;
+      externalPostUrl: string;
+      scheduledOnPlatform?: boolean;
+    };
     if (existing.platform === 'youtube') {
       if (!localFilePath) {
         throw new Error(
@@ -1295,9 +1424,11 @@ export async function executePublishJobNow(
     }
 
     const doneIso = new Date().toISOString();
+    const isNativeScheduled = Boolean(result.scheduledOnPlatform);
     const publishedJob: CiPublishJob = {
       ...publishingState,
       status: 'published',
+      scheduledOnPlatform: isNativeScheduled,
       externalPostId: result.externalPostId,
       externalPostUrl: result.externalPostUrl,
       publishedAt: doneIso,
@@ -1305,8 +1436,10 @@ export async function executePublishJobNow(
       publishLogs: [
         makePublishLog(
           'success',
-          'PUBLISH_SUCCEEDED',
-          `Xuất bản thành công! Mã bài đăng: ${result.externalPostId}.`
+          isNativeScheduled ? 'PUBLISH_SCHEDULED_ON_PLATFORM' : 'PUBLISH_SUCCEEDED',
+          isNativeScheduled && publishingState.scheduledAt
+            ? `Đã tải video và đặt lịch trực tiếp trên ${publishingState.platform.toUpperCase()} vào ${new Date(publishingState.scheduledAt).toLocaleString('vi-VN')} (nền tảng sẽ tự công khai kể cả khi bạn tắt máy). ID: ${result.externalPostId}.`
+            : `Xuất bản thành công! Mã bài đăng: ${result.externalPostId}.`
         ),
         ...publishingState.publishLogs,
       ].slice(0, 40),
@@ -1314,14 +1447,18 @@ export async function executePublishJobNow(
     };
     saveCiPublishJob(publishedJob);
 
-    updateCiContentItemRecord(ownerId, content.id, { workflowStatus: 'published' });
+    updateCiContentItemRecord(ownerId, content.id, {
+      workflowStatus: isNativeScheduled ? 'scheduled' : 'published',
+    });
 
     appendCiAuditLog({
       ownerId,
-      action: 'PUBLISH_JOB_PUBLISHED',
+      action: isNativeScheduled ? 'PUBLISH_JOB_SCHEDULED_NATIVE' : 'PUBLISH_JOB_PUBLISHED',
       targetType: 'publish_job',
       targetId: publishedJob.id,
-      summary: `Đăng tải thành công "${publishedJob.publishTitle.slice(0, 80)}" lên ${publishedJob.platform.toUpperCase()} (ID: ${publishedJob.externalPostId}).`,
+      summary: isNativeScheduled
+        ? `Đẩy video lên lịch ${publishedJob.platform.toUpperCase()} "${publishedJob.publishTitle.slice(0, 70)}" (ID: ${publishedJob.externalPostId}).`
+        : `Đăng tải thành công "${publishedJob.publishTitle.slice(0, 80)}" lên ${publishedJob.platform.toUpperCase()} (ID: ${publishedJob.externalPostId}).`,
     });
 
     return publishedJob;
@@ -1352,6 +1489,80 @@ export async function executePublishJobNow(
   }
 }
 
+const activeScheduledJobIds = new Set<string>();
+let publishSchedulerSweepRunning = false;
+
+export async function runDueScheduledPublishJobs(options?: {
+  ownerId?: string;
+}): Promise<{
+  checkedAt: string;
+  dueCount: number;
+  executedCount: number;
+  publishedCount: number;
+  failedCount: number;
+  recoveredCount: number;
+  processedJobIds: string[];
+}> {
+  const checkedAt = new Date().toISOString();
+  if (publishSchedulerSweepRunning) {
+    return {
+      checkedAt,
+      dueCount: 0,
+      executedCount: 0,
+      publishedCount: 0,
+      failedCount: 0,
+      recoveredCount: 0,
+      processedJobIds: [],
+    };
+  }
+  publishSchedulerSweepRunning = true;
+  try {
+    const recoveredCount = recoverStalePublishingJobs(15 * 60 * 1000);
+    const dueJobs = listAllDueScheduledPublishJobs(Date.now(), options?.ownerId);
+    let executedCount = 0;
+    let publishedCount = 0;
+    let failedCount = 0;
+    const processedJobIds: string[] = [];
+
+    for (const job of dueJobs) {
+      if (activeScheduledJobIds.has(job.id)) continue;
+      activeScheduledJobIds.add(job.id);
+      try {
+        console.log(
+          `[CI Scheduler] Executing due scheduled publish job ${job.id} (${job.platform} -> ${job.socialAccountName}, scheduledAt=${job.scheduledAt})`
+        );
+        const result = await executePublishJobNow(job.ownerId, job.id);
+        executedCount += 1;
+        processedJobIds.push(job.id);
+        if (result.status === 'published') publishedCount += 1;
+        else if (result.status === 'failed') failedCount += 1;
+      } catch (err: any) {
+        executedCount += 1;
+        failedCount += 1;
+        processedJobIds.push(job.id);
+        console.error(
+          `[CI Scheduler] Scheduled job ${job.id} threw unexpected error:`,
+          err?.message || err
+        );
+      } finally {
+        activeScheduledJobIds.delete(job.id);
+      }
+    }
+
+    return {
+      checkedAt,
+      dueCount: dueJobs.length,
+      executedCount,
+      publishedCount,
+      failedCount,
+      recoveredCount,
+      processedJobIds,
+    };
+  } finally {
+    publishSchedulerSweepRunning = false;
+  }
+}
+
 export async function directPublishContentToAccounts(params: {
   ownerId: string;
   contentId: string;
@@ -1362,6 +1573,7 @@ export async function directPublishContentToAccounts(params: {
   publishHashtags?: string[];
   pinnedComment?: string;
   scheduledAt?: string | null;
+  scheduleMode?: CiPublishScheduleMode;
   executeNow?: boolean;
 }): Promise<{ content: CiContentItem; jobs: CiPublishJob[] }> {
   const existingContent = getCiContentItemById(params.ownerId, params.contentId);
@@ -1422,16 +1634,25 @@ export async function directPublishContentToAccounts(params: {
       publishHashtags: params.publishHashtags,
       pinnedComment: params.pinnedComment,
       scheduledAt: params.scheduledAt ?? null,
+      scheduleMode: params.scheduleMode,
     });
 
     const confirmed = confirmPublishJob({
       ownerId: params.ownerId,
       jobId: job.id,
       confirmedByUser: true,
-      confirmationNote: 'Đăng trực tiếp từ CI-07 sau khi kiểm tra nội dung.',
+      confirmationNote: params.scheduledAt
+        ? job.scheduleMode === 'platform_native'
+          ? 'Đẩy trước lên lịch chính thức của nền tảng từ CI-07.'
+          : 'Hẹn giờ tự động đăng qua hàng đợi máy chủ từ CI-07.'
+        : 'Đăng trực tiếp từ CI-07 sau khi kiểm tra nội dung.',
     });
 
-    if (!params.scheduledAt && params.executeNow !== false) {
+    const shouldUploadImmediately =
+      (!params.scheduledAt && params.executeNow !== false) ||
+      (Boolean(params.scheduledAt) && confirmed.scheduleMode === 'platform_native');
+
+    if (shouldUploadImmediately) {
       const executed = await executePublishJobNow(params.ownerId, confirmed.id);
       jobs.push(executed);
     } else {

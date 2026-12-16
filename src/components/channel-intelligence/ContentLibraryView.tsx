@@ -32,6 +32,7 @@ import type {
   CiPlatformId,
   CiProject,
   CiPublishJob,
+  CiPublishScheduleMode,
   CiPublishVisibility,
   CiSocialAccount,
 } from '../../types/channelIntelligence';
@@ -223,6 +224,8 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   const [selectedDirectAccountIds, setSelectedDirectAccountIds] = useState<string[]>([]);
   const [directVisibility, setDirectVisibility] = useState<CiPublishVisibility>('public');
   const [directScheduleMode, setDirectScheduleMode] = useState<'now' | 'scheduled'>('now');
+  const [directScheduleType, setDirectScheduleType] =
+    useState<CiPublishScheduleMode>('server_queue');
   const [directScheduleLocal, setDirectScheduleLocal] = useState('');
   const [directPublishing, setDirectPublishing] = useState(false);
   const [directPublishResults, setDirectPublishResults] = useState<CiPublishJob[]>([]);
@@ -613,19 +616,31 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
         publishHashtags: parsedTags.length > 0 ? parsedTags : undefined,
         pinnedComment: editCta.trim() || undefined,
         scheduledAt: scheduledIso,
+        scheduleMode: directScheduleMode === 'scheduled' ? directScheduleType : 'server_queue',
         executeNow: directScheduleMode === 'now',
       });
 
       setItems((prev) => prev.map((x) => (x.id === res.content.id ? res.content : x)));
       setDirectPublishResults(res.jobs);
-      const publishedCount = res.jobs.filter((j) => j.status === 'published').length;
+      window.dispatchEvent(new CustomEvent('ci:publish-jobs-changed'));
+      const nativeScheduledCount = res.jobs.filter(
+        (j) => j.status === 'published' && j.scheduledOnPlatform
+      ).length;
+      const publishedCount = res.jobs.filter(
+        (j) => j.status === 'published' && !j.scheduledOnPlatform
+      ).length;
       const scheduledCount = res.jobs.filter((j) => j.status === 'scheduled').length;
       const failedCount = res.jobs.filter((j) => j.status === 'failed').length;
-      if (publishedCount > 0 || scheduledCount > 0) {
+      if (publishedCount > 0 || scheduledCount > 0 || nativeScheduledCount > 0) {
         setNoticeMsg(
           [
             publishedCount > 0 ? `Đã đăng ngay lên ${publishedCount} tài khoản` : '',
-            scheduledCount > 0 ? `Đã lên lịch ${scheduledCount} tài khoản` : '',
+            nativeScheduledCount > 0
+              ? `Đã đẩy lịch lên nền tảng cho ${nativeScheduledCount} tài khoản (tắt máy vẫn tự đăng)`
+              : '',
+            scheduledCount > 0
+              ? `Đã đưa ${scheduledCount} lệnh vào Hàng đợi đăng tải CI-09`
+              : '',
             failedCount > 0 ? `${failedCount} tài khoản gặp lỗi` : '',
           ]
             .filter(Boolean)
@@ -2007,24 +2022,54 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                             </div>
 
                             {directScheduleMode === 'scheduled' && (
-                              <div className="flex justify-end">
-                                <button
-                                  type="button"
-                                  disabled={
-                                    directPublishing ||
-                                    selectedDirectAccountIds.length === 0 ||
-                                    !directScheduleLocal
-                                  }
-                                  onClick={handleDirectPublishSelected}
-                                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45"
-                                >
-                                  {directPublishing ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <Send className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>Xác nhận hẹn lịch đăng ({selectedDirectAccountIds.length})</span>
-                                </button>
+                              <div className="space-y-2 rounded-lg bg-white/75 dark:bg-[#0c1021]/80 border border-slate-200 dark:border-white/10 p-2.5">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                                  <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                                    Cách thực thi khi tắt trình duyệt / tắt máy:
+                                  </label>
+                                  <select
+                                    value={directScheduleType}
+                                    onChange={(e) =>
+                                      setDirectScheduleType(e.target.value as CiPublishScheduleMode)
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-white/10 text-xs"
+                                  >
+                                    <option value="server_queue">
+                                      Hàng đợi máy chủ (Đóng tab vẫn chạy, cần bật máy/server)
+                                    </option>
+                                    <option value="platform_native">
+                                      Đẩy sẵn lên lịch YouTube/FB (Tắt máy vẫn tự đăng, ≥15 phút)
+                                    </option>
+                                  </select>
+                                </div>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                                  {directScheduleType === 'platform_native'
+                                    ? 'YouTube & Facebook sẽ nhận video ngay và tự công khai đúng giờ kể cả khi bạn tắt hẳn app/máy tính. Tài khoản TikTok vẫn tự đăng qua Hàng đợi máy chủ.'
+                                    : 'Lệnh sẽ hiển thị trong Hàng đợi đăng tải (CI-09). Bạn có thể đóng tab trình duyệt, máy chủ nền sẽ tự đăng khi đến giờ (nếu tắt máy, hệ thống sẽ đăng bù ngay khi bật lại).'}
+                                </p>
+                                <div className="flex justify-end">
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      directPublishing ||
+                                      selectedDirectAccountIds.length === 0 ||
+                                      !directScheduleLocal
+                                    }
+                                    onClick={handleDirectPublishSelected}
+                                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-45"
+                                  >
+                                    {directPublishing ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Send className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>
+                                      {directScheduleType === 'platform_native'
+                                        ? `Đẩy lên lịch & vào Hàng đợi (${selectedDirectAccountIds.length})`
+                                        : `Đưa vào Hàng đợi hẹn giờ (${selectedDirectAccountIds.length})`}
+                                    </span>
+                                  </button>
+                                </div>
                               </div>
                             )}
 
@@ -2040,7 +2085,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                                       onClick={onOpenPublishingCenter}
                                       className="text-[11px] font-bold text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
                                     >
-                                      Quản lý trong CI-09 →
+                                      Xem trong Hàng đợi đăng tải (CI-09) →
                                     </button>
                                   )}
                                 </div>
@@ -2052,7 +2097,23 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                                     <span className="font-semibold text-slate-800 dark:text-slate-200">
                                       [{job.platform.toUpperCase()}] {job.socialAccountName}
                                     </span>
-                                    {job.status === 'published' ? (
+                                    {job.status === 'published' && job.scheduledOnPlatform ? (
+                                      <a
+                                        href={job.externalPostUrl || '#'}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-indigo-600 dark:text-indigo-300 font-bold inline-flex items-center gap-1 hover:underline"
+                                      >
+                                        <span>
+                                          Đã đẩy lịch lên {job.platform.toUpperCase()} (
+                                          {job.scheduledAt
+                                            ? new Date(job.scheduledAt).toLocaleString('vi-VN')
+                                            : ''}
+                                          )
+                                        </span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    ) : job.status === 'published' ? (
                                       <a
                                         href={job.externalPostUrl || '#'}
                                         target="_blank"
@@ -2064,7 +2125,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                                       </a>
                                     ) : job.status === 'scheduled' ? (
                                       <span className="text-cyan-600 dark:text-cyan-300 font-semibold">
-                                        Đã hẹn đăng lúc{' '}
+                                        Đã vào Hàng đợi CI-09 · Tự đăng lúc{' '}
                                         {job.scheduledAt
                                           ? new Date(job.scheduledAt).toLocaleString('vi-VN')
                                           : ''}

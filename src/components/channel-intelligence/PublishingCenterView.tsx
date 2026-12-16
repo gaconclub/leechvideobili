@@ -20,6 +20,7 @@ import type {
   CiPlatformId,
   CiProject,
   CiPublishJob,
+  CiPublishScheduleMode,
   CiPublishingStats,
   CiPublishStatus,
   CiPublishVisibility,
@@ -39,10 +40,12 @@ import {
   getCiPublishAiAdviceApi,
   rewriteCiPublishJobMetadataApi,
   runCiPublishPreflightApi,
+  runCiSchedulerTickApi,
   updateCiPublishJobApi,
 } from '../../lib/channelIntelligenceDb';
 
 interface PublishingCenterViewProps {
+  isActive?: boolean;
   onNavigateScreen: (screen: CiScreenId) => void;
   onOpenContentLibrary?: (projectId?: string | null, contentId?: string | null) => void;
   onDataChanged?: () => void;
@@ -119,7 +122,42 @@ function isoToDatetimeLocal(iso: string | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function formatScheduleCountdown(iso: string | null): string {
+  if (!iso) return '';
+  const targetMs = Date.parse(iso);
+  if (!Number.isFinite(targetMs)) return '';
+  const diffMs = targetMs - Date.now();
+  if (diffMs <= 0) return 'Đến giờ — đang chờ quét tự động';
+  const totalMin = Math.round(diffMs / 60_000);
+  if (totalMin < 60) return `Còn ${Math.max(1, totalMin)} phút`;
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hours < 24) return mins > 0 ? `Còn ${hours}g ${mins}p` : `Còn ${hours} giờ`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `Còn ${days} ngày ${remHours}g` : `Còn ${days} ngày`;
+}
+
+function getQueuePriority(status: CiPublishStatus): number {
+  switch (status) {
+    case 'publishing':
+      return 0;
+    case 'scheduled':
+      return 1;
+    case 'awaiting_confirmation':
+    case 'draft':
+      return 2;
+    case 'failed':
+      return 3;
+    case 'published':
+      return 4;
+    default:
+      return 5;
+  }
+}
+
 export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
+  isActive = true,
   onNavigateScreen,
   onOpenContentLibrary,
   onDataChanged,
@@ -158,6 +196,9 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   const [createHashtags, setCreateHashtags] = useState('');
   const [createPinned, setCreatePinned] = useState('');
   const [createScheduleLocal, setCreateScheduleLocal] = useState('');
+  const [createScheduleMode, setCreateScheduleMode] =
+    useState<CiPublishScheduleMode>('server_queue');
+  const [createConfirmNow, setCreateConfirmNow] = useState(true);
   const [creating, setCreating] = useState(false);
 
   // Detail editor state
@@ -167,6 +208,8 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   const [editPinned, setEditPinned] = useState('');
   const [editVisibility, setEditVisibility] = useState<CiPublishVisibility>('public');
   const [editScheduleLocal, setEditScheduleLocal] = useState('');
+  const [editScheduleMode, setEditScheduleMode] =
+    useState<CiPublishScheduleMode>('server_queue');
 
   // Mandatory confirmation gate state
   const [confirmChecked, setConfirmChecked] = useState(false);
@@ -175,8 +218,8 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [aiRewriteDirection, setAiRewriteDirection] = useState('');
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
     setErrorMsg('');
     try {
       const [jobsRes, contentRes, accountsData, projRes] = await Promise.all([
@@ -189,7 +232,18 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
         fetchCiSocialAccounts(),
         fetchCiProjects({ page: 1 }),
       ]);
-      setJobs(jobsRes.items);
+      const sorted = [...jobsRes.items].sort((a, b) => {
+        const pa = getQueuePriority(a.status);
+        const pb = getQueuePriority(b.status);
+        if (pa !== pb) return pa - pb;
+        if (a.status === 'scheduled' && b.status === 'scheduled') {
+          const ta = a.scheduledAt ? Date.parse(a.scheduledAt) : Infinity;
+          const tb = b.scheduledAt ? Date.parse(b.scheduledAt) : Infinity;
+          if (ta !== tb) return ta - tb;
+        }
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+      setJobs(sorted);
       setStats(jobsRes.stats);
       const map: Record<string, CiContentItem> = {};
       for (const c of contentRes.items) map[c.id] = c;
@@ -198,19 +252,46 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
       setSocialAccounts(accountsData);
       setProjects(projRes.data || []);
       setSelectedJobId((cur) => {
-        if (cur && jobsRes.items.some((j) => j.id === cur)) return cur;
-        return jobsRes.items[0]?.id || null;
+        if (cur && sorted.some((j) => j.id === cur)) return cur;
+        return sorted[0]?.id || null;
       });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể tải dữ liệu Trung tâm đăng tải.');
     } finally {
-      setLoading(false);
+      if (!opts?.silent) setLoading(false);
     }
   }, [projectFilter, platformFilter, statusFilter]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (isActive) {
+      void loadAll({ silent: true });
+    }
+  }, [isActive, loadAll]);
+
+  useEffect(() => {
+    const onJobsChanged = () => {
+      void loadAll({ silent: true });
+    };
+    window.addEventListener('ci:publish-jobs-changed', onJobsChanged);
+    return () => window.removeEventListener('ci:publish-jobs-changed', onJobsChanged);
+  }, [loadAll]);
+
+  const hasActiveQueuedOrRunningJobs = useMemo(
+    () => jobs.some((j) => j.status === 'scheduled' || j.status === 'publishing'),
+    [jobs]
+  );
+
+  useEffect(() => {
+    if (!hasActiveQueuedOrRunningJobs) return;
+    const timer = setInterval(() => {
+      void loadAll({ silent: true });
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [hasActiveQueuedOrRunningJobs, loadAll]);
 
   const selectedJob = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) || null,
@@ -237,6 +318,9 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     setEditPinned(selectedJob.pinnedComment);
     setEditVisibility(selectedJob.visibility);
     setEditScheduleLocal(isoToDatetimeLocal(selectedJob.scheduledAt));
+    setEditScheduleMode(
+      selectedJob.scheduleMode === 'platform_native' ? 'platform_native' : 'server_queue'
+    );
     setConfirmChecked(false);
     setConfirmNote('');
     setConfirmDeleteId(null);
@@ -275,6 +359,9 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
         .split(/[\s,]+/)
         .map((t) => t.trim())
         .filter(Boolean);
+      const scheduledIso = createScheduleLocal
+        ? new Date(createScheduleLocal).toISOString()
+        : null;
       const created = await createCiPublishJobApi({
         contentItemId: createContentId,
         socialAccountId: createAccountId,
@@ -283,14 +370,27 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
         publishDescription: createDesc.trim(),
         publishHashtags: hashtags,
         pinnedComment: createPinned.trim(),
-        scheduledAt: createScheduleLocal ? new Date(createScheduleLocal).toISOString() : null,
+        scheduledAt: scheduledIso,
+        scheduleMode: scheduledIso ? createScheduleMode : 'server_queue',
+        confirmNow: Boolean(scheduledIso && createConfirmNow),
       });
       setShowCreateForm(false);
       setCreateContentId('');
       setCreateAccountId('');
       setCreateScheduleLocal('');
+      setCreateScheduleMode('server_queue');
       setSelectedJobId(created.id);
-      setNoticeMsg('Đã tạo lệnh đăng tải mới (đang chờ bạn kiểm tra & xác nhận thủ công).');
+      if (created.status === 'published' && created.scheduledOnPlatform) {
+        setNoticeMsg(
+          `Đã đẩy video lên lịch chính thức của ${PLATFORM_LABELS[created.platform]} — tắt máy/app vẫn tự công khai đúng giờ.`
+        );
+      } else if (created.status === 'scheduled') {
+        setNoticeMsg(
+          'Đã xác nhận và đưa video vào Hàng đợi đăng tải tự động! Máy chủ nền sẽ đăng đúng giờ đã hẹn.'
+        );
+      } else {
+        setNoticeMsg('Đã tạo lệnh đăng tải mới (đang chờ bạn kiểm tra & xác nhận thủ công).');
+      }
       await loadAll();
       onDataChanged?.();
     } catch (err: any) {
@@ -310,16 +410,20 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
         .split(/[\s,]+/)
         .map((t) => t.trim())
         .filter(Boolean);
+      const scheduledIso = editScheduleLocal
+        ? new Date(editScheduleLocal).toISOString()
+        : null;
       const updated = await updateCiPublishJobApi(selectedJob.id, {
         visibility: editVisibility,
         publishTitle: editTitle.trim(),
         publishDescription: editDesc.trim(),
         publishHashtags: hashtags,
         pinnedComment: editPinned.trim(),
-        scheduledAt: editScheduleLocal ? new Date(editScheduleLocal).toISOString() : null,
+        scheduledAt: scheduledIso,
+        scheduleMode: scheduledIso ? editScheduleMode : 'server_queue',
       });
       replaceJob(updated);
-      setNoticeMsg('Đã lưu chỉnh sửa nội dung đăng tải. Vui lòng xác nhận lại trước khi đăng.');
+      setNoticeMsg('Đã lưu chỉnh sửa & lịch hẹn. Vui lòng bấm Xác nhận ở Cổng xác nhận bên dưới để đưa vào hàng đợi tự động đăng.');
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể cập nhật lệnh đăng tải.');
     } finally {
@@ -408,18 +512,64 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     setNoticeMsg('Đã điền khung giờ AI gợi ý vào ô hẹn lịch — bấm "Lưu thay đổi" để áp dụng.');
   };
 
+  const handleRunSchedulerNow = async () => {
+    setBusyAction('scheduler_tick');
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const res = await runCiSchedulerTickApi();
+      await loadAll();
+      onDataChanged?.();
+      const pt = res?.publishTick;
+      if (pt && pt.executedCount > 0) {
+        setNoticeMsg(
+          `Đã quét lịch đến hạn: thực thi ${pt.executedCount} lệnh (${pt.publishedCount} thành công, ${pt.failedCount} lỗi).`
+        );
+      } else {
+        setNoticeMsg('Đã kiểm tra hàng đợi: chưa có lệnh nào đến giờ hẹn cần đăng ngay.');
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể chạy kiểm tra lịch tự động.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleConfirmPublish = async () => {
     if (!selectedJob || !confirmChecked) return;
     setBusyAction('confirm');
     setErrorMsg('');
+    setNoticeMsg('');
     try {
       const updated = await confirmCiPublishJobApi(
         selectedJob.id,
         confirmNote.trim() || 'Đã xem trước video và xác nhận thông tin đăng tải.'
       );
-      replaceJob(updated);
       setConfirmChecked(false);
-      setNoticeMsg('Đã xác nhận xuất bản & ghi nhật ký kiểm toán. Bạn có thể bấm Đăng tải ngay.');
+      if (
+        updated.scheduledAt &&
+        updated.scheduleMode === 'platform_native' &&
+        (updated.platform === 'youtube' || updated.platform === 'facebook')
+      ) {
+        const executed = await executeCiPublishJobApi(updated.id);
+        replaceJob(executed);
+        if (executed.status === 'published') {
+          setNoticeMsg(
+            `Đã đẩy video lên lịch chính thức của ${PLATFORM_LABELS[executed.platform]}! Kể cả khi tắt app/máy tính, nền tảng vẫn tự công khai đúng giờ.`
+          );
+        } else {
+          setErrorMsg(
+            `Đã xác nhận nhưng chưa đẩy được lên lịch ${PLATFORM_LABELS[executed.platform]}: ${executed.lastError || 'Vui lòng kiểm tra kết nối.'}`
+          );
+        }
+      } else {
+        replaceJob(updated);
+        setNoticeMsg(
+          updated.scheduledAt
+            ? `Đã xác nhận & đưa vào Hàng đợi tự động đăng lúc ${new Date(updated.scheduledAt).toLocaleString('vi-VN')} (đóng tab trình duyệt vẫn tự đăng khi máy chủ đang chạy).`
+            : 'Đã xác nhận xuất bản & ghi nhật ký kiểm toán. Bạn có thể bấm Đăng tải ngay.'
+        );
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể xác nhận lệnh đăng tải.');
     } finally {
@@ -495,7 +645,18 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => void handleRunSchedulerNow()}
+            disabled={busyAction === 'scheduler_tick'}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/35 bg-indigo-500/10 hover:bg-indigo-500/20 px-3 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-200 cursor-pointer whitespace-nowrap disabled:opacity-50"
+          >
+            <CalendarClock
+              className={`h-3.5 w-3.5 ${busyAction === 'scheduler_tick' ? 'animate-spin' : ''}`}
+            />
+            {busyAction === 'scheduler_tick' ? 'Đang quét...' : 'Quét lịch đến hạn'}
+          </button>
           <button
             type="button"
             onClick={() => void loadAll()}
@@ -513,6 +674,18 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
             <Plus className="h-3.5 w-3.5" />
             Tạo lệnh đăng mới
           </button>
+        </div>
+      </div>
+
+      {/* Auto-scheduler explanation banner */}
+      <div className="rounded-xl border border-indigo-400/25 bg-indigo-500/[0.06] dark:bg-indigo-500/[0.09] px-4 py-2.5 text-xs text-slate-700 dark:text-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div className="leading-relaxed">
+          <span className="font-bold text-indigo-700 dark:text-indigo-300">
+            Bộ lập lịch tự động đang bật (quét 20 giây/lần):
+          </span>{' '}
+          Đóng tab hoặc trình duyệt vẫn tự đăng đúng giờ khi máy chủ đang chạy. Nếu cần{' '}
+          <strong>tắt hẳn app &amp; tắt máy tính</strong> vẫn tự đăng, hãy chọn chế độ{' '}
+          <strong>Đẩy sẵn lên lịch YouTube/Facebook</strong> (≥ 15 phút trước giờ đăng).
         </div>
       </div>
 
@@ -738,6 +911,42 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                 </div>
               </div>
 
+              {createScheduleLocal && (
+                <div className="rounded-xl border border-indigo-400/25 bg-indigo-500/[0.06] dark:bg-indigo-500/[0.09] p-3 space-y-2.5">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 items-center">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Chế độ chạy lịch tự động:
+                    </label>
+                    <select
+                      value={createScheduleMode}
+                      onChange={(e) =>
+                        setCreateScheduleMode(e.target.value as CiPublishScheduleMode)
+                      }
+                      className="rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100"
+                    >
+                      <option value="server_queue">
+                        Hàng đợi máy chủ (Đóng tab vẫn tự đăng, cần bật máy/server)
+                      </option>
+                      <option value="platform_native">
+                        Đẩy sẵn lên lịch YouTube/Facebook (Tắt máy vẫn tự đăng, ≥15 phút)
+                      </option>
+                    </select>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={createConfirmNow}
+                      onChange={(e) => setCreateConfirmNow(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-600 accent-indigo-600"
+                    />
+                    <span>
+                      <strong>Xác nhận ngay &amp; đưa vào Hàng đợi tự động đăng</strong> (không cần
+                      bấm xác nhận lại lần 2)
+                    </span>
+                  </label>
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -752,7 +961,11 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 px-4 py-2 text-xs font-bold text-cyan-800 dark:text-cyan-100 transition disabled:opacity-50 cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  {creating ? 'Đang khởi tạo...' : 'Tạo lệnh chờ xác nhận'}
+                  {creating
+                    ? 'Đang khởi tạo...'
+                    : createScheduleLocal && createConfirmNow
+                      ? 'Lên lịch & Đưa vào hàng đợi'
+                      : 'Tạo lệnh chờ xác nhận'}
                 </button>
               </div>
             </>
@@ -831,6 +1044,14 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                 const linked = allContentsMap[job.contentItemId] || null;
                 const projLabel = job.projectId ? projectNameMap.get(job.projectId) : null;
                 const needsRewrite = isRawOrFallbackJobMetadata(job, linked);
+                const statusLabel =
+                  job.status === 'published' && job.scheduledOnPlatform
+                    ? 'Đã đẩy lịch nền tảng'
+                    : st.label;
+                const countdown =
+                  job.status === 'scheduled' && job.scheduledAt
+                    ? formatScheduleCountdown(job.scheduledAt)
+                    : '';
                 return (
                   <button
                     key={job.id}
@@ -851,7 +1072,7 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                         className={`inline-flex items-center gap-1 text-[11px] font-semibold shrink-0 whitespace-nowrap ${st.textClass}`}
                       >
                         <span className={`h-1.5 w-1.5 rounded-full ${st.dotClass}`} />
-                        {st.label}
+                        {statusLabel}
                       </span>
                     </div>
                     <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-white">
@@ -861,7 +1082,7 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                       <span className="inline-flex items-center gap-1 tabular-nums">
                         <Clock className="h-3 w-3" />
                         {job.scheduledAt
-                          ? new Date(job.scheduledAt).toLocaleString('vi-VN')
+                          ? `${new Date(job.scheduledAt).toLocaleString('vi-VN')}${countdown ? ` · ${countdown}` : ''}`
                           : 'Đăng thủ công'}
                       </span>
                       {needsRewrite ? (
@@ -870,7 +1091,7 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                         </span>
                       ) : job.confirmedByUser ? (
                         <span className="text-emerald-600 dark:text-emerald-400 font-semibold whitespace-nowrap">
-                          Đã xác nhận
+                          {job.scheduleMode === 'platform_native' ? 'Lịch nền tảng' : 'Đã xác nhận'}
                         </span>
                       ) : null}
                     </div>
@@ -934,11 +1155,13 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200">
                     <div>
                       <p className="font-semibold">
-                        Đã xuất bản thành công (
-                        {selectedJob.publishedAt
-                          ? new Date(selectedJob.publishedAt).toLocaleString('vi-VN')
-                          : ''}
-                        )
+                        {selectedJob.scheduledOnPlatform && selectedJob.scheduledAt
+                          ? `Đã tải lên & đặt lịch trực tiếp trên ${PLATFORM_LABELS[selectedJob.platform]} — sẽ tự công khai lúc ${new Date(selectedJob.scheduledAt).toLocaleString('vi-VN')} (kể cả khi tắt máy)`
+                          : `Đã xuất bản thành công (${
+                              selectedJob.publishedAt
+                                ? new Date(selectedJob.publishedAt).toLocaleString('vi-VN')
+                                : ''
+                            })`}
                       </p>
                       <p className="mt-0.5 font-mono text-[11px]">
                         Post ID: {selectedJob.externalPostId}
@@ -1175,6 +1398,40 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                         />
                       </div>
                     </div>
+
+                    {editScheduleLocal && (
+                      <div className="rounded-xl border border-indigo-400/25 bg-indigo-500/[0.05] dark:bg-indigo-500/[0.08] px-3 py-2 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                            Cơ chế chạy lịch hẹn:
+                          </label>
+                          <select
+                            disabled={isLocked}
+                            value={editScheduleMode}
+                            onChange={(e) =>
+                              setEditScheduleMode(e.target.value as CiPublishScheduleMode)
+                            }
+                            className="rounded-lg border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-800 dark:text-slate-100 disabled:opacity-60"
+                          >
+                            <option value="server_queue">
+                              Hàng đợi máy chủ (Đóng tab vẫn chạy, cần bật máy/server)
+                            </option>
+                            {(selectedJob.platform === 'youtube' ||
+                              selectedJob.platform === 'facebook') && (
+                              <option value="platform_native">
+                                Đẩy sẵn lên lịch {PLATFORM_LABELS[selectedJob.platform]} (Tắt máy
+                                vẫn tự đăng, ≥15 phút)
+                              </option>
+                            )}
+                          </select>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {editScheduleMode === 'platform_native'
+                            ? `Sau khi bấm Lưu thay đổi & Xác nhận, video sẽ được tải lên ${PLATFORM_LABELS[selectedJob.platform]} Studio với lịch công khai sẵn — bạn có thể tắt hẳn app và máy tính.`
+                            : 'Sau khi Lưu thay đổi & Xác nhận, lệnh sẽ nằm ở Hàng đợi (Đã lên lịch) và tự động đăng đúng giờ kể cả khi bạn đóng trình duyệt.'}
+                        </p>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1383,6 +1640,9 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                           {selectedJob.confirmedAt
                             ? new Date(selectedJob.confirmedAt).toLocaleString('vi-VN')
                             : ''}
+                          {selectedJob.scheduledAt
+                            ? ` · Hẹn tự đăng lúc ${new Date(selectedJob.scheduledAt).toLocaleString('vi-VN')} (${formatScheduleCountdown(selectedJob.scheduledAt)})`
+                            : ''}
                         </p>
                         {selectedJob.confirmationNote && (
                           <p className="mt-0.5 text-[11px]">{selectedJob.confirmationNote}</p>
@@ -1401,7 +1661,10 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                             ? 'Đang gửi video lên API nền tảng...'
                             : selectedJob.status === 'failed'
                               ? 'Thử đăng tải lại ngay'
-                              : 'Đăng tải ngay qua API chính thức'}
+                              : selectedJob.scheduleMode === 'platform_native' &&
+                                  selectedJob.scheduledAt
+                                ? `Đẩy lên lịch ${PLATFORM_LABELS[selectedJob.platform]} ngay`
+                                : 'Đăng tải ngay (không chờ đến giờ hẹn)'}
                         </button>
 
                         <button

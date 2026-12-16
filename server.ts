@@ -29,6 +29,7 @@ import {
   generateVideoMetadataCopy,
 } from './server/videoCopywriter';
 import { createChannelIntelligenceRouter } from './server/channelIntelligence/router';
+import { runDueScheduledPublishJobs } from './server/channelIntelligence/publishingService';
 import { handleCiSocialOAuthCallback } from './server/channelIntelligence/socialOAuthService';
 import {
   CPU_ENCODE_THREADS,
@@ -12296,6 +12297,9 @@ async function startServer() {
     });
   }
 
+  let ciSchedulerBootTimer: ReturnType<typeof setTimeout> | null = null;
+  let ciSchedulerInterval: ReturnType<typeof setInterval> | null = null;
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`BiliBatch server running at http://localhost:${PORT}`);
     try {
@@ -12308,9 +12312,21 @@ async function startServer() {
     void autoStartLocalMuse2ApiOnServerBoot();
     // Pre-warm yt-dlp asynchronously so first Facebook/YouTube/TikTok link parses immediately without cold-download delay
     void ensureYtDlpPath().catch(() => {});
+
+    // Background publish scheduler daemon: catches up past-due scheduled posts on boot & polls every 20s
+    const sweepScheduledPosts = () => {
+      void runDueScheduledPublishJobs().catch((err) => {
+        console.error('[CI Scheduler] Background publish sweep error:', err);
+      });
+    };
+    ciSchedulerBootTimer = setTimeout(sweepScheduledPosts, 6_000);
+    ciSchedulerInterval = setInterval(sweepScheduledPosts, 20_000);
+    console.log('[CI Scheduler] Background scheduled-publish daemon active (20s interval).');
   });
 
   const handleShutdown = () => {
+    if (ciSchedulerBootTimer) clearTimeout(ciSchedulerBootTimer);
+    if (ciSchedulerInterval) clearInterval(ciSchedulerInterval);
     stopLocalMuse2ApiProcess();
     process.exit(0);
   };
