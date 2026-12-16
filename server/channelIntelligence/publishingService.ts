@@ -102,7 +102,34 @@ function isPrivateOrBlockedHostname(hostname: string): boolean {
  * Resolves a local video media path strictly within allowed GaConPro output roots.
  * Prevents path traversal outside project media directories.
  */
-function resolveAllowedLocalVideoFile(mediaUrl: string): string | null {
+const ALLOWED_LOCAL_MEDIA_EXTS = new Set([
+  '.mp4',
+  '.mkv',
+  '.webm',
+  '.mov',
+  '.avi',
+  '.m4v',
+  '.mp3',
+  '.m4a',
+]);
+
+function resolveAllowedLocalVideoFile(mediaUrl: string, localDiskPath?: string): string | null {
+  const directDisk = String(localDiskPath || '').trim();
+  if (directDisk && !/[\r\n\0]/.test(directDisk)) {
+    const resolvedDirect = path.resolve(directDisk);
+    const ext = path.extname(resolvedDirect).toLowerCase();
+    if (ALLOWED_LOCAL_MEDIA_EXTS.has(ext)) {
+      try {
+        const stat = fs.statSync(resolvedDirect);
+        if (stat.isFile() && stat.size > 0) {
+          return resolvedDirect;
+        }
+      } catch {
+        // fall through to mediaUrl resolution
+      }
+    }
+  }
+
   const raw = String(mediaUrl || '').trim();
   if (!raw) return null;
 
@@ -191,7 +218,9 @@ export function evaluatePublishPreflight(params: {
   }
 
   // 2. Video media source check
-  const localFile = content ? resolveAllowedLocalVideoFile(content.mediaUrl) : null;
+  const localFile = content
+    ? resolveAllowedLocalVideoFile(content.mediaUrl, content.localDiskPath)
+    : null;
   const publicUrlOk = content ? isValidPublicMediaUrl(content.mediaUrl) : false;
   if (localFile) {
     const sizeMb = (fs.statSync(localFile).size / (1024 * 1024)).toFixed(2);
@@ -762,7 +791,9 @@ export async function rewritePublishJobMetadataWithAi(params: {
   const language = String(
     params.targetLanguage || content?.language || project?.primaryLanguage || 'Tiếng Việt'
   ).trim();
-  const localVideoPath = content ? resolveContentLocalVideoFile(content.mediaUrl) : null;
+  const localVideoPath = content
+    ? resolveContentLocalVideoFile(content.mediaUrl, content.localDiskPath)
+    : null;
 
   const analysis = await generateVideoMetadataWithAiMuse({
     ownerId: params.ownerId,
@@ -1376,7 +1407,7 @@ export async function executePublishJobNow(
       );
     }
 
-    const localFilePath = resolveAllowedLocalVideoFile(content.mediaUrl);
+    const localFilePath = resolveAllowedLocalVideoFile(content.mediaUrl, content.localDiskPath);
     const publicVideoUrl = isValidPublicMediaUrl(content.mediaUrl) ? content.mediaUrl : null;
 
     if (!localFilePath && !publicVideoUrl) {
@@ -1595,7 +1626,10 @@ export async function directPublishContentToAccounts(params: {
     throw new Error('Vui lòng chọn ít nhất 1 tài khoản mạng xã hội đã kết nối để đăng tải.');
   }
 
-  const localFilePath = resolveAllowedLocalVideoFile(existingContent.mediaUrl);
+  const localFilePath = resolveAllowedLocalVideoFile(
+    existingContent.mediaUrl,
+    existingContent.localDiskPath
+  );
   const publicVideoUrl = isValidPublicMediaUrl(existingContent.mediaUrl)
     ? existingContent.mediaUrl
     : null;

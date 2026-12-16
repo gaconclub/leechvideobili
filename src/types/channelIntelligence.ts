@@ -582,6 +582,7 @@ export interface CiContentItem {
   mediaUrl: string;
   thumbnailUrl: string;
   localFileName: string;
+  localDiskPath?: string;
   scriptHook: string;
   scriptOutline: string;
   ctaText: string;

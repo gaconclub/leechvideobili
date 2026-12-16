@@ -37,14 +37,19 @@ import type {
   CiSocialAccount,
 } from '../../types/channelIntelligence';
 import {
+  browseCiLocalDirectoryApi,
+  type CiLocalBrowseResult,
+  type CiLocalFsCapabilities,
   createCiContentItem,
   decideCiContentApprovalApi,
   deleteCiContentItemApi,
   directPublishCiContentApi,
   fetchCiContentItems,
+  fetchCiLocalFsCapabilities,
   fetchCiProjects,
   fetchCiSocialAccounts,
   generateCiContentPlanApi,
+  linkCiLocalDiskFilesApi,
   packageCiContentMetadataApi,
   reanalyzeCiContentVideoApi,
   runCiContentQaCheckApi,
@@ -250,6 +255,16 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   const [rejectReason, setRejectReason] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  // Direct local-disk folder linking (zero upload when running on localhost / start-windows.bat)
+  const [localFsCaps, setLocalFsCaps] = useState<CiLocalFsCapabilities | null>(null);
+  const [showLocalFolderModal, setShowLocalFolderModal] = useState(false);
+  const [localBrowseDir, setLocalBrowseDir] = useState('');
+  const [localBrowseData, setLocalBrowseData] = useState<CiLocalBrowseResult | null>(null);
+  const [localBrowseLoading, setLocalBrowseLoading] = useState(false);
+  const [localBrowseError, setLocalBrowseError] = useState('');
+  const [selectedLocalDiskFiles, setSelectedLocalDiskFiles] = useState<string[]>([]);
+  const [linkingLocalFiles, setLinkingLocalFiles] = useState(false);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setErrorMsg('');
@@ -303,6 +318,12 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    void fetchCiLocalFsCapabilities()
+      .then((caps) => setLocalFsCaps(caps))
+      .catch(() => setLocalFsCaps(null));
+  }, []);
 
   useEffect(() => {
     const onIngested = () => {
@@ -687,6 +708,83 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
       setErrorMsg(err?.message || 'Không thể tải lên tệp video từ máy tính.');
     } finally {
       setUploadingLocalVideo(false);
+    }
+  };
+
+  const loadLocalDirectory = async (dir?: string) => {
+    setLocalBrowseLoading(true);
+    setLocalBrowseError('');
+    try {
+      const data = await browseCiLocalDirectoryApi(dir);
+      setLocalBrowseData(data);
+      setLocalBrowseDir(data.currentDir);
+      setSelectedLocalDiskFiles([]);
+    } catch (err: any) {
+      setLocalBrowseError(err?.message || 'Không thể mở thư mục này.');
+    } finally {
+      setLocalBrowseLoading(false);
+    }
+  };
+
+  const openLocalFolderPicker = (startDir?: string) => {
+    setShowLocalFolderModal(true);
+    const targetDir = startDir || localBrowseDir || localFsCaps?.defaultDir || '';
+    void loadLocalDirectory(targetDir);
+  };
+
+  const handleLinkSelectedLocalFiles = async () => {
+    if (selectedLocalDiskFiles.length === 0) {
+      setLocalBrowseError('Vui lòng tick chọn ít nhất 1 tệp video để liên kết.');
+      return;
+    }
+    setLinkingLocalFiles(true);
+    setLocalBrowseError('');
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const resolvedProjId = newProjectId || null;
+      const targetProj = resolvedProjId
+        ? projects.find((p) => p.id === resolvedProjId) || null
+        : null;
+      const resolvedPlatforms =
+        newPlatforms.length > 0
+          ? newPlatforms
+          : targetProj?.platforms?.length
+          ? targetProj.platforms
+          : (['youtube', 'tiktok'] as CiPlatformId[]);
+
+      const result = await linkCiLocalDiskFilesApi({
+        projectId: resolvedProjId,
+        filePaths: selectedLocalDiskFiles,
+        sourceModule: newSource || 'manual',
+        targetPlatforms: resolvedPlatforms,
+      });
+
+      if (result.items.length > 0) {
+        setSelectedId(result.items[0].id);
+        setShowAddForm(false);
+        setShowLocalFolderModal(false);
+        setFilterReadiness('all');
+        if (filterProject !== 'all') {
+          const expectedFilter = resolvedProjId || 'unassigned';
+          if (filterProject !== expectedFilter) {
+            setFilterProject(expectedFilter);
+          }
+        }
+        await loadAll();
+        onDataChanged();
+        const projLabel = targetProj ? `"${targetProj.name}"` : 'Chưa gán dự án';
+        setNoticeMsg(
+          `Đã liên kết trực tiếp ${result.items.length} video từ máy tính vào dự án ${projLabel} (không cần tải lên).`
+        );
+      }
+      if (result.errors.length > 0) {
+        setErrorMsg(result.errors.slice(0, 3).join(' | '));
+      }
+    } catch (err: any) {
+      setLocalBrowseError(err?.message || 'Không thể liên kết danh sách tệp video.');
+    } finally {
+      setLinkingLocalFiles(false);
     }
   };
 
@@ -1314,25 +1412,31 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
             </button>
           </div>
 
-          {/* Tải nhanh nhiều video từ máy tính (chỉ cần chọn Dự án) */}
+          {/* Tải nhanh / Liên kết nhiều video từ máy tính (chỉ cần chọn Dự án) */}
           <div className="rounded-xl bg-cyan-500/8 border border-cyan-500/25 p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-xs font-bold text-cyan-800 dark:text-cyan-200 flex items-center gap-1.5">
-                <Upload className="w-3.5 h-3.5 shrink-0" />
-                <span>Tải lên nhiều video từ máy tính cùng lúc</span>
+                <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {localFsCaps?.available
+                    ? 'Liên kết hàng loạt video trên máy tính (Không cần tải lên)'
+                    : 'Tải lên nhiều video từ máy tính cùng lúc'}
+                </span>
               </div>
               <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
                 {batchUploadProgress
                   ? `Đang tải lên (${batchUploadProgress.done + 1}/${batchUploadProgress.total} · ${batchUploadProgress.percent}%): ${batchUploadProgress.currentFile}`
-                  : 'Chỉ cần chọn đúng dự án cần lưu trữ và chọn hàng loạt video trên máy — hệ thống tự nhận tên file, thời lượng, khung hình và lưu thẳng vào Thư viện.'}
+                  : localFsCaps?.available
+                  ? 'Chỉ cần chọn đúng dự án lưu trữ và chọn thư mục/tệp video trên ổ đĩa — hệ thống nhận thẳng đường dẫn để lên lịch đăng, không tốn thời gian tải lên.'
+                  : 'Chỉ cần chọn đúng dự án và chọn hàng loạt video (hỗ trợ tệp lớn tới 2 GB). Lưu ý: bản web đám mây cần gửi video lên máy chủ để hẹn giờ tự đăng; nếu chạy trực tiếp trên máy tính (start-windows.bat), bạn có thể trỏ thẳng đường dẫn tệp.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <select
                 value={newProjectId}
-                disabled={uploadingLocalVideo}
+                disabled={uploadingLocalVideo || linkingLocalFiles}
                 onChange={(e) => setNewProjectId(e.target.value)}
-                aria-label="Dự án lưu trữ khi tải lên hàng loạt"
+                aria-label="Dự án lưu trữ khi thêm hàng loạt"
                 className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/15 text-xs text-slate-900 dark:text-white"
               >
                 <option value="">Chưa gán dự án</option>
@@ -1342,23 +1446,46 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                   </option>
                 ))}
               </select>
-              <button
-                type="button"
-                disabled={uploadingLocalVideo}
-                onClick={() => batchLocalFilesInputRef.current?.click()}
-                className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/45 text-cyan-900 dark:text-cyan-100 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
-              >
-                {uploadingLocalVideo ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <FolderOpen className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {batchUploadProgress
-                    ? `Đang tải ${batchUploadProgress.done + 1}/${batchUploadProgress.total} (${batchUploadProgress.percent}%)`
-                    : 'Chọn nhiều video từ máy tính'}
-                </span>
-              </button>
+              {localFsCaps?.available ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={uploadingLocalVideo || linkingLocalFiles}
+                    onClick={() => openLocalFolderPicker()}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/45 text-cyan-900 dark:text-cyan-100 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>Chọn từ thư mục máy tính (0s)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={uploadingLocalVideo || linkingLocalFiles}
+                    onClick={() => batchLocalFilesInputRef.current?.click()}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 border border-slate-200 dark:border-white/15 text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
+                  >
+                    <Upload className="w-3 h-3" />
+                    <span>Tải qua trình duyệt</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={uploadingLocalVideo}
+                  onClick={() => batchLocalFilesInputRef.current?.click()}
+                  className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/45 text-cyan-900 dark:text-cyan-100 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
+                >
+                  {uploadingLocalVideo ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {batchUploadProgress
+                      ? `Đang tải ${batchUploadProgress.done + 1}/${batchUploadProgress.total} (${batchUploadProgress.percent}%)`
+                      : 'Chọn nhiều video từ máy tính'}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1565,12 +1692,15 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 Chưa có nội dung nào phù hợp bộ lọc.
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Video tải xong từ <strong>Tải hàng loạt</strong> hoặc <strong>CI-03 Phân tích kênh</strong> sẽ tự động hiển thị tại đây. Bạn cũng có thể chọn đúng dự án bên dưới rồi tải lên nhiều video từ máy tính cùng lúc.
+                Video tải xong từ <strong>Tải hàng loạt</strong> hoặc <strong>CI-03 Phân tích kênh</strong> sẽ tự động hiển thị tại đây.{' '}
+                {localFsCaps?.available
+                  ? 'Bạn cũng có thể chọn đúng dự án bên dưới để liên kết trực tiếp nhiều video từ thư mục trên máy (không cần tải lên).'
+                  : 'Bạn cũng có thể chọn đúng dự án bên dưới rồi chọn nhiều video trên máy (hỗ trợ tệp lớn tới 2 GB).'}
               </p>
               <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1">
                 <select
                   value={newProjectId}
-                  disabled={uploadingLocalVideo}
+                  disabled={uploadingLocalVideo || linkingLocalFiles}
                   onChange={(e) => setNewProjectId(e.target.value)}
                   aria-label="Chọn dự án lưu trữ video"
                   className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/15 text-xs text-slate-900 dark:text-white max-w-[220px]"
@@ -1584,11 +1714,15 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 </select>
                 <button
                   type="button"
-                  disabled={uploadingLocalVideo}
-                  onClick={() => batchLocalFilesInputRef.current?.click()}
+                  disabled={uploadingLocalVideo || linkingLocalFiles}
+                  onClick={() =>
+                    localFsCaps?.available
+                      ? openLocalFolderPicker()
+                      : batchLocalFilesInputRef.current?.click()
+                  }
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-800 dark:text-cyan-100 text-xs font-bold cursor-pointer transition disabled:opacity-50"
                 >
-                  {uploadingLocalVideo ? (
+                  {uploadingLocalVideo || linkingLocalFiles ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <FolderOpen className="w-3.5 h-3.5" />
@@ -1596,10 +1730,22 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                   <span>
                     {batchUploadProgress
                       ? `Đang tải ${batchUploadProgress.done + 1}/${batchUploadProgress.total} (${batchUploadProgress.percent}%)`
+                      : localFsCaps?.available
+                      ? 'Chọn tệp video trên máy tính (0s)'
                       : 'Chọn tệp video trên máy tính'}
                   </span>
                 </button>
               </div>
+              {localFsCaps?.available && (
+                <button
+                  type="button"
+                  disabled={uploadingLocalVideo}
+                  onClick={() => batchLocalFilesInputRef.current?.click()}
+                  className="text-[11px] text-slate-500 hover:text-cyan-600 dark:hover:text-cyan-300 underline cursor-pointer"
+                >
+                  Hoặc tải lên tệp qua hộp thoại trình duyệt
+                </button>
+              )}
               {batchUploadProgress && (
                 <p className="text-[11px] text-cyan-600 dark:text-cyan-300 truncate">
                   Đang xử lý ({batchUploadProgress.percent}%): {batchUploadProgress.currentFile}
@@ -1959,6 +2105,11 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                             <span>Đổi tệp máy tính</span>
                           </button>
                         </div>
+                        {selectedItem?.localDiskPath && (
+                          <div className="mt-1 text-[10px] text-emerald-700 dark:text-emerald-300 font-mono truncate" title={selectedItem.localDiskPath}>
+                            Đường dẫn trên máy: {selectedItem.localDiskPath}
+                          </div>
+                        )}
                       </div>
 
                       <div>
@@ -2788,6 +2939,235 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Modal: Direct Local Folder & Multi-File Path Linker (when running locally on localhost) */}
+      {showLocalFolderModal && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-3xl rounded-2xl bg-white dark:bg-[#0d1224] border border-cyan-500/40 shadow-2xl overflow-hidden flex flex-col max-h-[86vh]">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-white/10 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-extrabold text-slate-950 dark:text-white flex items-center gap-2">
+                  <FolderOpen className="w-4 h-4 text-cyan-500 shrink-0" />
+                  <span>Chọn video trực tiếp từ thư mục trên máy tính (Không cần tải lên)</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Hệ thống chỉ ghi nhận địa chỉ đường dẫn tệp video trên máy để xem trước và hẹn giờ đăng tải.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLocalFolderModal(false)}
+                className="px-2.5 py-1 rounded-lg text-xs text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                Đóng
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 overflow-y-auto flex-1">
+              {/* Quick shortcuts + drives */}
+              {localFsCaps && (localFsCaps.quickDirs.length > 0 || localFsCaps.drives.length > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {localFsCaps.quickDirs.map((q) => (
+                    <button
+                      key={q.dir}
+                      type="button"
+                      onClick={() => void loadLocalDirectory(q.dir)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                        localBrowseDir === q.dir
+                          ? 'bg-cyan-500/20 border-cyan-500/45 text-cyan-800 dark:text-cyan-100'
+                          : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+                      }`}
+                    >
+                      {q.label}
+                    </button>
+                  ))}
+                  {localFsCaps.drives.map((d) => (
+                    <button
+                      key={d.dir}
+                      type="button"
+                      onClick={() => void loadLocalDirectory(d.dir)}
+                      className={`px-2 py-1 rounded-lg text-[11px] font-mono border transition cursor-pointer ${
+                        localBrowseDir === d.dir
+                          ? 'bg-cyan-500/20 border-cyan-500/45 text-cyan-800 dark:text-cyan-100'
+                          : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-white/10'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Path input bar */}
+              <div className="flex items-center gap-2">
+                {localBrowseData?.parentDir && (
+                  <button
+                    type="button"
+                    disabled={localBrowseLoading}
+                    onClick={() => void loadLocalDirectory(localBrowseData.parentDir!)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
+                  >
+                    .. Lên
+                  </button>
+                )}
+                <input
+                  type="text"
+                  value={localBrowseDir}
+                  onChange={(e) => setLocalBrowseDir(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void loadLocalDirectory(localBrowseDir);
+                    }
+                  }}
+                  placeholder="Dán đường dẫn thư mục chứa video, ví dụ: D:\Videos\TrungNien"
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/15 text-xs font-mono text-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  disabled={localBrowseLoading}
+                  onClick={() => void loadLocalDirectory(localBrowseDir)}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold shrink-0 cursor-pointer"
+                >
+                  {localBrowseLoading ? 'Đang mở...' : 'Mở thư mục'}
+                </button>
+              </div>
+
+              {localBrowseError && (
+                <div className="rounded-lg bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                  {localBrowseError}
+                </div>
+              )}
+
+              {/* Folder & Video list */}
+              <div className="rounded-xl border border-slate-200 dark:border-white/10 overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 dark:bg-white/[0.03] border-b border-slate-200 dark:border-white/10 flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {localBrowseData
+                      ? `${localBrowseData.directories.length} thư mục con · ${localBrowseData.files.length} tệp video`
+                      : 'Đang tải danh sách...'}
+                  </span>
+                  {localBrowseData && localBrowseData.files.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allPaths = localBrowseData.files.map((f) => f.fullPath);
+                        if (selectedLocalDiskFiles.length === allPaths.length) {
+                          setSelectedLocalDiskFiles([]);
+                        } else {
+                          setSelectedLocalDiskFiles(allPaths);
+                        }
+                      }}
+                      className="text-cyan-700 dark:text-cyan-300 font-bold hover:underline cursor-pointer"
+                    >
+                      {selectedLocalDiskFiles.length === localBrowseData.files.length
+                        ? 'Bỏ chọn tất cả'
+                        : `Chọn tất cả (${localBrowseData.files.length})`}
+                    </button>
+                  )}
+                </div>
+
+                <div className="max-h-72 overflow-y-auto divide-y divide-slate-200/70 dark:divide-white/10">
+                  {localBrowseData?.directories.map((dir) => (
+                    <button
+                      key={dir.fullPath}
+                      type="button"
+                      onClick={() => void loadLocalDirectory(dir.fullPath)}
+                      className="w-full px-3 py-2 text-left text-xs flex items-center gap-2 hover:bg-slate-50 dark:hover:bg-white/[0.04] cursor-pointer text-slate-800 dark:text-slate-200"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                      <span className="font-semibold truncate">{dir.name}</span>
+                    </button>
+                  ))}
+
+                  {localBrowseData?.files.map((file) => {
+                    const checked = selectedLocalDiskFiles.includes(file.fullPath);
+                    const mb = (file.sizeBytes / (1024 * 1024)).toFixed(1);
+                    return (
+                      <label
+                        key={file.fullPath}
+                        className={`px-3 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer transition ${
+                          checked
+                            ? 'bg-cyan-500/10 text-cyan-950 dark:text-cyan-100'
+                            : 'hover:bg-slate-50 dark:hover:bg-white/[0.03] text-slate-800 dark:text-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedLocalDiskFiles((prev) => [...prev, file.fullPath]);
+                              } else {
+                                setSelectedLocalDiskFiles((prev) =>
+                                  prev.filter((p) => p !== file.fullPath)
+                                );
+                              }
+                            }}
+                            className="rounded border-slate-300 dark:border-slate-600"
+                          />
+                          <Video className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+                          <span className="truncate font-medium">{file.name}</span>
+                        </div>
+                        <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                          {mb} MB
+                        </span>
+                      </label>
+                    );
+                  })}
+
+                  {localBrowseData &&
+                    localBrowseData.directories.length === 0 &&
+                    localBrowseData.files.length === 0 && (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        Thư mục này chưa có tệp video nào (.mp4, .mov, .mkv, .webm).
+                      </div>
+                    )}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-white/[0.02]">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  Dự án lưu trữ:
+                </span>
+                <select
+                  value={newProjectId}
+                  disabled={linkingLocalFiles}
+                  onChange={(e) => setNewProjectId(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/15 text-xs text-slate-900 dark:text-white"
+                >
+                  <option value="">Chưa gán dự án</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                disabled={linkingLocalFiles || selectedLocalDiskFiles.length === 0}
+                onClick={handleLinkSelectedLocalFiles}
+                className="px-4 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/45 text-cyan-900 dark:text-cyan-100 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
+              >
+                {linkingLocalFiles ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Check className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {linkingLocalFiles
+                    ? 'Đang liên kết...'
+                    : `Liên kết ${selectedLocalDiskFiles.length} video (Không tải lên)`}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
