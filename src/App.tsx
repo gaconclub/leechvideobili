@@ -57,6 +57,10 @@ import {
   hydrateCiProjectsFromFirestore,
   ingestDownloadJobToCiContent,
 } from './lib/channelIntelligenceDb';
+import {
+  recordCompletedDownload,
+  updateDownloadedHistoryCiContent,
+} from './utils/downloadHistory';
 import type { CiProject, CiScreenId } from './types/channelIntelligence';
 
 async function parseJsonSafe<T = any>(res: Response): Promise<T> {
@@ -978,6 +982,14 @@ export default function App() {
               subfolder: subfolderRef.current,
             };
 
+            recordCompletedDownload({
+              url: item.sourceUrl,
+              videoId: item.bvid || item.id,
+              title: item.partTitle ? `${item.title} - ${item.partTitle}` : item.title,
+              fileName: targetName,
+              projectId: resolvedCiMeta.projectId || null,
+            });
+
             let ingestPromise: Promise<void> = Promise.resolve();
             if (isVideoAsset) {
               setItems((prev) =>
@@ -1002,6 +1014,12 @@ export default function App() {
                 targetLanguage: resolvedCiMeta.targetLanguage || 'Tiếng Việt',
               })
                 .then((createdItem) => {
+                  updateDownloadedHistoryCiContent(
+                    item.sourceUrl,
+                    item.bvid || item.id,
+                    createdItem.id,
+                    createdItem.projectId
+                  );
                   setItems((prev) =>
                     prev.map((it) =>
                       it.id === item.id
