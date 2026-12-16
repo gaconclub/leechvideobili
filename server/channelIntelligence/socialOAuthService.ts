@@ -235,10 +235,17 @@ const PROVIDER_CONFIGS: Record<CiPlatformId, ProviderConfig> = {
     displayName: 'TikTok Content Posting API (v2)',
     clientIdEnv: 'TIKTOK_CLIENT_KEY',
     clientSecretEnv: 'TIKTOK_CLIENT_SECRET',
-    scopes: ['user.info.basic', 'video.upload', 'video.publish'],
+    scopes: [
+      'user.info.basic',
+      'user.info.profile',
+      'user.info.stats',
+      'video.list',
+      'video.upload',
+      'video.publish',
+    ],
     developerConsoleUrl: 'https://developers.tiktok.com/apps',
     setupHint:
-      'Bật Login Kit (chọn Desktop nếu chạy localhost, hoặc Web nếu dùng domain HTTPS) & Content Posting API trong TikTok Developer Portal. Nếu app chưa duyệt Production, dùng Client Key của Sandbox (sbaw...), thêm nick vào Target Users và dán đúng từng ký tự Callback URL.',
+      'Trong TikTok Sandbox, bật đủ 3 sản phẩm: Login Kit (Desktop cho localhost / Web cho HTTPS), Display API (lấy tên @username, follower & danh sách video) và Content Posting API (đăng video). Dùng Client Key Sandbox (sbaw...) và thêm nick vào Target Users.',
   },
   facebook: {
     platform: 'facebook',
@@ -251,6 +258,83 @@ const PROVIDER_CONFIGS: Record<CiPlatformId, ProviderConfig> = {
       'Bật Facebook Login for Business, thêm Callback URL vào Valid OAuth Redirect URIs và cấp quyền quản lý Trang.',
   },
 };
+
+function resolveProviderScopes(platform: CiPlatformId): string[] {
+  const cfg = PROVIDER_CONFIGS[platform];
+  if (platform === 'tiktok') {
+    const custom = String(process.env['TIKTOK_SCOPES'] || '')
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .trim();
+    if (custom) {
+      const parsed = custom
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parsed.length > 0) return parsed;
+    }
+  }
+  return cfg.scopes;
+}
+
+export async function fetchTikTokUserProfile(
+  accessToken: string,
+  grantedScopes: string[] = []
+): Promise<{
+  openId: string;
+  displayName: string;
+  username: string;
+  avatarUrl: string;
+  profileDeepLink: string;
+  followerCount: number | null;
+  likesCount: number | null;
+  videoCount: number | null;
+}> {
+  const scopeSet = new Set(grantedScopes.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const fields = ['open_id', 'display_name', 'avatar_url'];
+  if (scopeSet.has('user.info.profile')) {
+    fields.push('username', 'profile_deep_link');
+  }
+  if (scopeSet.has('user.info.stats')) {
+    fields.push('follower_count', 'likes_count', 'video_count');
+  }
+
+  const queryUser = async (fieldList: string[]) => {
+    const res = await fetch(
+      `https://open.tiktokapis.com/v2/user/info/?fields=${encodeURIComponent(fieldList.join(','))}`,
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15_000),
+      }
+    );
+    const json: any = await res.json().catch(() => ({}));
+    const errCode = String(json?.error?.code || '').toLowerCase();
+    const ok = res.ok && (!errCode || errCode === 'ok') && Boolean(json?.data?.user);
+    return { ok, user: json?.data?.user || null, json };
+  };
+
+  let result = await queryUser(fields);
+  // TikTok rejects the entire /v2/user/info/ call if even one requested field's scope is missing.
+  // Always fall back to user.info.basic-only fields so display_name & avatar_url still load!
+  if (!result.ok && fields.length > 3) {
+    result = await queryUser(['open_id', 'display_name', 'avatar_url']);
+  }
+
+  const u = result.user || {};
+  return {
+    openId: String(u.open_id || '').trim(),
+    displayName: String(u.display_name || '').trim(),
+    username: String(u.username || '').trim().replace(/^@+/, ''),
+    avatarUrl: String(u.avatar_url || u.avatar_url_100 || u.avatar_large_url || '').trim(),
+    profileDeepLink: String(u.profile_deep_link || '').trim(),
+    followerCount: typeof u.follower_count === 'number' ? u.follower_count : null,
+    likesCount: typeof u.likes_count === 'number' ? u.likes_count : null,
+    videoCount: typeof u.video_count === 'number' ? u.video_count : null,
+  };
+}
 
 export function getSocialOAuthProvidersReadiness(req?: Request): CiOAuthProviderReadiness[] {
   return (['youtube', 'tiktok', 'facebook'] as CiPlatformId[]).map((platform) => {
@@ -266,7 +350,7 @@ export function getSocialOAuthProvidersReadiness(req?: Request): CiOAuthProvider
       configured: missingEnvKeys.length === 0,
       missingEnvKeys,
       callbackUrl: getSocialOAuthCallbackUrl(platform, req),
-      scopes: cfg.scopes,
+      scopes: resolveProviderScopes(platform),
       developerConsoleUrl: cfg.developerConsoleUrl,
       setupHint: cfg.setupHint,
     };
@@ -380,7 +464,7 @@ export function buildSocialOAuthAuthorizationUrl(params: {
       client_key: clientId,
       redirect_uri: callbackUrl,
       response_type: 'code',
-      scope: cfg.scopes.join(','),
+      scope: resolveProviderScopes('tiktok').join(','),
       state,
       ...(codeChallenge
         ? {
@@ -605,33 +689,31 @@ async function exchangeOAuthCodeForProfile(params: {
       );
     }
 
-    const profileRes = await fetch(
-      'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url,follower_count',
-      {
-        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-        signal: AbortSignal.timeout(15_000),
-      }
-    );
-    const profileJson: any = await profileRes.json().catch(() => ({}));
-    const user = profileJson?.data?.user || {};
-    const openId = String(user.open_id || tokenJson.open_id || '');
-    if (!openId) {
-      throw new Error('Không thể đọc TikTok open_id từ hồ sơ tài khoản.');
-    }
-
     const expiresIn = Number(tokenJson.expires_in) || 86400;
     const tokenExpiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
     const grantedScopes =
       typeof tokenJson.scope === 'string'
         ? tokenJson.scope.split(/[,\s]+/).filter(Boolean)
-        : cfg.scopes;
+        : resolveProviderScopes('tiktok');
+
+    const profile = await fetchTikTokUserProfile(String(tokenJson.access_token), grantedScopes);
+    const openId = String(profile.openId || tokenJson.open_id || '');
+    if (!openId) {
+      throw new Error('Không thể đọc TikTok open_id từ hồ sơ tài khoản.');
+    }
+
+    const resolvedDisplayName =
+      profile.displayName || profile.username || `TikTok ${openId.slice(0, 8)}`;
+    const resolvedHandle = profile.username
+      ? `@${profile.username}`
+      : `@${(profile.displayName || openId.slice(0, 10)).replace(/\s+/g, '')}`;
 
     return {
       externalAccountId: openId,
-      displayName: String(user.display_name || `TikTok ${openId.slice(0, 8)}`),
-      handle: `@${String(user.display_name || openId.slice(0, 10)).replace(/\s+/g, '')}`,
-      avatarUrl: String(user.avatar_url || ''),
-      followerCount: typeof user.follower_count === 'number' ? user.follower_count : null,
+      displayName: resolvedDisplayName,
+      handle: resolvedHandle,
+      avatarUrl: profile.avatarUrl,
+      followerCount: profile.followerCount,
       scopes: grantedScopes,
       tokenExpiresAt,
       tokenPayload: {
@@ -995,14 +1077,39 @@ export async function refreshSocialAccountHealthOrToken(
         }
         const expiresIn = Number(json.expires_in) || 86400;
         const nextExpiry = new Date(Date.now() + expiresIn * 1000).toISOString();
+        const refreshedAccessToken = String(json.access_token);
+        const refreshedScopes =
+          typeof json.scope === 'string'
+            ? json.scope.split(/[,\s]+/).filter(Boolean)
+            : account.scopes;
         encryptSocialTokenPayload(accountId, ownerId, 'tiktok', {
           ...decrypted,
-          accessToken: String(json.access_token),
+          accessToken: refreshedAccessToken,
           refreshToken: json.refresh_token ? String(json.refresh_token) : decrypted.refreshToken,
           obtainedAt: nowIso,
         });
+
+        // Also refresh real TikTok display name, @username, avatar, and follower count
+        const profile = await fetchTikTokUserProfile(refreshedAccessToken, refreshedScopes).catch(
+          () => null
+        );
+        const nextDisplayName = profile?.displayName || profile?.username || account.displayName;
+        const nextHandle = profile?.username
+          ? `@${profile.username}`
+          : profile?.displayName
+            ? `@${profile.displayName.replace(/\s+/g, '')}`
+            : account.handle;
+
         const updated = updateCiSocialAccountRecord(ownerId, accountId, {
           status: 'connected',
+          displayName: nextDisplayName,
+          handle: nextHandle,
+          avatarUrl: profile?.avatarUrl || account.avatarUrl,
+          followerCount:
+            typeof profile?.followerCount === 'number'
+              ? profile.followerCount
+              : account.followerCount,
+          scopes: refreshedScopes,
           tokenExpiresAt: nextExpiry,
           lastCheckedAt: nowIso,
           lastError: '',
@@ -1012,7 +1119,7 @@ export async function refreshSocialAccountHealthOrToken(
           action: 'SOCIAL_TOKEN_REFRESHED',
           targetType: 'social_account',
           targetId: accountId,
-          summary: `Làm mới thành công OAuth token cho tài khoản TikTok "${account.displayName}".`,
+          summary: `Làm mới thành công OAuth token & hồ sơ cho tài khoản TikTok "${nextDisplayName}".`,
         });
         return updated || account;
       }

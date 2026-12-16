@@ -446,8 +446,15 @@ export async function syncLiveSocialPerformance(params: {
           message: `Đã đồng bộ kênh (${views.toLocaleString('vi-VN')} lượt xem, ${subscribers.toLocaleString('vi-VN')} sub) và ${videoSyncCount} video đã đăng.`,
         });
       } else if (account.platform === 'tiktok') {
-        const ttRes = await fetchJsonWithTimeout(
-          'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,follower_count,likes_count,video_count',
+        const scopeSet = new Set(
+          (account.scopes || []).map((s) => String(s).trim().toLowerCase()).filter(Boolean)
+        );
+        const userFields = ['open_id', 'display_name', 'avatar_url'];
+        if (scopeSet.has('user.info.profile')) userFields.push('username', 'profile_deep_link');
+        if (scopeSet.has('user.info.stats')) userFields.push('follower_count', 'likes_count', 'video_count');
+
+        let ttRes = await fetchJsonWithTimeout(
+          `https://open.tiktokapis.com/v2/user/info/?fields=${encodeURIComponent(userFields.join(','))}`,
           {
             headers: {
               Authorization: `Bearer ${token.accessToken}`,
@@ -455,11 +462,24 @@ export async function syncLiveSocialPerformance(params: {
             },
           }
         );
-        const userObj = ttRes.data?.data?.user;
+        let userObj = ttRes.data?.data?.user;
+        if ((!ttRes.ok || !userObj) && userFields.length > 3) {
+          ttRes = await fetchJsonWithTimeout(
+            'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url',
+            {
+              headers: {
+                Authorization: `Bearer ${token.accessToken}`,
+                Accept: 'application/json',
+              },
+            }
+          );
+          userObj = ttRes.data?.data?.user;
+        }
+
         if (!ttRes.ok || !userObj) {
           const errMsg =
             ttRes.data?.error?.message ||
-            `TikTok API trả về HTTP ${ttRes.status} (kiểm tra quyền user.info.stats).`;
+            `TikTok API trả về HTTP ${ttRes.status} (kiểm tra quyền user.info.basic / Display API).`;
           accountResults.push({
             accountId: account.id,
             displayName: account.displayName,
@@ -470,15 +490,111 @@ export async function syncLiveSocialPerformance(params: {
           continue;
         }
 
-        const followers = Number(userObj.follower_count) || 0;
-        const likes = Number(userObj.likes_count) || 0;
-        const prevFollowers = typeof account.followerCount === 'number' ? account.followerCount : followers;
+        const resolvedName =
+          String(userObj.display_name || userObj.username || '').trim() || account.displayName;
+        const resolvedUsername = String(userObj.username || '').trim().replace(/^@+/, '');
+        const resolvedHandle = resolvedUsername
+          ? `@${resolvedUsername}`
+          : userObj.display_name
+            ? `@${String(userObj.display_name).trim().replace(/\s+/g, '')}`
+            : account.handle;
+        const resolvedAvatar =
+          String(userObj.avatar_url || '').trim() || account.avatarUrl;
+        const followers =
+          typeof userObj.follower_count === 'number'
+            ? userObj.follower_count
+            : typeof account.followerCount === 'number'
+              ? account.followerCount
+              : 0;
+        const likes = typeof userObj.likes_count === 'number' ? userObj.likes_count : 0;
+        const prevFollowers =
+          typeof account.followerCount === 'number' ? account.followerCount : followers;
 
         updateCiSocialAccountRecord(params.ownerId, account.id, {
-          followerCount: followers,
+          displayName: resolvedName,
+          handle: resolvedHandle,
+          avatarUrl: resolvedAvatar,
+          followerCount: typeof userObj.follower_count === 'number' ? followers : account.followerCount,
           lastCheckedAt: syncedAt,
           lastError: '',
         });
+
+        // Also sync recent TikTok videos when video.list scope is granted
+        let syncedVideoCount = 0;
+        let totalVideoViews = 0;
+        let totalVideoLikes = 0;
+        let totalVideoComments = 0;
+        let totalVideoShares = 0;
+        if (scopeSet.has('video.list')) {
+          let cursor: number | undefined;
+          for (let page = 0; page < 2; page += 1) {
+            const vidRes = await fetchJsonWithTimeout(
+              'https://open.tiktokapis.com/v2/video/list/?fields=id,title,video_description,cover_image_url,share_url,duration,create_time,view_count,like_count,comment_count,share_count',
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${token.accessToken}`,
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                },
+                body: JSON.stringify(cursor ? { max_count: 20, cursor } : { max_count: 20 }),
+              }
+            );
+            const videos = Array.isArray(vidRes.data?.data?.videos) ? vidRes.data.data.videos : [];
+            if (!vidRes.ok || videos.length === 0) break;
+            for (const tv of videos) {
+              const vId = String(tv.id || '');
+              if (!vId) continue;
+              const vViews = Number(tv.view_count) || 0;
+              const vLikes = Number(tv.like_count) || 0;
+              const vComments = Number(tv.comment_count) || 0;
+              const vShares = Number(tv.share_count) || 0;
+              totalVideoViews += vViews;
+              totalVideoLikes += vLikes;
+              totalVideoComments += vComments;
+              totalVideoShares += vShares;
+              syncedVideoCount += 1;
+
+              const existingVidSnap = findCiPerformanceSnapshotForDailySync({
+                ownerId: params.ownerId,
+                platform: 'tiktok',
+                scope: 'video',
+                externalId: vId,
+                snapshotDate: dateStr,
+              });
+              const vidSnap: CiPerformanceSnapshot = {
+                id: existingVidSnap?.id || generateCiId('perf'),
+                ownerId: params.ownerId,
+                projectId: account.projectId,
+                socialAccountId: account.id,
+                publishJobId: existingVidSnap?.publishJobId || null,
+                contentItemId: existingVidSnap?.contentItemId || null,
+                platform: 'tiktok',
+                scope: 'video',
+                externalId: vId,
+                title: String(tv.title || tv.video_description || `TikTok Video #${vId}`).slice(0, 180),
+                snapshotDate: dateStr,
+                views: vViews,
+                watchTimeHours: existingVidSnap?.watchTimeHours || 0,
+                avgRetentionPct: existingVidSnap?.avgRetentionPct ?? null,
+                ctrPct: existingVidSnap?.ctrPct ?? null,
+                likes: vLikes,
+                comments: vComments,
+                shares: vShares,
+                subscriberDelta: 0,
+                actualRevenueUsd: existingVidSnap?.actualRevenueUsd || 0,
+                dataSource: 'official_api',
+                notes: String(tv.share_url || ''),
+                createdAt: existingVidSnap?.createdAt || syncedAt,
+                updatedAt: syncedAt,
+              };
+              saveCiPerformanceSnapshot(vidSnap);
+              syncedSnapshots.push(vidSnap);
+            }
+            if (!vidRes.data?.data?.has_more || !vidRes.data?.data?.cursor) break;
+            cursor = Number(vidRes.data.data.cursor);
+          }
+        }
 
         const existingDaily = findCiPerformanceSnapshotForDailySync({
           ownerId: params.ownerId,
@@ -498,19 +614,19 @@ export async function syncLiveSocialPerformance(params: {
           platform: 'tiktok',
           scope: 'channel',
           externalId: account.externalAccountId,
-          title: `${account.displayName} (Kênh TikTok)`,
+          title: `${resolvedName} (Kênh TikTok)`,
           snapshotDate: dateStr,
-          views: existingDaily?.views || 0,
+          views: totalVideoViews > 0 ? totalVideoViews : existingDaily?.views || 0,
           watchTimeHours: existingDaily?.watchTimeHours || 0,
           avgRetentionPct: existingDaily?.avgRetentionPct ?? null,
           ctrPct: existingDaily?.ctrPct ?? null,
-          likes,
-          comments: existingDaily?.comments || 0,
-          shares: existingDaily?.shares || 0,
+          likes: likes > 0 ? likes : totalVideoLikes,
+          comments: totalVideoComments > 0 ? totalVideoComments : existingDaily?.comments || 0,
+          shares: totalVideoShares > 0 ? totalVideoShares : existingDaily?.shares || 0,
           subscriberDelta: followers - prevFollowers,
           actualRevenueUsd: existingDaily?.actualRevenueUsd || 0,
           dataSource: 'official_api',
-          notes: `Đồng bộ TikTok API v2 · ${followers.toLocaleString('vi-VN')} followers · ${likes.toLocaleString('vi-VN')} tổng tim · ${Number(userObj.video_count || 0)} video. (Lượt xem tổng không có trong endpoint user/info).`,
+          notes: `Đồng bộ TikTok API v2 · ${followers.toLocaleString('vi-VN')} followers · ${likes.toLocaleString('vi-VN')} tổng tim · ${Number(userObj.video_count || syncedVideoCount)} video.`,
           createdAt: existingDaily?.createdAt || syncedAt,
           updatedAt: syncedAt,
         };
@@ -519,10 +635,12 @@ export async function syncLiveSocialPerformance(params: {
 
         accountResults.push({
           accountId: account.id,
-          displayName: account.displayName,
+          displayName: resolvedName,
           platform: 'tiktok',
           ok: true,
-          message: `Đã đồng bộ TikTok (${followers.toLocaleString('vi-VN')} followers, ${likes.toLocaleString('vi-VN')} likes).`,
+          message: scopeSet.has('video.list')
+            ? `Đã đồng bộ TikTok "${resolvedName}" (${followers.toLocaleString('vi-VN')} followers, ${syncedVideoCount} video).`
+            : `Đã cập nhật tên TikTok "${resolvedName}". Để lấy danh sách video & follower, hãy bật thêm Display API (user.info.profile, user.info.stats, video.list) trong TikTok Sandbox rồi kết nối lại.`,
         });
       } else if (account.platform === 'facebook') {
         const fbToken = token.pageAccessToken || token.accessToken;
@@ -1723,25 +1841,103 @@ export async function getDetailedChannelPerformance(params: {
     totalVideoCount = rawVideos.length;
     dataNote = `Dữ liệu trực tiếp từ Facebook Graph API v21 (${rawVideos.length} video gần nhất trên Page).`;
   } else if (account.platform === 'tiktok') {
-    channelUrl = account.handle
-      ? `https://www.tiktok.com/${account.handle.startsWith('@') ? account.handle : `@${account.handle}`}`
-      : 'https://www.tiktok.com';
+    const scopeSet = new Set(
+      (account.scopes || []).map((s) => String(s).trim().toLowerCase()).filter(Boolean)
+    );
+    const userFields = ['open_id', 'display_name', 'avatar_url'];
+    if (scopeSet.has('user.info.profile')) userFields.push('username', 'profile_deep_link');
+    if (scopeSet.has('user.info.stats')) userFields.push('follower_count', 'likes_count', 'video_count');
 
-    const ttRes = await fetchJsonWithTimeout(
-      'https://open.tiktokapis.com/v2/video/list/?fields=id,title,video_description,cover_image_url,share_url,duration,create_time,view_count,like_count,comment_count,share_count',
+    let userInfoRes = await fetchJsonWithTimeout(
+      `https://open.tiktokapis.com/v2/user/info/?fields=${encodeURIComponent(userFields.join(','))}`,
       {
-        method: 'POST',
         headers: {
           Authorization: `Bearer ${token.accessToken}`,
-          'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify({ max_count: Math.min(20, maxVideos) }),
       }
     );
+    let ttUser = userInfoRes.data?.data?.user;
+    if ((!userInfoRes.ok || !ttUser) && userFields.length > 3) {
+      userInfoRes = await fetchJsonWithTimeout(
+        'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url',
+        {
+          headers: {
+            Authorization: `Bearer ${token.accessToken}`,
+            Accept: 'application/json',
+          },
+        }
+      );
+      ttUser = userInfoRes.data?.data?.user;
+    }
 
-    const ttVideos = Array.isArray(ttRes.data?.data?.videos) ? ttRes.data.data.videos : [];
-    if (ttRes.ok && ttVideos.length > 0) {
+    if (ttUser) {
+      const nextName = String(ttUser.display_name || ttUser.username || '').trim();
+      const nextUser = String(ttUser.username || '').trim().replace(/^@+/, '');
+      const nextHandle = nextUser
+        ? `@${nextUser}`
+        : nextName
+          ? `@${nextName.replace(/\s+/g, '')}`
+          : account.handle;
+      const nextAvatar = String(ttUser.avatar_url || '').trim();
+      if (nextName || nextAvatar || typeof ttUser.follower_count === 'number') {
+        updateCiSocialAccountRecord(params.ownerId, account.id, {
+          ...(nextName ? { displayName: nextName } : {}),
+          ...(nextHandle ? { handle: nextHandle } : {}),
+          ...(nextAvatar ? { avatarUrl: nextAvatar } : {}),
+          ...(typeof ttUser.follower_count === 'number'
+            ? { followerCount: ttUser.follower_count }
+            : {}),
+        });
+      }
+      if (typeof ttUser.follower_count === 'number') {
+        subscriberCount = ttUser.follower_count;
+      }
+      if (typeof ttUser.video_count === 'number') {
+        totalVideoCount = ttUser.video_count;
+      }
+      if (typeof ttUser.profile_deep_link === 'string' && ttUser.profile_deep_link.trim()) {
+        channelUrl = ttUser.profile_deep_link.trim();
+      } else if (nextUser) {
+        channelUrl = `https://www.tiktok.com/@${nextUser}`;
+      }
+    }
+
+    if (!channelUrl) {
+      channelUrl = account.handle
+        ? `https://www.tiktok.com/${account.handle.startsWith('@') ? account.handle : `@${account.handle}`}`
+        : 'https://www.tiktok.com';
+    }
+
+    let ttListError = '';
+    const maxPages = Math.max(1, Math.min(3, Math.ceil(maxVideos / 20)));
+    let cursor: number | undefined;
+    for (let page = 0; page < maxPages && rawVideos.length < maxVideos; page += 1) {
+      const pageCount = Math.min(20, maxVideos - rawVideos.length);
+      const ttRes = await fetchJsonWithTimeout(
+        'https://open.tiktokapis.com/v2/video/list/?fields=id,title,video_description,cover_image_url,share_url,duration,create_time,view_count,like_count,comment_count,share_count',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token.accessToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(cursor ? { max_count: pageCount, cursor } : { max_count: pageCount }),
+        }
+      );
+
+      const errCode = String(ttRes.data?.error?.code || '').toLowerCase();
+      if (!ttRes.ok || (errCode && errCode !== 'ok')) {
+        ttListError = String(
+          ttRes.data?.error?.message || ttRes.data?.error?.code || `HTTP ${ttRes.status}`
+        );
+        break;
+      }
+
+      const ttVideos = Array.isArray(ttRes.data?.data?.videos) ? ttRes.data.data.videos : [];
+      if (ttVideos.length === 0) break;
+
       for (const tv of ttVideos) {
         rawVideos.push({
           id: String(tv.id),
@@ -1762,6 +1958,12 @@ export async function getDetailedChannelPerformance(params: {
           dataSource: 'official_api',
         });
       }
+
+      if (!ttRes.data?.data?.has_more || !ttRes.data?.data?.cursor) break;
+      cursor = Number(ttRes.data.data.cursor);
+    }
+
+    if (rawVideos.length > 0) {
       dataNote = `Dữ liệu trực tiếp từ TikTok Open API v2 (${rawVideos.length} video mới nhất).`;
     } else {
       // Graceful fallback to stored video snapshots for this TikTok account
@@ -1786,24 +1988,29 @@ export async function getDetailedChannelPerformance(params: {
         });
       }
       dataSource = rawVideos.length > 0 ? rawVideos[0].dataSource : 'user_input';
-      dataNote =
-        'TikTok App chưa bật scope video.list hoặc chưa có video công khai qua API; đang hiển thị các snapshot video đã lưu của tài khoản này.';
+      const missingVideoList = !scopeSet.has('video.list') || /scope|unauthorized|access_token/i.test(ttListError);
+      dataNote = missingVideoList
+        ? `Tài khoản TikTok chưa được cấp quyền video.list (${ttListError || 'thiếu Display API'}). Hãy bật sản phẩm Display API trong TikTok Sandbox, sau đó Ngắt kết nối và Kết nối lại TikTok để tải danh sách video.`
+        : `TikTok API không trả về video công khai nào${ttListError ? ` (${ttListError})` : ''}; đang hiển thị các snapshot video đã lưu.`;
     }
     totalChannelViews = rawVideos.reduce((s, v) => s + v.views, 0);
-    totalVideoCount = rawVideos.length;
+    if (!totalVideoCount) {
+      totalVideoCount = rawVideos.length;
+    }
   }
 
+  const freshAccount = getCiSocialAccountById(params.ownerId, account.id) || account;
   const agg = buildChannelVideoPerformanceList(rawVideos);
 
   return {
     sourceType: 'social_account',
-    targetId: account.id,
-    platform: account.platform,
-    channelName: account.displayName,
-    handle: account.handle || '',
+    targetId: freshAccount.id,
+    platform: freshAccount.platform,
+    channelName: freshAccount.displayName,
+    handle: freshAccount.handle || '',
     channelUrl,
-    avatarUrl: account.avatarUrl || '',
-    projectId: account.projectId,
+    avatarUrl: freshAccount.avatarUrl || '',
+    projectId: freshAccount.projectId,
     dataSource,
     dataNote,
     fetchedAt,
