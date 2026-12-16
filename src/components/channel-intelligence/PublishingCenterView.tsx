@@ -359,7 +359,11 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
       void loadAll({ silent: true });
     };
     window.addEventListener('ci:publish-jobs-changed', onJobsChanged);
-    return () => window.removeEventListener('ci:publish-jobs-changed', onJobsChanged);
+    window.addEventListener('ci:social-accounts-changed', onJobsChanged);
+    return () => {
+      window.removeEventListener('ci:publish-jobs-changed', onJobsChanged);
+      window.removeEventListener('ci:social-accounts-changed', onJobsChanged);
+    };
   }, [loadAll]);
 
   const hasPublishingJobs = useMemo(
@@ -508,6 +512,16 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     setConfirmNote('');
     setConfirmDeleteId(null);
   }, [selectedJob]);
+
+  // Reset stale createAccountId if account was disconnected/reconnected in CI-08
+  useEffect(() => {
+    if (createAccountId && !socialAccounts.some((a) => a.id === createAccountId)) {
+      const activeFirst = socialAccounts.find(
+        (a) => a.status !== 'revoked' && a.status !== 'expired'
+      );
+      setCreateAccountId(activeFirst?.id || '');
+    }
+  }, [createAccountId, socialAccounts]);
 
   // Auto-fill create form when user picks content + social account
   useEffect(() => {

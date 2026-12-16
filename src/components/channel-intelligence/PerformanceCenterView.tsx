@@ -45,6 +45,7 @@ import { ChannelPerformanceDetailPanel } from './ChannelPerformanceDetailPanel';
 import type { CiBatchDownloadBridge } from './ChannelIntelligenceWorkspace';
 
 interface PerformanceCenterViewProps {
+  isActive?: boolean;
   initialProjectId?: string | null;
   onClearInitialProject?: () => void;
   onNavigateScreen?: (screen: CiScreenId) => void;
@@ -294,6 +295,7 @@ const PerformanceTrendChart: React.FC<{
 };
 
 export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
+  isActive = true,
   initialProjectId,
   onClearInitialProject,
   onNavigateScreen,
@@ -393,11 +395,26 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
   }, [selectedProjectId, platformFilter, periodDays]);
 
   useEffect(() => {
-    loadSupportingEntities();
+    void loadSupportingEntities();
   }, [loadSupportingEntities]);
 
   useEffect(() => {
-    loadOverview();
+    if (isActive) {
+      void loadSupportingEntities();
+    }
+  }, [isActive, loadSupportingEntities]);
+
+  useEffect(() => {
+    const onAccountsChanged = () => {
+      void loadSupportingEntities();
+      void loadOverview();
+    };
+    window.addEventListener('ci:social-accounts-changed', onAccountsChanged);
+    return () => window.removeEventListener('ci:social-accounts-changed', onAccountsChanged);
+  }, [loadSupportingEntities, loadOverview]);
+
+  useEffect(() => {
+    void loadOverview();
   }, [loadOverview]);
 
   const handleSyncLiveApi = async () => {
@@ -695,6 +712,8 @@ export const PerformanceCenterView: React.FC<PerformanceCenterViewProps> = ({
       <div className={viewMode === 'channels' ? 'block' : 'hidden'}>
         <ChannelPerformanceDetailPanel
           socialAccounts={accounts}
+          isActive={isActive && viewMode === 'channels'}
+          onRefreshAccounts={loadSupportingEntities}
           onNavigateScreen={onNavigateScreen}
           onDataChanged={() => {
             void loadOverview();

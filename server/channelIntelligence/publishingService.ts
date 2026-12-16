@@ -1900,6 +1900,8 @@ async function uploadToTikTokReal(params: {
   localFilePath: string | null;
   publicVideoUrl: string | null;
   job: CiPublishJob;
+  onProgress?: (info: { uploadedBytes: number; totalBytes: number; stage: string }) => void;
+  onInfoLog?: (message: string) => void;
 }): Promise<{ externalPostId: string; externalPostUrl: string }> {
   const privacyMap: Record<CiPublishVisibility, string> = {
     public: 'PUBLIC_TO_EVERYONE',
@@ -1912,49 +1914,164 @@ async function uploadToTikTokReal(params: {
     .slice(0, 150);
 
   if (params.localFilePath) {
-    const fileBuffer = fs.readFileSync(params.localFilePath);
-    const initRes = await fetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${params.accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-      },
-      body: JSON.stringify({
-        post_info: {
-          title: caption,
-          privacy_level: privacyMap[params.job.visibility],
-          disable_duet: false,
-          disable_comment: false,
-          disable_stitch: false,
+    const stat = fs.statSync(params.localFilePath);
+    const totalBytes = stat.size;
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+      throw new Error('Tệp video MP4 rỗng hoặc không hợp lệ để tải lên TikTok.');
+    }
+
+    // TikTok FILE_UPLOAD chunk rules:
+    // - <= 64 MiB: single chunk (chunk_size = totalBytes, total_chunk_count = 1)
+    // - > 64 MiB: chunk_size in [5 MiB, 64 MiB], total_chunk_count = floor(totalBytes / chunk_size),
+    //   and the final chunk absorbs any trailing bytes (< chunk_size) so final chunk is [chunk_size, 2*chunk_size - 1].
+    const MAX_SINGLE_CHUNK = 64 * 1024 * 1024;
+    const MULTI_CHUNK_SIZE = 10 * 1024 * 1024;
+    const chunkSize = totalBytes <= MAX_SINGLE_CHUNK ? totalBytes : MULTI_CHUNK_SIZE;
+    const totalChunkCount =
+      totalBytes <= MAX_SINGLE_CHUNK ? 1 : Math.max(1, Math.floor(totalBytes / chunkSize));
+
+    const sourceInfo = {
+      source: 'FILE_UPLOAD',
+      video_size: totalBytes,
+      chunk_size: chunkSize,
+      total_chunk_count: totalChunkCount,
+    };
+
+    const initDirectPost = async (privacyLevel: string) => {
+      const res = await fetch('https://open.tiktokapis.com/v2/post/publish/video/init/', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
         },
-        source_info: {
-          source: 'FILE_UPLOAD',
-          video_size: fileBuffer.length,
-          chunk_size: fileBuffer.length,
-          total_chunk_count: 1,
+        body: JSON.stringify({
+          post_info: {
+            title: caption,
+            privacy_level: privacyLevel,
+            disable_duet: false,
+            disable_comment: false,
+            disable_stitch: false,
+          },
+          source_info: sourceInfo,
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+      const json: any = await res.json().catch(() => ({}));
+      return { res, json };
+    };
+
+    const initInboxDraft = async () => {
+      const res = await fetch('https://open.tiktokapis.com/v2/post/publish/inbox/video/init/', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
         },
-      }),
-      signal: AbortSignal.timeout(25_000),
-    });
-    const initJson: any = await initRes.json().catch(() => ({}));
+        body: JSON.stringify({
+          source_info: sourceInfo,
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+      const json: any = await res.json().catch(() => ({}));
+      return { res, json };
+    };
+
+    const requestedPrivacy = privacyMap[params.job.visibility] || 'SELF_ONLY';
+    let { res: initRes, json: initJson } = await initDirectPost(requestedPrivacy);
+    let initErrCode = String(initJson?.error?.code || '').toLowerCase();
+
+    // Sandbox / unaudited TikTok apps only permit SELF_ONLY privacy on Direct Post
+    if (
+      (!initRes.ok || !initJson?.data?.upload_url) &&
+      requestedPrivacy !== 'SELF_ONLY' &&
+      (initErrCode === 'unaudited_client_can_only_post_to_private_accounts' ||
+        /private|unaudited|self_only/i.test(String(initJson?.error?.message || '')))
+    ) {
+      params.onInfoLog?.(
+        'Ứng dụng TikTok đang ở chế độ Sandbox (chưa kiểm duyệt) — tự động chuyển chế độ đăng sang Chỉ mình tôi (SELF_ONLY).'
+      );
+      ({ res: initRes, json: initJson } = await initDirectPost('SELF_ONLY'));
+      initErrCode = String(initJson?.error?.code || '').toLowerCase();
+    }
+
+    // If video.publish is not granted yet (or Direct Post is blocked), fallback to Inbox Draft (video.upload)
+    let uploadedToInbox = false;
+    if (
+      (!initRes.ok || !initJson?.data?.upload_url) &&
+      (initErrCode === 'scope_not_authorized' ||
+        initErrCode === 'access_token_invalid' ||
+        initErrCode === 'unaudited_client_can_only_post_to_private_accounts' ||
+        initRes.status === 403)
+    ) {
+      const inboxAttempt = await initInboxDraft();
+      if (inboxAttempt.res.ok && inboxAttempt.json?.data?.upload_url && inboxAttempt.json?.data?.publish_id) {
+        initRes = inboxAttempt.res;
+        initJson = inboxAttempt.json;
+        uploadedToInbox = true;
+        params.onInfoLog?.(
+          'Chuyển sang tải lên Hộp thư nháp TikTok (Inbox Draft qua quyền video.upload) — bạn mở ứng dụng TikTok để xem lại và đăng.'
+        );
+      }
+    }
+
     if (!initRes.ok || !initJson?.data?.upload_url || !initJson?.data?.publish_id) {
+      const apiCode = String(initJson?.error?.code || '');
+      const apiMsg = String(initJson?.error?.message || '');
       throw new Error(
-        `TikTok API từ chối khởi tạo đăng video (${initRes.status}): ${initJson?.error?.message || 'Check scope video.publish'}`
+        `TikTok API từ chối khởi tạo đăng video (${initRes.status}${apiCode ? ` · ${apiCode}` : ''}): ${apiMsg || 'Kiểm tra quyền Content Posting API (video.publish / video.upload) trong TikTok Developer Portal'}`
       );
     }
 
-    const putRes = await fetch(String(initJson.data.upload_url), {
-      method: 'PUT',
-      headers: {
-        'Content-Type': detectVideoMimeType(params.localFilePath),
-        'Content-Length': String(fileBuffer.length),
-        'Content-Range': `bytes 0-${fileBuffer.length - 1}/${fileBuffer.length}`,
-      },
-      body: fileBuffer,
-      signal: AbortSignal.timeout(600_000),
-    });
-    if (!putRes.ok) {
-      throw new Error(`TikTok upload binary video thất bại (HTTP ${putRes.status}).`);
+    const uploadUrl = String(initJson.data.upload_url);
+    const mimeType = detectVideoMimeType(params.localFilePath);
+    const fd = fs.openSync(params.localFilePath, 'r');
+    let uploadedBytes = 0;
+
+    try {
+      for (let chunkIdx = 0; chunkIdx < totalChunkCount; chunkIdx += 1) {
+        const start = chunkIdx * chunkSize;
+        const endExclusive =
+          chunkIdx === totalChunkCount - 1 ? totalBytes : Math.min(totalBytes, start + chunkSize);
+        const len = endExclusive - start;
+        const buf = Buffer.allocUnsafe(len);
+        const bytesRead = fs.readSync(fd, buf, 0, len, start);
+        const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+        const contentRange = `bytes ${start}-${start + slice.length - 1}/${totalBytes}`;
+
+        const putRes = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': mimeType,
+            'Content-Length': String(slice.length),
+            'Content-Range': contentRange,
+          },
+          body: slice,
+          signal: AbortSignal.timeout(300_000),
+        });
+        if (!putRes.ok && putRes.status !== 206) {
+          const putText = await putRes.text().catch(() => '');
+          throw new Error(
+            `TikTok upload dữ liệu video thất bại ở phần ${chunkIdx + 1}/${totalChunkCount} (HTTP ${putRes.status}${putText ? `: ${putText.slice(0, 140)}` : ''}).`
+          );
+        }
+
+        uploadedBytes = start + slice.length;
+        const upMb = (uploadedBytes / (1024 * 1024)).toFixed(1);
+        const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
+        params.onProgress?.({
+          uploadedBytes,
+          totalBytes,
+          stage: uploadedToInbox
+            ? `Đang tải lên Hộp thư nháp TikTok (${upMb}/${totMb} MB)...`
+            : `Đang tải lên TikTok (${upMb}/${totMb} MB)...`,
+        });
+      }
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
     }
 
     return {
@@ -1973,7 +2090,7 @@ async function uploadToTikTokReal(params: {
       body: JSON.stringify({
         post_info: {
           title: caption,
-          privacy_level: privacyMap[params.job.visibility],
+          privacy_level: privacyMap[params.job.visibility] || 'SELF_ONLY',
         },
         source_info: {
           source: 'PULL_FROM_URL',
@@ -2329,10 +2446,10 @@ async function runPreparedPublishJobExecution(params: {
       });
     } else if (existing.platform === 'tiktok') {
       const tkProg: CiPublishUploadProgress = {
-        percent: 25,
+        percent: 10,
         uploadedBytes: 0,
         totalBytes: localFileSize,
-        stage: 'Đang đẩy video lên máy chủ TikTok...',
+        stage: 'Đang khởi tạo phiên tải lên TikTok...',
         updatedAt: new Date().toISOString(),
       };
       publishingState.uploadProgress = tkProg;
@@ -2343,6 +2460,30 @@ async function runPreparedPublishJobExecution(params: {
         localFilePath,
         publicVideoUrl,
         job: publishingState,
+        onInfoLog: (msg) => {
+          publishingState.publishLogs = [
+            makePublishLog('info', 'TIKTOK_FALLBACK', msg),
+            ...publishingState.publishLogs,
+          ].slice(0, 40);
+          publishingState.updatedAt = new Date().toISOString();
+          saveCiPublishJob(publishingState);
+        },
+        onProgress: ({ uploadedBytes, totalBytes, stage }) => {
+          const pct =
+            totalBytes > 0
+              ? Math.min(99, Math.max(12, Math.round((uploadedBytes / totalBytes) * 100)))
+              : 50;
+          const prog: CiPublishUploadProgress = {
+            percent: pct,
+            uploadedBytes,
+            totalBytes,
+            stage,
+            updatedAt: new Date().toISOString(),
+          };
+          publishingState.uploadProgress = prog;
+          publishingState.updatedAt = prog.updatedAt;
+          liveUploadProgressMap.set(publishingState.id, prog);
+        },
       });
     } else {
       if (!token.pageId || !token.pageAccessToken) {

@@ -1640,6 +1640,66 @@ export function findCiSocialAccountByExternalId(
   );
 }
 
+function reconcilePublishJobsWithSocialAccounts(store: CiBackendStoreDoc, ownerId: string): boolean {
+  const ownerAccounts = store.socialAccounts.filter((a) => a.ownerId === ownerId);
+  const byId = new Map<string, CiSocialAccount>();
+  for (const acc of ownerAccounts) {
+    byId.set(acc.id, acc);
+  }
+
+  let changed = false;
+  const nowIso = new Date().toISOString();
+
+  for (let i = 0; i < store.publishJobs.length; i += 1) {
+    const job = store.publishJobs[i];
+    if (job.ownerId !== ownerId) continue;
+    const isMutableStatus =
+      job.status === 'draft' ||
+      job.status === 'awaiting_confirmation' ||
+      job.status === 'scheduled' ||
+      job.status === 'failed';
+    if (!isMutableStatus) continue;
+
+    const currentAcc = byId.get(job.socialAccountId);
+    if (currentAcc) {
+      if (job.socialAccountName !== currentAcc.displayName) {
+        store.publishJobs[i] = {
+          ...job,
+          socialAccountName: currentAcc.displayName,
+          updatedAt: nowIso,
+        };
+        changed = true;
+      }
+      continue;
+    }
+
+    // Account ID was deleted/reconnected — rebind to the active account on the same platform
+    const samePlatform = ownerAccounts.filter(
+      (a) =>
+        a.platform === job.platform &&
+        a.status !== 'revoked' &&
+        a.status !== 'expired'
+    );
+    if (samePlatform.length === 0) continue;
+
+    const replacement =
+      (job.projectId ? samePlatform.find((a) => a.projectId === job.projectId) : null) ||
+      samePlatform.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+
+    if (replacement) {
+      store.publishJobs[i] = {
+        ...job,
+        socialAccountId: replacement.id,
+        socialAccountName: replacement.displayName,
+        updatedAt: nowIso,
+      };
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 export function saveCiSocialAccount(account: CiSocialAccount): CiSocialAccount {
   const store = loadStore();
   const idx = store.socialAccounts.findIndex(
@@ -1650,6 +1710,7 @@ export function saveCiSocialAccount(account: CiSocialAccount): CiSocialAccount {
   } else {
     store.socialAccounts[idx] = account;
   }
+  reconcilePublishJobsWithSocialAccounts(store, account.ownerId);
   saveStore(store);
   return account;
 }
@@ -1683,6 +1744,7 @@ export function updateCiSocialAccountRecord(
     updatedAt: new Date().toISOString(),
   };
   store.socialAccounts[idx] = updated;
+  reconcilePublishJobsWithSocialAccounts(store, ownerId);
   saveStore(store);
   return updated;
 }
@@ -1735,6 +1797,9 @@ export function listCiPublishJobs(params: {
   contentItemId?: string;
 }): CiPublishJob[] {
   const store = loadStore();
+  if (reconcilePublishJobsWithSocialAccounts(store, params.ownerId)) {
+    saveStore(store);
+  }
   return store.publishJobs
     .filter((job) => {
       if (job.ownerId !== params.ownerId) return false;
@@ -1779,6 +1844,9 @@ export function getCiPublishingStats(ownerId: string, projectId?: string): CiPub
 
 export function getCiPublishJobById(ownerId: string, jobId: string): CiPublishJob | null {
   const store = loadStore();
+  if (reconcilePublishJobsWithSocialAccounts(store, ownerId)) {
+    saveStore(store);
+  }
   return store.publishJobs.find((j) => j.id === jobId && j.ownerId === ownerId) || null;
 }
 

@@ -132,6 +132,11 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
     void loadAll();
   }, [loadAll]);
 
+  const emitSocialAccountsChanged = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('ci:social-accounts-changed'));
+    onDataChanged?.();
+  }, [onDataChanged]);
+
   // Listen for OAuth callback postMessage strictly from same origin & active popup
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -151,7 +156,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
           `Đã kết nối thành công tài khoản ${String(data.platform || '').toUpperCase()}: ${data.displayName || ''}.`
         );
         void loadAll(true);
-        onDataChanged?.();
+        emitSocialAccountsChanged();
       } else if (data.type === 'CI_OAUTH_ERROR') {
         if (popupPollRef.current) {
           window.clearInterval(popupPollRef.current);
@@ -171,7 +176,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
         popupPollRef.current = null;
       }
     };
-  }, [loadAll, onDataChanged]);
+  }, [loadAll, emitSocialAccountsChanged]);
 
   const handleConnectOAuth = async (platform: CiPlatformId) => {
     setErrorMsg('');
@@ -200,6 +205,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
           popupRef.current = null;
           setConnectingPlatform((cur) => (cur === platform ? null : cur));
           void loadAll(true);
+          emitSocialAccountsChanged();
         }
       }, 600);
     } catch (err: any) {
@@ -223,7 +229,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
       const updated = await assignCiSocialAccountProject(accountId, projectId || null);
       setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
       setNoticeMsg(`Đã cập nhật dự án liên kết cho "${updated.displayName}".`);
-      onDataChanged?.();
+      emitSocialAccountsChanged();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể gắn dự án cho tài khoản.');
     } finally {
@@ -238,7 +244,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
       const updated = await refreshCiSocialAccountApi(accountId);
       setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
       setNoticeMsg(`Đã kiểm tra/làm mới trạng thái token cho "${updated.displayName}".`);
-      onDataChanged?.();
+      emitSocialAccountsChanged();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể kiểm tra trạng thái token.');
     } finally {
@@ -253,7 +259,7 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
       setAccounts((prev) => prev.filter((a) => a.id !== accountId));
       setConfirmDisconnectId(null);
       setNoticeMsg('Đã ngắt kết nối và xóa token mã hóa khỏi máy chủ.');
-      onDataChanged?.();
+      emitSocialAccountsChanged();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể ngắt kết nối tài khoản.');
     }

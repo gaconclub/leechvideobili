@@ -33,6 +33,7 @@ import {
 } from '../../lib/channelIntelligenceDb';
 
 interface AiControlCenterViewProps {
+  isActive?: boolean;
   onOpenGlobalSettings?: () => void;
   onDataChanged?: () => void;
 }
@@ -48,6 +49,7 @@ interface AgentRosterResponse {
 }
 
 export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
+  isActive = true,
   onOpenGlobalSettings,
   onDataChanged,
 }) => {
@@ -91,7 +93,21 @@ export const AiControlCenterView: React.FC<AiControlCenterViewProps> = ({
   }, []);
 
   useEffect(() => {
-    loadAll();
+    void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (isActive) {
+      void loadAll();
+    }
+  }, [isActive, loadAll]);
+
+  useEffect(() => {
+    const onAccountsChanged = () => {
+      void loadAll();
+    };
+    window.addEventListener('ci:social-accounts-changed', onAccountsChanged);
+    return () => window.removeEventListener('ci:social-accounts-changed', onAccountsChanged);
   }, [loadAll]);
 
   const handleRunTask = async (e: React.FormEvent) => {

@@ -562,6 +562,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
       {mountedScreens['CI-07'] && (
         <div className={activeScreen === 'CI-07' ? 'block' : 'hidden'}>
           <ContentLibraryView
+            isActive={activeScreen === 'CI-07'}
             initialProjectId={pendingContentTarget?.projectId || null}
             initialContentId={pendingContentTarget?.contentId || null}
             onClearInitialTarget={clearPendingContentTarget}
@@ -595,6 +596,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
       {mountedScreens['CI-10'] && (
         <div className={activeScreen === 'CI-10' ? 'block' : 'hidden'}>
           <PerformanceCenterView
+            isActive={activeScreen === 'CI-10'}
             initialProjectId={pendingPerfProjectId}
             onClearInitialProject={clearPendingPerfProject}
             onNavigateScreen={setActiveScreen}
@@ -607,6 +609,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
       {mountedScreens['CI-11'] && (
         <div className={activeScreen === 'CI-11' ? 'block' : 'hidden'}>
           <AiControlCenterView
+            isActive={activeScreen === 'CI-11'}
             onOpenGlobalSettings={onOpenGlobalSettings}
             onDataChanged={loadDashboard}
           />

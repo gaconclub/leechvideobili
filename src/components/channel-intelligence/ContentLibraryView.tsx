@@ -62,6 +62,7 @@ interface ContentLibraryViewProps {
   initialProjectId?: string | null;
   initialContentId?: string | null;
   onClearInitialTarget?: () => void;
+  isActive?: boolean;
   onOpenStudioWithIdea: (ideaPrompt: string, projectName: string) => void;
   onOpenPublishingCenter?: () => void;
   onDataChanged: () => void;
@@ -140,6 +141,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   initialProjectId,
   initialContentId,
   onClearInitialTarget,
+  isActive = true,
   onOpenStudioWithIdea,
   onOpenPublishingCenter,
   onDataChanged,
@@ -333,11 +335,27 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!isActive) return;
+    void fetchCiSocialAccounts()
+      .then((accList) => setSocialAccounts(accList))
+      .catch(() => {});
+  }, [isActive]);
+
+  useEffect(() => {
     const onIngested = () => {
       void loadAll();
     };
+    const onAccountsChanged = () => {
+      void fetchCiSocialAccounts()
+        .then((accList) => setSocialAccounts(accList))
+        .catch(() => {});
+    };
     window.addEventListener('ci:content-ingested', onIngested);
-    return () => window.removeEventListener('ci:content-ingested', onIngested);
+    window.addEventListener('ci:social-accounts-changed', onAccountsChanged);
+    return () => {
+      window.removeEventListener('ci:content-ingested', onIngested);
+      window.removeEventListener('ci:social-accounts-changed', onAccountsChanged);
+    };
   }, [loadAll]);
 
   useEffect(() => {

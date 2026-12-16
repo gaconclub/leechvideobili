@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
   BookmarkPlus,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   Eye,
@@ -39,6 +42,8 @@ import type { CiBatchDownloadBridge } from './ChannelIntelligenceWorkspace';
 
 interface ChannelPerformanceDetailPanelProps {
   socialAccounts: CiSocialAccount[];
+  isActive?: boolean;
+  onRefreshAccounts?: () => Promise<void> | void;
   onNavigateScreen?: (screen: CiScreenId) => void;
   onDataChanged?: () => void;
   batchDownloadBridge?: CiBatchDownloadBridge;
@@ -51,9 +56,51 @@ type ChannelChoice = {
   name: string;
   platform: CiMarketPlatformId;
   handle: string;
+  avatarUrl: string;
   subscribers: number | null;
-  badge: string;
+  status?: CiSocialAccount['status'];
 };
+
+const PLATFORM_META: Record<
+  string,
+  { label: string; short: string; textCls: string; monogramCls: string }
+> = {
+  youtube: {
+    label: 'YouTube',
+    short: 'YT',
+    textCls: 'text-rose-600 dark:text-rose-400',
+    monogramCls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/25',
+  },
+  tiktok: {
+    label: 'TikTok',
+    short: 'TT',
+    textCls: 'text-cyan-700 dark:text-cyan-300',
+    monogramCls: 'bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border-cyan-500/25',
+  },
+  facebook: {
+    label: 'Facebook',
+    short: 'FB',
+    textCls: 'text-blue-600 dark:text-blue-400',
+    monogramCls: 'bg-blue-500/12 text-blue-700 dark:text-blue-300 border-blue-500/25',
+  },
+  douyin: {
+    label: 'Douyin',
+    short: 'DY',
+    textCls: 'text-slate-600 dark:text-slate-300',
+    monogramCls: 'bg-slate-500/12 text-slate-700 dark:text-slate-300 border-slate-400/25',
+  },
+};
+
+function getPlatformMeta(platform: string) {
+  return (
+    PLATFORM_META[platform] || {
+      label: platform.toUpperCase(),
+      short: platform.slice(0, 2).toUpperCase(),
+      textCls: 'text-slate-600 dark:text-slate-300',
+      monogramCls: 'bg-slate-500/12 text-slate-700 dark:text-slate-300 border-slate-400/25',
+    }
+  );
+}
 
 function formatCompact(n?: number | null): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return '—';
@@ -106,12 +153,15 @@ function tierDisplay(tier: CiVideoRecommendationTier): {
 
 export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPanelProps> = ({
   socialAccounts,
+  isActive = true,
+  onRefreshAccounts,
   onNavigateScreen,
   onDataChanged,
   batchDownloadBridge,
 }) => {
   const [refChannels, setRefChannels] = useState<CiReferenceChannel[]>([]);
   const [loadingChannels, setLoadingChannels] = useState(true);
+  const [refreshingAll, setRefreshingAll] = useState(false);
 
   const [selectedKey, setSelectedKey] = useState<string>('');
   const [maxVideos, setMaxVideos] = useState<number>(50);
@@ -119,6 +169,16 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
+
+  // Channel Selector Filters & Layout State
+  const [channelPlatformFilter, setChannelPlatformFilter] = useState<string>('all');
+  const [channelSourceFilter, setChannelSourceFilter] = useState<
+    'all' | 'social_account' | 'reference_channel'
+  >('all');
+  const [channelSearch, setChannelSearch] = useState('');
+  const [selectorCollapsed, setSelectorCollapsed] = useState(false);
+  const [brokenAvatarKeys, setBrokenAvatarKeys] = useState<Record<string, boolean>>({});
+  const autoRecoveredStaleRef = useRef<string | null>(null);
 
   // Video List Filters
   const [tierFilter, setTierFilter] = useState<'all' | CiVideoRecommendationTier>('all');
@@ -131,21 +191,27 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
   const [inspectedVideo, setInspectedVideo] = useState<CiChannelVideoPerformance | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    setLoadingChannels(true);
-    fetchCiReferenceChannels()
-      .then((list) => {
-        if (active) setRefChannels(list || []);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setLoadingChannels(false);
-      });
-    return () => {
-      active = false;
-    };
+  const loadRefChannels = useCallback(async () => {
+    try {
+      const list = await fetchCiReferenceChannels();
+      setRefChannels(list || []);
+    } catch {
+      // non-fatal
+    } finally {
+      setLoadingChannels(false);
+    }
   }, []);
+
+  useEffect(() => {
+    setLoadingChannels(true);
+    void loadRefChannels();
+  }, [loadRefChannels]);
+
+  useEffect(() => {
+    if (isActive) {
+      void loadRefChannels();
+    }
+  }, [isActive, loadRefChannels]);
 
   const channelChoices: ChannelChoice[] = useMemo(() => {
     const connected: ChannelChoice[] = socialAccounts.map((acc) => ({
@@ -155,8 +221,9 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
       name: acc.displayName,
       platform: acc.platform,
       handle: acc.handle || '',
+      avatarUrl: acc.avatarUrl || '',
       subscribers: acc.followerCount ?? null,
-      badge: 'Kênh kết nối OAuth',
+      status: acc.status,
     }));
     const analyzed: ChannelChoice[] = refChannels.map((ch) => ({
       key: `reference_channel:${ch.id}`,
@@ -165,14 +232,47 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
       name: ch.channelName,
       platform: ch.platform,
       handle: ch.handle || '',
+      avatarUrl: ch.avatarUrl || '',
       subscribers: ch.subscriberCount ?? null,
-      badge: 'Kênh đã phân tích',
     }));
     return [...connected, ...analyzed];
   }, [socialAccounts, refChannels]);
 
+  const channelStats = useMemo(() => {
+    const platformCounts: Record<string, number> = {};
+    let connectedCount = 0;
+    let referenceCount = 0;
+    for (const ch of channelChoices) {
+      platformCounts[ch.platform] = (platformCounts[ch.platform] || 0) + 1;
+      if (ch.sourceType === 'social_account') connectedCount += 1;
+      else referenceCount += 1;
+    }
+    const availablePlatforms = (['youtube', 'tiktok', 'facebook', 'douyin'] as const).filter(
+      (p) => (platformCounts[p] || 0) > 0
+    );
+    return { platformCounts, availablePlatforms, connectedCount, referenceCount };
+  }, [channelChoices]);
+
+  const filteredChannelChoices = useMemo(() => {
+    const q = channelSearch.trim().toLowerCase();
+    return channelChoices.filter((ch) => {
+      if (channelPlatformFilter !== 'all' && ch.platform !== channelPlatformFilter) return false;
+      if (channelSourceFilter !== 'all' && ch.sourceType !== channelSourceFilter) return false;
+      if (q) {
+        const hay = `${ch.name} ${ch.handle} ${ch.platform}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [channelChoices, channelPlatformFilter, channelSourceFilter, channelSearch]);
+
+  // Keep selectedKey strictly valid whenever accounts are disconnected/reconnected
   useEffect(() => {
-    if (!selectedKey && channelChoices.length > 0) {
+    if (channelChoices.length === 0) {
+      if (selectedKey) setSelectedKey('');
+      return;
+    }
+    if (!selectedKey || !channelChoices.some((c) => c.key === selectedKey)) {
       setSelectedKey(channelChoices[0].key);
     }
   }, [channelChoices, selectedKey]);
@@ -193,22 +293,48 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
           maxVideos,
           refresh,
         });
+        autoRecoveredStaleRef.current = null;
         setDetail(data);
       } catch (err: any) {
+        const msg = String(err?.message || 'Không thể tải hiệu suất chi tiết của kênh này.');
         setDetail(null);
-        setErrorMsg(err?.message || 'Không thể tải hiệu suất chi tiết của kênh này.');
+        // Self-heal once if the channel ID was recently disconnected/reconnected in CI-08
+        if (
+          choice.sourceType === 'social_account' &&
+          /Không tìm thấy tài khoản/i.test(msg) &&
+          autoRecoveredStaleRef.current !== choice.key
+        ) {
+          autoRecoveredStaleRef.current = choice.key;
+          await Promise.resolve(onRefreshAccounts?.());
+          await loadRefChannels();
+          return;
+        }
+        setErrorMsg(msg);
       } finally {
         setLoadingDetail(false);
       }
     },
-    [maxVideos]
+    [maxVideos, onRefreshAccounts, loadRefChannels]
   );
 
   useEffect(() => {
     if (activeChoice) {
       void loadChannelDetail(activeChoice, false);
     }
-  }, [activeChoice?.key, maxVideos, loadChannelDetail]);
+  }, [activeChoice?.key, activeChoice?.name, maxVideos, loadChannelDetail]);
+
+  const handleRefreshChannelsAndActive = async () => {
+    setRefreshingAll(true);
+    setErrorMsg('');
+    try {
+      await Promise.all([Promise.resolve(onRefreshAccounts?.()), loadRefChannels()]);
+      if (activeChoice) {
+        await loadChannelDetail(activeChoice, true);
+      }
+    } finally {
+      setRefreshingAll(false);
+    }
+  };
 
   const recommendedSpotlight = useMemo(() => {
     if (!detail) return [];
@@ -380,74 +506,292 @@ export const ChannelPerformanceDetailPanel: React.FC<ChannelPerformanceDetailPan
 
   return (
     <div className="space-y-4">
-      {/* Channel Selector Bar */}
-      <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-              Chọn kênh xem hiệu suất chi tiết ({channelChoices.length} kênh)
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Xem danh sách video trong kênh, chỉ số chi tiết từng video và nhận diện tự động video đang được thuật toán đề xuất.
-            </p>
+      {/* Redesigned Channel Selector Panel: Structured Grid, Instant Search, Platform Filters & Collapse Toggle */}
+      <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
+        {/* Top Bar: Title + Active Summary + Action Controls */}
+        <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white tracking-tight">
+                Chọn kênh xem hiệu suất chi tiết
+              </h3>
+              <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                {channelChoices.length} kênh
+                {channelStats.connectedCount > 0 ? ` · ${channelStats.connectedCount} OAuth` : ''}
+                {channelStats.referenceCount > 0 ? ` · ${channelStats.referenceCount} tham khảo` : ''}
+              </span>
+            </div>
+            {selectorCollapsed && activeChoice ? (
+              <div className="mt-1 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <span className="text-slate-400">Đang xem:</span>
+                <span className="font-semibold text-slate-900 dark:text-white truncate max-w-[260px]">
+                  {activeChoice.name}
+                </span>
+                <span aria-hidden="true" className="text-slate-400">·</span>
+                <span className={`font-semibold ${getPlatformMeta(activeChoice.platform).textCls}`}>
+                  {getPlatformMeta(activeChoice.platform).label}
+                </span>
+                {activeChoice.subscribers !== null && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                    <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {formatCompact(activeChoice.subscribers)}{' '}
+                      {activeChoice.platform === 'tiktok' ? 'follow' : 'sub'}
+                    </span>
+                  </>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Lọc theo nền tảng hoặc tìm nhanh tên kênh để xem danh sách video và tín hiệu đề xuất.
+              </p>
+            )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <select
               value={maxVideos}
               onChange={(e) => setMaxVideos(Number(e.target.value))}
-              className="px-2.5 py-1.5 rounded-xl text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+              aria-label="Số lượng video phân tích"
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
             >
               <option value={30}>30 video gần nhất</option>
               <option value={50}>50 video gần nhất</option>
               <option value={100}>100 video gần nhất</option>
             </select>
+
             <button
               type="button"
-              disabled={!activeChoice || loadingDetail}
-              onClick={() => activeChoice && void loadChannelDetail(activeChoice, true)}
-              className="px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 disabled:opacity-50 text-cyan-800 dark:text-cyan-100 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+              disabled={loadingDetail || refreshingAll}
+              onClick={() => void handleRefreshChannelsAndActive()}
+              className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 disabled:opacity-50 text-cyan-800 dark:text-cyan-100 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingDetail ? 'animate-spin' : ''}`} />
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingDetail || refreshingAll ? 'animate-spin' : ''}`}
+              />
               <span>Làm mới kênh</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSelectorCollapsed((v) => !v)}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200/70 dark:hover:bg-white/10 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {selectorCollapsed ? (
+                <>
+                  <span>Đổi kênh</span>
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </>
+              ) : (
+                <>
+                  <span>Thu gọn</span>
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </>
+              )}
             </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
-          {channelChoices.map((ch) => {
-            const isSel = activeChoice?.key === ch.key;
-            return (
-              <button
-                key={ch.key}
-                type="button"
-                onClick={() => {
-                  setSelectedKey(ch.key);
-                  setTierFilter('all');
-                  setSearchQuery('');
-                }}
-                className={`px-3.5 py-2 rounded-xl border text-left transition cursor-pointer shrink-0 min-w-[200px] ${
-                  isSel
-                    ? 'bg-white dark:bg-[#192244] border-cyan-500/45 text-slate-900 dark:text-white shadow-sm'
-                    : 'bg-slate-50/80 dark:bg-[#0c1021]/90 border-slate-200/80 dark:border-slate-400/20 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-400/35'
-                }`}
-              >
-                <div className="text-xs font-bold truncate">{ch.name}</div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5">
-                  <span className="uppercase font-semibold">{ch.platform}</span>
-                  <span>·</span>
-                  <span>{ch.badge}</span>
-                  {ch.subscribers !== null && (
-                    <>
-                      <span>·</span>
-                      <span className="font-mono tabular-nums">{formatCompact(ch.subscribers)} sub</span>
-                    </>
-                  )}
+        {/* Filter Toolbar + Clean Multi-Column Grid */}
+        {!selectorCollapsed && (
+          <>
+            <div className="px-4 py-2.5 bg-slate-50/70 dark:bg-white/[0.02] border-t border-slate-200/70 dark:border-slate-400/10 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Platform Segmented Filter */}
+                <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/60 dark:bg-[#0c1021] border border-slate-200/80 dark:border-slate-400/15">
+                  <button
+                    type="button"
+                    onClick={() => setChannelPlatformFilter('all')}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                      channelPlatformFilter === 'all'
+                        ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Tất cả <span className="font-mono tabular-nums opacity-75">({channelChoices.length})</span>
+                  </button>
+                  {channelStats.availablePlatforms.map((plat) => {
+                    const meta = getPlatformMeta(plat);
+                    const count = channelStats.platformCounts[plat] || 0;
+                    const isAct = channelPlatformFilter === plat;
+                    return (
+                      <button
+                        key={plat}
+                        type="button"
+                        onClick={() => setChannelPlatformFilter(plat)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                          isAct
+                            ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white shadow-sm'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {meta.label}{' '}
+                        <span className="font-mono tabular-nums opacity-75">({count})</span>
+                      </button>
+                    );
+                  })}
                 </div>
-              </button>
-            );
-          })}
-        </div>
+
+                {/* Source Filter (only when both connected & reference channels exist) */}
+                {channelStats.connectedCount > 0 && channelStats.referenceCount > 0 && (
+                  <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/60 dark:bg-[#0c1021] border border-slate-200/80 dark:border-slate-400/15">
+                    {(
+                      [
+                        { id: 'all', label: 'Mọi nguồn' },
+                        { id: 'social_account', label: 'Kênh của tôi' },
+                        { id: 'reference_channel', label: 'Tham khảo' },
+                      ] as const
+                    ).map((src) => (
+                      <button
+                        key={src.id}
+                        type="button"
+                        onClick={() => setChannelSourceFilter(src.id)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer whitespace-nowrap ${
+                          channelSourceFilter === src.id
+                            ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white shadow-sm font-semibold'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {src.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Quick Channel Search */}
+              <div className="relative w-full sm:w-56">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={channelSearch}
+                  onChange={(e) => setChannelSearch(e.target.value)}
+                  placeholder="Tìm nhanh tên kênh, @handle..."
+                  className="w-full pl-8 pr-7 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-cyan-500/60"
+                />
+                {channelSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setChannelSearch('')}
+                    aria-label="Xóa tìm kiếm kênh"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Structured Multi-Column Grid (Zero Horizontal Scrollbars) */}
+            <div className="p-4 border-t border-slate-200/70 dark:border-slate-400/10">
+              {filteredChannelChoices.length === 0 ? (
+                <div className="py-5 px-4 text-center text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-center gap-2">
+                  <span>Không tìm thấy kênh phù hợp bộ lọc hiện tại.</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChannelPlatformFilter('all');
+                      setChannelSourceFilter('all');
+                      setChannelSearch('');
+                    }}
+                    className="text-cyan-600 dark:text-cyan-400 font-semibold hover:underline cursor-pointer"
+                  >
+                    Xóa bộ lọc
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2 max-h-[260px] overflow-y-auto pr-0.5">
+                  {filteredChannelChoices.map((ch) => {
+                    const isSel = activeChoice?.key === ch.key;
+                    const pMeta = getPlatformMeta(ch.platform);
+                    const hasAvatar = Boolean(ch.avatarUrl && !brokenAvatarKeys[ch.key]);
+                    const subUnit = ch.platform === 'tiktok' ? 'follow' : 'sub';
+                    const isWarning = ch.status === 'expired' || ch.status === 'error' || ch.status === 'revoked';
+
+                    return (
+                      <button
+                        key={ch.key}
+                        type="button"
+                        onClick={() => {
+                          setSelectedKey(ch.key);
+                          setTierFilter('all');
+                          setSearchQuery('');
+                        }}
+                        className={`group px-3 py-2.5 rounded-xl border text-left transition-colors cursor-pointer flex items-center gap-2.5 min-w-0 ${
+                          isSel
+                            ? 'bg-cyan-500/[0.08] dark:bg-[#162340] border-cyan-500/55 ring-1 ring-cyan-500/25 text-slate-900 dark:text-white'
+                            : 'bg-slate-50/70 dark:bg-[#0c1021]/80 border-slate-200/80 dark:border-slate-400/15 text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-[#131b35] hover:border-slate-300 dark:hover:border-slate-400/30'
+                        }`}
+                      >
+                        {/* Channel Avatar or Platform Monogram */}
+                        {hasAvatar ? (
+                          <img
+                            src={ch.avatarUrl}
+                            alt={ch.name}
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setBrokenAvatarKeys((prev) => ({ ...prev, [ch.key]: true }))
+                            }
+                            className="w-8 h-8 rounded-lg object-cover border border-slate-200/80 dark:border-white/10 shrink-0 bg-slate-100 dark:bg-slate-800"
+                          />
+                        ) : (
+                          <div
+                            className={`w-8 h-8 rounded-lg border flex items-center justify-center text-[11px] font-bold font-mono shrink-0 ${pMeta.monogramCls}`}
+                          >
+                            {pMeta.short}
+                          </div>
+                        )}
+
+                        {/* Name + Quiet Unboxed Metadata */}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-xs font-semibold truncate text-slate-900 dark:text-white">
+                              {ch.name}
+                            </span>
+                            {isSel && (
+                              <Check className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5 truncate">
+                            <span className={`font-semibold shrink-0 ${pMeta.textCls}`}>
+                              {pMeta.label}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            {ch.subscribers !== null ? (
+                              <span className="font-mono tabular-nums shrink-0">
+                                {formatCompact(ch.subscribers)} {subUnit}
+                              </span>
+                            ) : ch.handle ? (
+                              <span className="truncate">{ch.handle}</span>
+                            ) : (
+                              <span className="truncate">
+                                {ch.sourceType === 'social_account' ? 'Đã kết nối' : 'Tham khảo'}
+                              </span>
+                            )}
+                            {ch.sourceType === 'reference_channel' && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="truncate opacity-80">Tham khảo</span>
+                              </>
+                            )}
+                            {isWarning && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-rose-500 dark:text-rose-400 font-medium shrink-0">
+                                  Cần nối lại
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       {errorMsg && (
