@@ -1208,11 +1208,22 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None):
+                    stop_event=None, attachments: list[str] | None = None):
         """发一条消息，流式 yield 增量文本。"""
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=True)
+        clean_atts = [str(x).strip() for x in (attachments or []) if x and str(x).strip()]
+        if clean_atts:
+            try:
+                log.info("[MuseEngine] Đang đính kèm %d ảnh vào phiên chat muse-spark...", len(clean_atts))
+                self._attach_images(clean_atts[:4])
+            except Exception as att_exc:
+                log.warning("[MuseEngine] Đính kèm ảnh chat thất bại (%s) — tiếp tục phân tích bằng văn bản.", att_exc)
+                try:
+                    self._clear_attachments()
+                except Exception:
+                    pass
         base_agent, base_text, _ = self._poll_chat()
         self._send(prompt)
 
