@@ -45,6 +45,7 @@ import {
   fetchCiSocialAccounts,
   generateCiContentPlanApi,
   packageCiContentMetadataApi,
+  reanalyzeCiContentVideoApi,
   runCiContentQaCheckApi,
   syncStudioVideosToCiContent,
   updateCiContentItemApi,
@@ -56,6 +57,7 @@ interface ContentLibraryViewProps {
   initialContentId?: string | null;
   onClearInitialTarget?: () => void;
   onOpenStudioWithIdea: (ideaPrompt: string, projectName: string) => void;
+  onOpenPublishingCenter?: () => void;
   onDataChanged: () => void;
 }
 
@@ -109,11 +111,31 @@ function isPlayableVideoUrl(url: string): boolean {
   return /\.(mp4|webm|mov)(\?.*)?$/i.test(v);
 }
 
+const CJK_REGEX = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
+function needsAiMetadataOptimize(item: CiContentItem): boolean {
+  const title = (item.title || '').trim();
+  const notes = (item.notes || '').trim();
+  const tags = item.tags || [];
+  if (!title || title.length < 6) return true;
+  if (/nguồn tham khảo:|thời lượng:\s*\d+\s*giây|agent\s*08/i.test(notes)) return true;
+  if (tags.some((t) => /^#(reup|reupload)$/i.test(t.trim()))) return true;
+  const lang = (item.language || 'Tiếng Việt').toLowerCase();
+  const expectsLatin = lang.includes('việt') || lang.includes('viet') || lang.includes('english') || lang.includes('anh');
+  if (expectsLatin && (CJK_REGEX.test(title) || CJK_REGEX.test(notes))) return true;
+  if (item.sourceModule === 'batch_download') {
+    if (!item.platformCopy || Object.keys(item.platformCopy).length === 0) return true;
+    if ((item.trustMeta?.confidenceScore ?? 100) < 65) return true;
+  }
+  return false;
+}
+
 export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   initialProjectId,
   initialContentId,
   onClearInitialTarget,
   onOpenStudioWithIdea,
+  onOpenPublishingCenter,
   onDataChanged,
 }) => {
   const [projects, setProjects] = useState<CiProject[]>([]);
@@ -135,6 +157,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [filterPlatform, setFilterPlatform] = useState<string>('all');
   const [filterSource, setFilterSource] = useState<string>('all');
+  const [filterReadiness, setFilterReadiness] = useState<'all' | 'needs_ai' | 'ready'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Selection & Inspector tab
@@ -207,6 +230,11 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   // Busy flags
   const [savingItem, setSavingItem] = useState(false);
   const [packagingAi, setPackagingAi] = useState(false);
+  const [reanalyzingVideo, setReanalyzingVideo] = useState(false);
+  const [aiVideoDirection, setAiVideoDirection] = useState('');
+  const [batchOptimizing, setBatchOptimizing] = useState<{ done: number; total: number } | null>(
+    null
+  );
   const [runningQa, setRunningQa] = useState(false);
   const [decidingApproval, setDecidingApproval] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
@@ -289,9 +317,24 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
     }
   }, [initialProjectId, initialContentId, loadAll, onClearInitialTarget]);
 
+  const filteredItems = useMemo(() => {
+    if (filterReadiness === 'needs_ai') {
+      return items.filter((item) => needsAiMetadataOptimize(item));
+    }
+    if (filterReadiness === 'ready') {
+      return items.filter((item) => !needsAiMetadataOptimize(item) && Boolean(item.mediaUrl));
+    }
+    return items;
+  }, [items, filterReadiness]);
+
+  const rawNeedingAiCount = useMemo(
+    () => items.filter((item) => needsAiMetadataOptimize(item) && Boolean(item.mediaUrl)).length,
+    [items]
+  );
+
   const selectedItem = useMemo(
-    () => items.find((i) => i.id === selectedId) || null,
-    [items, selectedId]
+    () => filteredItems.find((i) => i.id === selectedId) || items.find((i) => i.id === selectedId) || null,
+    [filteredItems, items, selectedId]
   );
 
   useEffect(() => {
@@ -602,6 +645,81 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
     }
   };
 
+  const handleReanalyzeSelectedVideo = async () => {
+    if (!selectedItem) return;
+    setReanalyzingVideo(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const updated = await reanalyzeCiContentVideoApi(selectedItem.id, {
+        targetLanguage: editLanguage,
+        customDirection: aiVideoDirection.trim() || undefined,
+      });
+      setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setEditTitle(updated.title);
+      setEditNotes(updated.notes || '');
+      setEditTagsText((updated.tags || []).join(' '));
+      setEditHook(updated.scriptHook || '');
+      setEditOutline(updated.scriptOutline || '');
+      setEditCta(updated.ctaText || '');
+      setEditPillar(updated.contentPillar || '');
+      setEditPlatformCopy(updated.platformCopy || {});
+      setNoticeMsg(
+        'AI Muse đã xem trực tiếp video và viết lại Tiêu đề, Mô tả, Hashtag & gói Metadata đa nền tảng.'
+      );
+      onDataChanged();
+    } catch (err: any) {
+      setErrorMsg(
+        err?.message ||
+          'AI Muse chưa thể phân tích video này. Kiểm tra Muse2API trong Cài đặt.'
+      );
+    } finally {
+      setReanalyzingVideo(false);
+    }
+  };
+
+  const handleBatchOptimizeRaw = async () => {
+    const targets = items
+      .filter((i) => needsAiMetadataOptimize(i) && Boolean(i.mediaUrl) && i.workflowStatus !== 'published')
+      .slice(0, 6);
+    if (targets.length === 0) return;
+    setBatchOptimizing({ done: 0, total: targets.length });
+    setErrorMsg('');
+    setNoticeMsg('');
+    let okCount = 0;
+    let lastError = '';
+    for (let idx = 0; idx < targets.length; idx++) {
+      const item = targets[idx];
+      try {
+        const updated = await reanalyzeCiContentVideoApi(item.id, {
+          targetLanguage: item.language || 'Tiếng Việt',
+        });
+        okCount += 1;
+        setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+        if (selectedId === updated.id) {
+          setEditTitle(updated.title);
+          setEditNotes(updated.notes || '');
+          setEditTagsText((updated.tags || []).join(' '));
+          setEditHook(updated.scriptHook || '');
+          setEditOutline(updated.scriptOutline || '');
+          setEditCta(updated.ctaText || '');
+          setEditPillar(updated.contentPillar || '');
+          setEditPlatformCopy(updated.platformCopy || {});
+        }
+      } catch (err: any) {
+        lastError = err?.message || 'Lỗi phân tích AI Muse';
+      }
+      setBatchOptimizing({ done: idx + 1, total: targets.length });
+    }
+    setBatchOptimizing(null);
+    if (okCount > 0) {
+      setNoticeMsg(`AI Muse đã phân tích & tối ưu xong ${okCount}/${targets.length} video.`);
+      onDataChanged();
+    } else if (lastError) {
+      setErrorMsg(lastError);
+    }
+  };
+
   const handlePackageMetadata = async () => {
     if (!selectedItem) return;
     setPackagingAi(true);
@@ -613,9 +731,14 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
         platforms: editPlatforms,
       });
       setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setEditTitle(updated.title);
+      setEditNotes(updated.notes || '');
+      setEditTagsText((updated.tags || []).join(' '));
+      setEditHook(updated.scriptHook || '');
+      setEditCta(updated.ctaText || '');
       setEditPlatformCopy(updated.platformCopy || {});
       setInspectorTab('metadata');
-      setNoticeMsg('AI đã đóng gói xong tiêu đề, mô tả, hashtag & thumbnail cho từng nền tảng.');
+      setNoticeMsg('AI Muse đã đóng gói xong tiêu đề, mô tả, hashtag & thumbnail cho từng nền tảng.');
       onDataChanged();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể tạo gói Metadata bằng AI.');
@@ -779,11 +902,31 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {rawNeedingAiCount > 0 && (
+              <button
+                type="button"
+                onClick={handleBatchOptimizeRaw}
+                disabled={Boolean(batchOptimizing)}
+                className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {batchOptimizing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {batchOptimizing
+                    ? `Đang tối ưu (${batchOptimizing.done}/${batchOptimizing.total})...`
+                    : `AI Tối ưu mục thô (${rawNeedingAiCount})`}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleSyncStudio}
               disabled={syncingStudio}
-              className="px-3 py-1.5 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              className="px-3 py-1.5 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 hover:bg-indigo-500/20 dark:hover:bg-indigo-500/25 border border-indigo-400/35 text-indigo-700 dark:text-indigo-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               {syncingStudio ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -799,7 +942,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 setShowAiPlanForm((v) => !v);
                 setShowAddForm(false);
               }}
-              className="px-3 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>AI Lập kế hoạch loạt tập</span>
@@ -811,7 +954,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 setShowAddForm((v) => !v);
                 setShowAiPlanForm(false);
               }}
-              className="px-3 py-1.5 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-cyan-500/18 hover:bg-cyan-500/28 border border-cyan-500/45 text-cyan-800 dark:text-cyan-100 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Thêm video / Ý tưởng</span>
@@ -1182,14 +1325,39 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Left List (5 cols) */}
         <div className="lg:col-span-5 glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
-          <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-white/10 flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
-              Danh sách nội dung ({items.length})
-            </span>
-            {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" />}
+          <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-white/10 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-200 tabular-nums">
+                Danh sách nội dung ({filteredItems.length})
+              </span>
+              {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" />}
+            </div>
+
+            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-white/[0.04]">
+              {(
+                [
+                  { id: 'all', label: `Tất cả (${items.length})` },
+                  { id: 'needs_ai', label: `Cần AI tối ưu (${rawNeedingAiCount})` },
+                  { id: 'ready', label: 'Sẵn sàng đăng' },
+                ] as const
+              ).map((seg) => (
+                <button
+                  key={seg.id}
+                  type="button"
+                  onClick={() => setFilterReadiness(seg.id)}
+                  className={`flex-1 px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap truncate ${
+                    filterReadiness === seg.id
+                      ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {seg.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          {items.length === 0 ? (
+          {filteredItems.length === 0 ? (
             <div className="p-8 text-center space-y-2.5">
               <Video className="w-8 h-8 mx-auto text-slate-400" />
               <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
@@ -1212,9 +1380,10 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-200/80 dark:divide-white/10 max-h-[680px] overflow-y-auto">
-              {items.map((item) => {
+              {filteredItems.map((item) => {
                 const active = item.id === selectedId;
                 const projLabel = item.projectId ? projectNameMap.get(item.projectId) : null;
+                const rawFlag = needsAiMetadataOptimize(item);
                 return (
                   <button
                     key={item.id}
@@ -1231,14 +1400,14 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                         {item.title}
                       </div>
                       <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded border shrink-0 ${statusTone(
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded border shrink-0 whitespace-nowrap ${statusTone(
                           item.workflowStatus
                         )}`}
                       >
                         {WORKFLOW_LABELS[item.workflowStatus]}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                       <span>{SOURCE_LABELS[item.sourceModule]}</span>
                       <span>·</span>
                       <span className="font-mono">{item.aspectRatio}</span>
@@ -1246,6 +1415,14 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                         <>
                           <span>·</span>
                           <span className="tabular-nums">{item.durationSec}s</span>
+                        </>
+                      )}
+                      {rawFlag && (
+                        <>
+                          <span>·</span>
+                          <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                            Cần AI tối ưu
+                          </span>
                         </>
                       )}
                       {item.qaReport && (
@@ -1317,16 +1494,31 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                           });
                         }, 60);
                       }}
-                      className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <Send className="w-3.5 h-3.5" />
                       <span>Đăng ngay</span>
                     </button>
                   )}
+                  {!isLockedPublished && Boolean(selectedItem.mediaUrl) && (
+                    <button
+                      type="button"
+                      onClick={handleReanalyzeSelectedVideo}
+                      disabled={reanalyzingVideo}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {reanalyzingVideo ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      <span>{reanalyzingVideo ? 'Đang xem video...' : 'AI Xem video & Viết lại'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleSendToStudio}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-[#0c1021]/90 hover:bg-slate-200/80 dark:hover:bg-white/10 border border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-[#0c1021]/90 hover:bg-slate-200/80 dark:hover:bg-white/10 border border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <Film className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
                     <span>Mở trong Studio</span>
@@ -1335,7 +1527,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                     type="button"
                     onClick={handlePackageMetadata}
                     disabled={packagingAi || isLockedPublished}
-                    className="px-2.5 py-1.5 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                    className="px-2.5 py-1.5 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     {packagingAi ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1348,7 +1540,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                     type="button"
                     onClick={handleRunQaCheck}
                     disabled={runningQa}
-                    className="px-2.5 py-1.5 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/22 border border-cyan-500/35 text-cyan-700 dark:text-cyan-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                    className="px-2.5 py-1.5 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/22 border border-cyan-500/35 text-cyan-700 dark:text-cyan-200 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     {runningQa ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1403,11 +1595,56 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                       </div>
                     )}
 
+                    {!isLockedPublished && Boolean(selectedItem.mediaUrl) && (
+                      <div
+                        className={`rounded-xl border px-3 py-2.5 space-y-2 ${
+                          needsAiMetadataOptimize(selectedItem)
+                            ? 'border-amber-500/35 bg-amber-500/10'
+                            : 'border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02]'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                            {needsAiMetadataOptimize(selectedItem)
+                              ? 'Video này đang dùng tiêu đề/mô tả thô hoặc tag mặc định — bấm AI Muse xem video để viết lại sạch sẽ.'
+                              : 'AI Muse · Phân tích khung hình & lời thoại để viết lại tiêu đề, mô tả và hashtag theo dự án'}
+                          </span>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={aiVideoDirection}
+                            onChange={(e) => setAiVideoDirection(e.target.value)}
+                            placeholder="Gợi ý hướng viết cho AI (tùy chọn, VD: phong cách ấm áp, nhấn mạnh bài học gia đình...)"
+                            className="flex-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleReanalyzeSelectedVideo}
+                            disabled={reanalyzingVideo}
+                            className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                          >
+                            {reanalyzingVideo ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
+                            <span>{reanalyzingVideo ? 'AI đang xem video...' : 'AI Phân tích Video'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="sm:col-span-2">
-                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                          Tiêu đề làm việc
-                        </label>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                            Tiêu đề làm việc
+                          </label>
+                          <span className="font-mono text-[10px] tabular-nums text-slate-400">
+                            {editTitle.length} ký tự
+                          </span>
+                        </div>
                         <input
                           type="text"
                           disabled={isLockedPublished}
@@ -1793,6 +2030,20 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
 
                             {directPublishResults.length > 0 && (
                               <div className="space-y-1.5 pt-1">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                    Kết quả lệnh đăng ({directPublishResults.length})
+                                  </span>
+                                  {onOpenPublishingCenter && (
+                                    <button
+                                      type="button"
+                                      onClick={onOpenPublishingCenter}
+                                      className="text-[11px] font-bold text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
+                                    >
+                                      Quản lý trong CI-09 →
+                                    </button>
+                                  )}
+                                </div>
                                 {directPublishResults.map((job) => (
                                   <div
                                     key={job.id}

@@ -37,12 +37,14 @@ import {
   fetchCiPublishJobs,
   fetchCiSocialAccounts,
   getCiPublishAiAdviceApi,
+  rewriteCiPublishJobMetadataApi,
   runCiPublishPreflightApi,
   updateCiPublishJobApi,
 } from '../../lib/channelIntelligenceDb';
 
 interface PublishingCenterViewProps {
   onNavigateScreen: (screen: CiScreenId) => void;
+  onOpenContentLibrary?: (projectId?: string | null, contentId?: string | null) => void;
   onDataChanged?: () => void;
 }
 
@@ -52,11 +54,37 @@ const PLATFORM_LABELS: Record<CiPlatformId, string> = {
   facebook: 'Facebook',
 };
 
+const PLATFORM_TITLE_LIMITS: Record<CiPlatformId, number> = {
+  youtube: 100,
+  tiktok: 150,
+  facebook: 255,
+};
+
 const VISIBILITY_LABELS: Record<CiPublishVisibility, string> = {
   public: 'Công khai',
   unlisted: 'Không công khai',
   private: 'Riêng tư',
 };
+
+const CJK_CHAR_REGEX = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
+function isRawOrFallbackJobMetadata(
+  job: CiPublishJob,
+  linkedContent?: CiContentItem | null
+): boolean {
+  const title = (job.publishTitle || '').trim();
+  const desc = (job.publishDescription || '').trim();
+  const tags = job.publishHashtags || [];
+  if (!title || title.length < 6) return true;
+  if (/nguồn tham khảo:|thời lượng:\s*\d+\s*giây|agent\s*08/i.test(desc)) return true;
+  if (tags.some((t) => /^#(reup|reupload)$/i.test(t.trim()))) return true;
+  const targetLang = (linkedContent?.language || 'Tiếng Việt').toLowerCase();
+  const expectsLatin = targetLang.includes('việt') || targetLang.includes('viet') || targetLang.includes('english') || targetLang.includes('anh');
+  if (expectsLatin && (CJK_CHAR_REGEX.test(title) || CJK_CHAR_REGEX.test(desc))) {
+    return true;
+  }
+  return false;
+}
 
 const JOB_STATUS_META: Record<
   CiPublishStatus,
@@ -93,6 +121,7 @@ function isoToDatetimeLocal(iso: string | null): string {
 
 export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   onNavigateScreen,
+  onOpenContentLibrary,
   onDataChanged,
 }) => {
   const [jobs, setJobs] = useState<CiPublishJob[]>([]);
@@ -144,6 +173,7 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   const [confirmNote, setConfirmNote] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [aiRewriteDirection, setAiRewriteDirection] = useState('');
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -192,6 +222,12 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     [selectedJob, allContentsMap]
   );
 
+  const projectNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    projects.forEach((p) => map.set(p.id, p.name));
+    return map;
+  }, [projects]);
+
   // Sync detail editor when selected job changes
   useEffect(() => {
     if (!selectedJob) return;
@@ -213,9 +249,10 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     if (!content) return;
     const variant = account ? content.platformCopy?.[account.platform] : undefined;
     setCreateTitle(variant?.title || content.title || '');
-    setCreateDesc(variant?.description || content.scriptHook || '');
-    setCreateHashtags(variant?.hashtags?.join(' ') || '');
-    setCreatePinned(variant?.pinnedComment || '');
+    setCreateDesc(variant?.description || content.notes || content.scriptOutline || '');
+    const tags = variant?.hashtags?.length ? variant.hashtags : content.tags || [];
+    setCreateHashtags(tags.join(' '));
+    setCreatePinned(variant?.pinnedComment || content.ctaText || '');
   }, [createContentId, createAccountId, approvedContents, socialAccounts]);
 
   const replaceJob = (updated: CiPublishJob) => {
@@ -307,6 +344,47 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleAiRewriteJobMetadata = async () => {
+    if (!selectedJob) return;
+    setBusyAction('ai_rewrite');
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const updated = await rewriteCiPublishJobMetadataApi(selectedJob.id, {
+        targetLanguage: linkedContent?.language || 'Tiếng Việt',
+        customDirection: aiRewriteDirection.trim() || undefined,
+      });
+      setEditTitle(updated.publishTitle);
+      setEditDesc(updated.publishDescription);
+      setEditHashtags(updated.publishHashtags.join(' '));
+      setEditPinned(updated.pinnedComment);
+      replaceJob(updated);
+      setNoticeMsg(
+        'AI Muse đã xem nội dung video và viết lại tiêu đề, mô tả, hashtag & bình luận ghim chuẩn chỉnh.'
+      );
+    } catch (err: any) {
+      setErrorMsg(
+        err?.message ||
+          'AI Muse chưa thể phân tích video lúc này. Hãy đảm bảo Muse2API đang bật trong Cài đặt.'
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSyncFromContentLibrary = () => {
+    if (!selectedJob || !linkedContent) return;
+    const variant = linkedContent.platformCopy?.[selectedJob.platform];
+    setEditTitle(variant?.title || linkedContent.title || editTitle);
+    setEditDesc(
+      variant?.description || linkedContent.notes || linkedContent.scriptOutline || editDesc
+    );
+    const tags = variant?.hashtags?.length ? variant.hashtags : linkedContent.tags || [];
+    if (tags.length > 0) setEditHashtags(tags.join(' '));
+    setEditPinned(variant?.pinnedComment || linkedContent.ctaText || editPinned);
+    setNoticeMsg('Đã đồng bộ tiêu đề, mô tả & hashtag mới nhất từ CI-07 vào trình chỉnh sửa — bấm "Lưu thay đổi" để áp dụng.');
   };
 
   const handleAiAdvice = async () => {
@@ -750,6 +828,9 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
               {jobs.map((job) => {
                 const st = JOB_STATUS_META[job.status] || JOB_STATUS_META.draft;
                 const active = job.id === selectedJobId;
+                const linked = allContentsMap[job.contentItemId] || null;
+                const projLabel = job.projectId ? projectNameMap.get(job.projectId) : null;
+                const needsRewrite = isRawOrFallbackJobMetadata(job, linked);
                 return (
                   <button
                     key={job.id}
@@ -762,11 +843,12 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
                         {PLATFORM_LABELS[job.platform]} · {job.socialAccountName}
+                        {projLabel ? ` · ${projLabel}` : ''}
                       </span>
                       <span
-                        className={`inline-flex items-center gap-1 text-[11px] font-semibold ${st.textClass}`}
+                        className={`inline-flex items-center gap-1 text-[11px] font-semibold shrink-0 whitespace-nowrap ${st.textClass}`}
                       >
                         <span className={`h-1.5 w-1.5 rounded-full ${st.dotClass}`} />
                         {st.label}
@@ -775,18 +857,22 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                     <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-white">
                       {job.publishTitle}
                     </p>
-                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-                      <span className="inline-flex items-center gap-1">
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span className="inline-flex items-center gap-1 tabular-nums">
                         <Clock className="h-3 w-3" />
                         {job.scheduledAt
                           ? new Date(job.scheduledAt).toLocaleString('vi-VN')
                           : 'Đăng thủ công'}
                       </span>
-                      {job.confirmedByUser && (
-                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                      {needsRewrite ? (
+                        <span className="text-amber-600 dark:text-amber-400 font-semibold whitespace-nowrap">
+                          Cần AI viết lại
+                        </span>
+                      ) : job.confirmedByUser ? (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold whitespace-nowrap">
                           Đã xác nhận
                         </span>
-                      )}
+                      ) : null}
                     </div>
                   </button>
                 );
@@ -901,79 +987,193 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                     )}
                   </div>
 
-                  {/* Metadata & Schedule Editor */}
                   <div className="md:col-span-7 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                        Nội dung hiển thị khi đăng
-                      </p>
-                      {!isLocked && (
+                    {!isLocked && isRawOrFallbackJobMetadata(selectedJob, linkedContent) && (
+                      <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="text-xs text-amber-900 dark:text-amber-100 leading-snug">
+                          <span className="font-bold">Phát hiện tiêu đề/mô tả thô chưa tối ưu</span>
+                          <span className="block text-[11px] text-amber-800/90 dark:text-amber-200/85 mt-0.5">
+                            Bấm để AI Muse phân tích trực tiếp khung hình &amp; lời thoại video, viết lại tiêu đề, mô tả và hashtag sạch sẽ.
+                          </span>
+                        </div>
                         <button
                           type="button"
-                          onClick={() => void handleSaveJobEdits()}
-                          disabled={busyAction === 'save'}
-                          className="rounded-lg border border-indigo-400/30 bg-indigo-500/10 dark:bg-indigo-500/15 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 dark:text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-50 cursor-pointer"
+                          disabled={busyAction === 'ai_rewrite'}
+                          onClick={() => void handleAiRewriteJobMetadata()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 px-3 py-1.5 text-xs font-bold transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                         >
-                          {busyAction === 'save' ? 'Đang lưu...' : 'Lưu thay đổi'}
+                          <Sparkles className={`h-3.5 w-3.5 ${busyAction === 'ai_rewrite' ? 'animate-spin' : ''}`} />
+                          {busyAction === 'ai_rewrite' ? 'Đang xem video...' : 'AI Phân tích & Viết lại'}
                         </button>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        Nội dung hiển thị khi đăng
+                        {selectedJob.projectId && projectNameMap.get(selectedJob.projectId) && (
+                          <span className="ml-2 text-[11px] font-normal text-slate-400">
+                            · Dự án: {projectNameMap.get(selectedJob.projectId)}
+                          </span>
+                        )}
+                      </div>
+                      {!isLocked && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleAiRewriteJobMetadata()}
+                            disabled={busyAction === 'ai_rewrite'}
+                            className="inline-flex items-center gap-1 rounded-lg border border-violet-400/35 bg-violet-500/12 px-2.5 py-1 text-[11px] font-semibold text-violet-700 dark:text-violet-200 hover:bg-violet-500/22 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            <Sparkles className={`h-3 w-3 ${busyAction === 'ai_rewrite' ? 'animate-spin' : ''}`} />
+                            {busyAction === 'ai_rewrite' ? 'Đang phân tích...' : 'AI Phân tích Video'}
+                          </button>
+                          {linkedContent && (
+                            <button
+                              type="button"
+                              onClick={handleSyncFromContentLibrary}
+                              className="rounded-lg border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/10 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              Lấy từ CI-07
+                            </button>
+                          )}
+                          {linkedContent && onOpenContentLibrary && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenContentLibrary(
+                                  linkedContent.projectId || null,
+                                  linkedContent.id
+                                )
+                              }
+                              className="rounded-lg border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/10 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              Mở CI-07
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveJobEdits()}
+                            disabled={busyAction === 'save'}
+                            className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-bold text-cyan-800 dark:text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            {busyAction === 'save' ? 'Đang lưu...' : 'Lưu thay đổi'}
+                          </button>
+                        </div>
                       )}
                     </div>
 
-                    <input
-                      type="text"
-                      disabled={isLocked}
-                      value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      className="w-full rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-60"
-                      placeholder="Tiêu đề bài đăng"
-                    />
+                    {!isLocked && (
+                      <input
+                        type="text"
+                        value={aiRewriteDirection}
+                        onChange={(e) => setAiRewriteDirection(e.target.value)}
+                        placeholder="Gợi ý hướng viết cho AI (tùy chọn, VD: nhấn mạnh tình cảm gia đình, hook tò mò 3 giây đầu...)"
+                        className="w-full rounded-xl border border-slate-200/80 dark:border-slate-400/15 bg-slate-50/80 dark:bg-slate-900/50 px-3 py-1.5 text-[11px] text-slate-700 dark:text-slate-200"
+                      />
+                    )}
 
-                    <textarea
-                      rows={3}
-                      disabled={isLocked}
-                      value={editDesc}
-                      onChange={(e) => setEditDesc(e.target.value)}
-                      className="w-full rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-2 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-60"
-                      placeholder="Mô tả bài đăng"
-                    />
-
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                          Tiêu đề bài đăng
+                        </label>
+                        <span
+                          className={`font-mono text-[10px] tabular-nums ${
+                            editTitle.length > PLATFORM_TITLE_LIMITS[selectedJob.platform]
+                              ? 'text-rose-500 font-bold'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {editTitle.length}/{PLATFORM_TITLE_LIMITS[selectedJob.platform]}
+                        </span>
+                      </div>
                       <input
                         type="text"
                         disabled={isLocked}
-                        value={editHashtags}
-                        onChange={(e) => setEditHashtags(e.target.value)}
-                        className="rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-60"
-                        placeholder="#hashtag1 #hashtag2"
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                        placeholder="Tiêu đề bài đăng"
                       />
-                      <select
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                          Mô tả bài đăng
+                        </label>
+                        <span className="font-mono text-[10px] tabular-nums text-slate-400">
+                          {editDesc.length} ký tự
+                        </span>
+                      </div>
+                      <textarea
+                        rows={4}
                         disabled={isLocked}
-                        value={editVisibility}
-                        onChange={(e) => setEditVisibility(e.target.value as CiPublishVisibility)}
-                        className="rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-60"
-                      >
-                        <option value="public">Công khai</option>
-                        <option value="unlisted">Không công khai</option>
-                        <option value="private">Riêng tư</option>
-                      </select>
+                        value={editDesc}
+                        onChange={(e) => setEditDesc(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-2 text-xs leading-relaxed text-slate-800 dark:text-slate-100 disabled:opacity-60"
+                        placeholder="Mô tả nội dung video cuốn hút, chuẩn SEO nền tảng..."
+                      />
                     </div>
 
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <input
-                        type="datetime-local"
-                        disabled={isLocked}
-                        value={editScheduleLocal}
-                        onChange={(e) => setEditScheduleLocal(e.target.value)}
-                        className="rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-60"
-                      />
-                      <input
-                        type="text"
-                        disabled={isLocked}
-                        value={editPinned}
-                        onChange={(e) => setEditPinned(e.target.value)}
-                        placeholder="Bình luận ghim (tùy chọn)"
-                        className="rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-60"
-                      />
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Hashtags
+                        </label>
+                        <input
+                          type="text"
+                          disabled={isLocked}
+                          value={editHashtags}
+                          onChange={(e) => setEditHashtags(e.target.value)}
+                          className="w-full rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs font-mono text-slate-800 dark:text-slate-100 disabled:opacity-60"
+                          placeholder="#hashtag1 #hashtag2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Chế độ hiển thị
+                        </label>
+                        <select
+                          disabled={isLocked}
+                          value={editVisibility}
+                          onChange={(e) => setEditVisibility(e.target.value as CiPublishVisibility)}
+                          className="w-full rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-60"
+                        >
+                          <option value="public">Công khai</option>
+                          <option value="unlisted">Không công khai</option>
+                          <option value="private">Riêng tư</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Hẹn giờ đăng tải
+                        </label>
+                        <input
+                          type="datetime-local"
+                          disabled={isLocked}
+                          value={editScheduleLocal}
+                          onChange={(e) => setEditScheduleLocal(e.target.value)}
+                          className="w-full rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-60"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Bình luận ghim kéo tương tác
+                        </label>
+                        <input
+                          type="text"
+                          disabled={isLocked}
+                          value={editPinned}
+                          onChange={(e) => setEditPinned(e.target.value)}
+                          placeholder="Câu hỏi hoặc CTA mở đầu phần bình luận..."
+                          className="w-full rounded-xl border border-slate-200 dark:border-slate-400/20 bg-white dark:bg-slate-900/80 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-100 disabled:opacity-60"
+                        />
+                      </div>
                     </div>
                   </div>
                 </div>
