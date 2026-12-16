@@ -1482,6 +1482,11 @@ export function getCiContentItemById(ownerId: string, contentId: string): CiCont
   return store.contentItems.find((c) => c.id === contentId && c.ownerId === ownerId) || null;
 }
 
+export function getCiContentItemByIdAnyOwner(contentId: string): CiContentItem | null {
+  const store = loadStore();
+  return store.contentItems.find((c) => c.id === contentId) || null;
+}
+
 export function saveCiContentItem(item: CiContentItem): CiContentItem {
   const store = loadStore();
   const idx = store.contentItems.findIndex(
@@ -1532,6 +1537,7 @@ export function updateCiContentItemRecord(
     mediaUrl: patch.mediaUrl !== undefined ? patch.mediaUrl : cur.mediaUrl,
     thumbnailUrl: patch.thumbnailUrl !== undefined ? patch.thumbnailUrl : cur.thumbnailUrl,
     localFileName: patch.localFileName !== undefined ? patch.localFileName : cur.localFileName,
+    localDiskPath: patch.localDiskPath !== undefined ? patch.localDiskPath : cur.localDiskPath,
     scriptHook:
       typeof patch.scriptHook === 'string'
         ? patch.scriptHook.trim().slice(0, 600)

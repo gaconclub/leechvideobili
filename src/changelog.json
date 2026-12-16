@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.90",
+    "version": "1.0.91",
     "date": "16/12/2026",
-    "title": "feat(channel-intelligence): implement chunked local video uploads",
+    "title": "feat(channel-intelligence): add direct local disk path support for video content items",
     "changes": [
-      "feat(channel-intelligence): implement chunked local video uploads"
+      "feat(channel-intelligence): add direct local disk path support for video content items"
     ]
   },
   {

@@ -34,11 +34,15 @@ import {
   abortCiLocalVideoChunkedUpload,
   analyzeDownloadedVideoAndIngest,
   appendCiLocalVideoUploadChunk,
+  browseCiLocalDirectory,
   completeCiLocalVideoChunkedUpload,
   createContentItemValidated,
   generatePlatformMetadataPackageWithAi,
   generateProjectContentPlanWithAi,
+  getCiLocalFsCapabilities,
   initCiLocalVideoChunkedUpload,
+  isAllowedLocalDiskVideoPath,
+  linkLocalDiskVideosToContent,
   reanalyzeContentItemFromVideoWithAi,
   resolveCiMediaFilePath,
   runContentPrePublishQaCheck,
@@ -88,6 +92,7 @@ import {
   deleteCiTopic,
   deleteCiVideoFolder,
   getCiContentItemById,
+  getCiContentItemByIdAnyOwner,
   getCiContentPipelineStats,
   getCiDashboardOverview,
   getCiMarketReportById,
@@ -168,12 +173,7 @@ export function createChannelIntelligenceRouter(
 ): express.Router {
   const router = express.Router();
 
-  // ---- Local CI Media Streaming (with Range support for HTML5 <video>) ----
-  router.get('/media/:fileName', (req, res) => {
-    const filePath = resolveCiMediaFilePath(req.params.fileName);
-    if (!filePath) {
-      return sendErr(res, 404, 'MEDIA_NOT_FOUND', 'Không tìm thấy tệp media trong thư viện CI-07.');
-    }
+  function streamMediaFileWithRange(req: Request, res: Response, filePath: string) {
     const stat = fs.statSync(filePath);
     const ext = path.extname(filePath).toLowerCase();
     const mimeMap: Record<string, string> = {
@@ -220,6 +220,124 @@ export function createChannelIntelligenceRouter(
       else res.destroy();
     });
     stream.pipe(res);
+  }
+
+  function isLocalLoopbackRequest(req: Request): boolean {
+    if (process.env.K_SERVICE || process.env.CLOUD_RUN_JOB) return false;
+    const host = String(req.hostname || '').toLowerCase();
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1') return false;
+    const xff = String(req.headers['x-forwarded-for'] || '').trim();
+    if (xff && !/^127\.0\.0\.1|::1|::ffff:127\.0\.0\.1/.test(xff)) return false;
+    const remote = String(req.socket?.remoteAddress || req.ip || '');
+    return (
+      remote === '127.0.0.1' ||
+      remote === '::1' ||
+      remote === '::ffff:127.0.0.1' ||
+      remote === ''
+    );
+  }
+
+  // ---- Local CI Media Streaming (with Range support for HTML5 <video>) ----
+  router.get('/media/:fileName', (req, res) => {
+    const filePath = resolveCiMediaFilePath(req.params.fileName);
+    if (!filePath) {
+      return sendErr(res, 404, 'MEDIA_NOT_FOUND', 'Không tìm thấy tệp media trong thư viện CI-07.');
+    }
+    return streamMediaFileWithRange(req, res, filePath);
+  });
+
+  // ---- Direct Local-Disk Video Streaming for linked local files (no copy/upload) ----
+  router.get('/content/:id/local-stream', (req, res) => {
+    const item = getCiContentItemByIdAnyOwner(req.params.id);
+    const filePath = isAllowedLocalDiskVideoPath(item?.localDiskPath);
+    if (!filePath) {
+      return sendErr(
+        res,
+        404,
+        'LOCAL_MEDIA_NOT_FOUND',
+        'Không tìm thấy tệp video trên máy tính cho mục nội dung này.'
+      );
+    }
+    return streamMediaFileWithRange(req, res, filePath);
+  });
+
+  // ---- Direct Local Filesystem Browser & Linker (only active when running locally via localhost) ----
+  router.get('/local-fs/capabilities', (req, res) => {
+    try {
+      resolveOwnerId(req);
+      if (!isLocalLoopbackRequest(req)) {
+        return res.json({
+          ok: true,
+          data: {
+            available: false,
+            platform: 'remote',
+            defaultDir: '',
+            quickDirs: [],
+            drives: [],
+          },
+        });
+      }
+      return res.json({ ok: true, data: getCiLocalFsCapabilities() });
+    } catch {
+      return res.json({
+        ok: true,
+        data: {
+          available: false,
+          platform: 'remote',
+          defaultDir: '',
+          quickDirs: [],
+          drives: [],
+        },
+      });
+    }
+  });
+
+  router.get('/local-fs/browse', (req, res) => {
+    try {
+      resolveOwnerId(req);
+      if (!isLocalLoopbackRequest(req)) {
+        return sendErr(
+          res,
+          403,
+          'LOCAL_FS_UNAVAILABLE',
+          'Chỉ hỗ trợ duyệt trực tiếp thư mục máy tính khi chạy ứng dụng trên localhost.'
+        );
+      }
+      const dir = typeof req.query.dir === 'string' ? req.query.dir : undefined;
+      return res.json({ ok: true, data: browseCiLocalDirectory(dir) });
+    } catch (err: any) {
+      return sendErr(res, 400, 'LOCAL_FS_BROWSE_ERROR', err?.message || 'Không thể mở thư mục cục bộ.');
+    }
+  });
+
+  router.post('/local-fs/link-files', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      if (!isLocalLoopbackRequest(req)) {
+        return sendErr(
+          res,
+          403,
+          'LOCAL_FS_UNAVAILABLE',
+          'Chỉ hỗ trợ liên kết trực tiếp tệp trên máy tính khi chạy ứng dụng trên localhost.'
+        );
+      }
+      const body = req.body || {};
+      const result = await linkLocalDiskVideosToContent({
+        ownerId,
+        projectId: typeof body.projectId === 'string' ? body.projectId : null,
+        filePaths: Array.isArray(body.filePaths) ? body.filePaths : [],
+        sourceModule: body.sourceModule,
+        targetPlatforms: Array.isArray(body.targetPlatforms) ? body.targetPlatforms : undefined,
+      });
+      return res.status(201).json({ ok: true, data: result });
+    } catch (err: any) {
+      return sendErr(
+        res,
+        400,
+        'LOCAL_FS_LINK_ERROR',
+        err?.message || 'Không thể liên kết danh sách video trên máy tính.'
+      );
+    }
   });
 
   // ---- CI-01: Dashboard Overview ----

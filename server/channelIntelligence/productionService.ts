@@ -159,6 +159,7 @@ export function createContentItemValidated(params: {
   mediaUrl?: string;
   thumbnailUrl?: string;
   localFileName?: string;
+  localDiskPath?: string;
   scriptHook?: string;
   scriptOutline?: string;
   ctaText?: string;
@@ -194,10 +195,11 @@ export function createContentItemValidated(params: {
   const mediaUrl = validateSafeMediaUrl(params.mediaUrl, 'Đường dẫn video');
   const thumbnailUrl = validateSafeMediaUrl(params.thumbnailUrl, 'Đường dẫn ảnh bìa');
   const localFileName = sanitizeLocalFileName(params.localFileName);
+  const localDiskPath = isAllowedLocalDiskVideoPath(params.localDiskPath) || undefined;
 
   const allowAutoApprove =
-    (sourceModule === 'batch_download' && Boolean(mediaUrl || localFileName)) ||
-    (params.workflowStatus === 'approved' && Boolean(mediaUrl || localFileName));
+    (sourceModule === 'batch_download' && Boolean(mediaUrl || localFileName || localDiskPath)) ||
+    (params.workflowStatus === 'approved' && Boolean(mediaUrl || localFileName || localDiskPath));
 
   const workflowStatus: CiContentWorkflowStatus = allowAutoApprove
     ? 'approved'
@@ -230,6 +232,7 @@ export function createContentItemValidated(params: {
     mediaUrl,
     thumbnailUrl,
     localFileName,
+    ...(localDiskPath ? { localDiskPath } : {}),
     scriptHook: String(params.scriptHook || '').trim().slice(0, 600),
     scriptOutline: String(params.scriptOutline || '').trim().slice(0, 6000),
     ctaText: String(params.ctaText || '').trim().slice(0, 400),
@@ -592,7 +595,7 @@ export async function generatePlatformMetadataPackageWithAi(params: {
       ? item.targetPlatforms
       : (['youtube', 'tiktok', 'facebook'] as CiPlatformId[]);
 
-  const localVideoPath = resolveContentLocalVideoFile(item.mediaUrl);
+  const localVideoPath = resolveContentLocalVideoFile(item.mediaUrl, item.localDiskPath);
   const analysis = await generateVideoMetadataWithAiMuse({
     ownerId: params.ownerId,
     project,
@@ -1281,7 +1284,219 @@ export async function copyLocalFileToCiMedia(
   };
 }
 
-export function resolveContentLocalVideoFile(mediaUrl: string): string | null {
+const ALLOWED_LOCAL_DISK_MEDIA_EXTS = new Set([
+  '.mp4',
+  '.mkv',
+  '.webm',
+  '.mov',
+  '.avi',
+  '.m4v',
+  '.mp3',
+  '.m4a',
+]);
+
+export function isAllowedLocalDiskVideoPath(rawPath: unknown): string | null {
+  const raw = String(rawPath ?? '').trim();
+  if (!raw || /[\r\n\0]/.test(raw)) return null;
+  const resolved = path.resolve(raw);
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALLOWED_LOCAL_DISK_MEDIA_EXTS.has(ext)) return null;
+  try {
+    const stat = fs.statSync(resolved);
+    return stat.isFile() && stat.size > 0 ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getCiLocalFsCapabilities() {
+  const home = os.homedir();
+  const candidates = [
+    { label: 'BiliBatch_Downloads', dir: path.join(home, 'Downloads', 'BiliBatch_Downloads') },
+    { label: 'Downloads', dir: path.join(home, 'Downloads') },
+    { label: 'Videos', dir: path.join(home, 'Videos') },
+    { label: 'Desktop', dir: path.join(home, 'Desktop') },
+    { label: 'Thư mục App', dir: process.cwd() },
+  ];
+  const quickDirs = candidates.filter((c) => {
+    try {
+      return fs.existsSync(c.dir) && fs.statSync(c.dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  const drives: Array<{ label: string; dir: string }> = [];
+  if (process.platform === 'win32') {
+    for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
+      const root = `${letter}:\\`;
+      try {
+        if (fs.existsSync(root)) drives.push({ label: `Ổ ${letter}:`, dir: root });
+      } catch {
+        // ignore unready drives
+      }
+    }
+  } else {
+    drives.push({ label: 'Root (/)', dir: '/' });
+  }
+  const defaultDir =
+    quickDirs[0]?.dir || drives[0]?.dir || home || process.cwd();
+  return {
+    available: true,
+    platform: process.platform,
+    defaultDir,
+    quickDirs,
+    drives,
+  };
+}
+
+export function browseCiLocalDirectory(rawDir?: string): {
+  currentDir: string;
+  parentDir: string | null;
+  directories: Array<{ name: string; fullPath: string }>;
+  files: Array<{
+    name: string;
+    fullPath: string;
+    sizeBytes: number;
+    modifiedAt: string;
+    ext: string;
+  }>;
+} {
+  const caps = getCiLocalFsCapabilities();
+  const requested = String(rawDir || '').trim() || caps.defaultDir;
+  const resolvedDir = path.resolve(requested);
+  if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+    throw new Error(`Không tìm thấy thư mục: ${resolvedDir}`);
+  }
+  const parentResolved = path.dirname(resolvedDir);
+  const parentDir = parentResolved && parentResolved !== resolvedDir ? parentResolved : null;
+
+  const entries = fs.readdirSync(resolvedDir, { withFileTypes: true });
+  const directories: Array<{ name: string; fullPath: string }> = [];
+  const files: Array<{
+    name: string;
+    fullPath: string;
+    sizeBytes: number;
+    modifiedAt: string;
+    ext: string;
+  }> = [];
+
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || entry.name === '$RECYCLE.BIN' || entry.name === 'System Volume Information') {
+      continue;
+    }
+    const fullPath = path.join(resolvedDir, entry.name);
+    try {
+      if (entry.isDirectory()) {
+        directories.push({ name: entry.name, fullPath });
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (ALLOWED_LOCAL_DISK_MEDIA_EXTS.has(ext)) {
+          const st = fs.statSync(fullPath);
+          if (st.size > 0) {
+            files.push({
+              name: entry.name,
+              fullPath,
+              sizeBytes: st.size,
+              modifiedAt: st.mtime.toISOString(),
+              ext,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable entry
+    }
+  }
+
+  directories.sort((a, b) => a.name.localeCompare(b.name));
+  files.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+
+  return {
+    currentDir: resolvedDir,
+    parentDir,
+    directories: directories.slice(0, 200),
+    files: files.slice(0, 400),
+  };
+}
+
+export async function linkLocalDiskVideosToContent(params: {
+  ownerId: string;
+  projectId?: string | null;
+  filePaths: string[];
+  sourceModule?: CiContentSourceModule;
+  targetPlatforms?: CiPlatformId[];
+}): Promise<{ items: CiContentItem[]; errors: string[] }> {
+  const pathsList = Array.isArray(params.filePaths) ? params.filePaths : [];
+  if (pathsList.length === 0) {
+    throw new Error('Vui lòng chọn ít nhất 1 tệp video trên máy tính.');
+  }
+  const project =
+    params.projectId && String(params.projectId).trim()
+      ? getCiProjectById(params.ownerId, String(params.projectId).trim())
+      : null;
+  const language = project?.primaryLanguage || 'Tiếng Việt';
+  const platforms = normalizePlatforms(
+    params.targetPlatforms,
+    project?.platforms?.length ? project.platforms : ['youtube', 'tiktok']
+  );
+  const sourceModule: CiContentSourceModule = VALID_SOURCE_MODULES.has(
+    params.sourceModule as CiContentSourceModule
+  )
+    ? (params.sourceModule as CiContentSourceModule)
+    : 'manual';
+
+  const createdItems: CiContentItem[] = [];
+  const errors: string[] = [];
+
+  for (let i = 0; i < pathsList.length; i++) {
+    const rawPath = pathsList[i];
+    const validPath = isAllowedLocalDiskVideoPath(rawPath);
+    if (!validPath) {
+      errors.push(`${path.basename(String(rawPath || '')) || rawPath}: Tệp không tồn tại hoặc không phải video hợp lệ.`);
+      continue;
+    }
+    try {
+      const baseName = path.basename(validPath);
+      const cleanTitle =
+        baseName
+          .replace(/\.[^/.]+$/, '')
+          .replace(/[_]+/g, ' ')
+          .trim() || baseName;
+      const meta = await probeCiVideoMetadata(validPath);
+      const created = createContentItemValidated({
+        ownerId: params.ownerId,
+        projectId: project ? project.id : null,
+        sourceModule,
+        title: cleanTitle,
+        aspectRatio: meta.aspectRatio,
+        durationSec: meta.durationSec,
+        language,
+        targetPlatforms: platforms,
+        mediaUrl: '/api/v1/channel-intelligence/media/pending',
+        localFileName: baseName,
+        localDiskPath: validPath,
+        workflowStatus: 'approved',
+      });
+      const streamUrl = `/api/v1/channel-intelligence/content/${encodeURIComponent(created.id)}/local-stream`;
+      const updated = updateCiContentItemRecord(params.ownerId, created.id, {
+        mediaUrl: streamUrl,
+      });
+      createdItems.push(updated || { ...created, mediaUrl: streamUrl });
+    } catch (err: any) {
+      errors.push(`${path.basename(validPath)}: ${err?.message || 'Lỗi liên kết tệp'}`);
+    }
+  }
+
+  return { items: createdItems, errors };
+}
+
+export function resolveContentLocalVideoFile(
+  mediaUrl: string,
+  localDiskPath?: string
+): string | null {
+  const direct = isAllowedLocalDiskVideoPath(localDiskPath);
+  if (direct) return direct;
+
   const raw = String(mediaUrl || '').trim();
   if (!raw) return null;
 
@@ -1995,7 +2210,7 @@ export async function reanalyzeContentItemFromVideoWithAi(params: {
   const language = String(
     params.targetLanguage || item.language || project?.primaryLanguage || 'Tiếng Việt'
   ).trim();
-  const localFilePath = resolveContentLocalVideoFile(item.mediaUrl);
+  const localFilePath = resolveContentLocalVideoFile(item.mediaUrl, item.localDiskPath);
 
   let durationSec = item.durationSec;
   let aspectRatio = item.aspectRatio;

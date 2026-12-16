@@ -1018,6 +1018,64 @@ export async function ingestDownloadJobToCiContent(payload: {
   return res.data!;
 }
 
+export interface CiLocalFsCapabilities {
+  available: boolean;
+  platform: string;
+  defaultDir: string;
+  quickDirs: Array<{ label: string; dir: string }>;
+  drives: Array<{ label: string; dir: string }>;
+}
+
+export interface CiLocalBrowseResult {
+  currentDir: string;
+  parentDir: string | null;
+  directories: Array<{ name: string; fullPath: string }>;
+  files: Array<{
+    name: string;
+    fullPath: string;
+    sizeBytes: number;
+    modifiedAt: string;
+    ext: string;
+  }>;
+}
+
+export async function fetchCiLocalFsCapabilities(): Promise<CiLocalFsCapabilities> {
+  const res = await ciApiFetch<CiLocalFsCapabilities>('/local-fs/capabilities');
+  return (
+    res.data || {
+      available: false,
+      platform: 'remote',
+      defaultDir: '',
+      quickDirs: [],
+      drives: [],
+    }
+  );
+}
+
+export async function browseCiLocalDirectoryApi(dir?: string): Promise<CiLocalBrowseResult> {
+  const qs = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+  return (await ciApiFetch<CiLocalBrowseResult>(`/local-fs/browse${qs}`)).data!;
+}
+
+export async function linkCiLocalDiskFilesApi(payload: {
+  projectId?: string | null;
+  filePaths: string[];
+  sourceModule?: CiContentSourceModule;
+  targetPlatforms?: CiPlatformId[];
+}): Promise<{ items: CiContentItem[]; errors: string[] }> {
+  const res = await ciApiFetch<{ items: CiContentItem[]; errors: string[] }>(
+    '/local-fs/link-files',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  for (const item of res.data?.items || []) {
+    void syncCiContentItemToFirestore(item).catch(() => {});
+  }
+  return res.data || { items: [], errors: [] };
+}
+
 export async function directPublishCiContentApi(
   contentId: string,
   payload: {
