@@ -102,6 +102,45 @@ function sanitizeFolderSlug(name: string): string {
     .slice(0, 60);
 }
 
+function normalizeChannelUrl(url?: string | null): string {
+  return (url || '').trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function resolveChannelSavedProjectId(
+  channel: CiReferenceChannel | null,
+  folderList: CiVideoFolder[],
+  validProjectIds?: Set<string>
+): string {
+  if (!channel) return '';
+  const chUrl = normalizeChannelUrl(channel.channelUrl);
+  const matchingFolders = folderList
+    .filter((f) => {
+      if (!f.projectId) return false;
+      if (validProjectIds && !validProjectIds.has(f.projectId)) return false;
+      if (f.sourceChannelId && f.sourceChannelId === channel.id) return true;
+      if (chUrl && f.sourceChannelUrl && normalizeChannelUrl(f.sourceChannelUrl) === chUrl) {
+        return true;
+      }
+      return false;
+    })
+    .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+
+  const latestFolder = matchingFolders[0];
+  const channelProj =
+    channel.projectId && (!validProjectIds || validProjectIds.has(channel.projectId))
+      ? channel.projectId
+      : '';
+
+  if (latestFolder?.projectId) {
+    if (channelProj && (channel.updatedAt || '') > (latestFolder.updatedAt || '')) {
+      return channelProj;
+    }
+    return latestFolder.projectId;
+  }
+
+  return channelProj;
+}
+
 function findMatchingQueueItem(
   queueItems: QueueVideoItem[],
   videoUrl: string,
@@ -186,14 +225,13 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     try {
       const [chList, projRes, folderList] = await Promise.all([
         fetchCiReferenceChannels(),
-        fetchCiProjects({ page: 1 }),
+        fetchCiProjects({ page: 1, pageSize: 100 }),
         fetchCiVideoFolders(),
       ]);
       setChannels(chList);
       setProjects(projRes.data || []);
       setFolders(folderList);
       setSelectedId((prev) => prev || chList[0]?.id || null);
-      setMemoryProjectId((prev) => prev || projRes.data?.[0]?.id || '');
       setActiveFolderId((prev) => prev || folderList[0]?.id || null);
     } catch (err: any) {
       setError(err?.message || 'Không thể tải danh sách kênh đã phân tích.');
@@ -220,15 +258,31 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     [channels, selectedId]
   );
 
+  const validProjectIds = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
+
+  const selectedChannelSavedProjectId = useMemo(
+    () => resolveChannelSavedProjectId(selectedChannel, folders, validProjectIds),
+    [selectedChannel, folders, validProjectIds]
+  );
+
   useEffect(() => {
     if (selectedChannel) {
       setSimViews(selectedChannel.revenueEstimate.eligibleMonetizedViews || 100000);
       setSimRpmBase(selectedChannel.revenueEstimate.rpmBaseUsd || 1.0);
       setSelectedVideoUrls([]);
       setLocalSubfolder(sanitizeFolderSlug(selectedChannel.channelName));
-      setBatchTargetProjectId(selectedChannel.projectId || '');
     }
   }, [selectedChannel?.id]);
+
+  useEffect(() => {
+    if (selectedChannel) {
+      setBatchTargetProjectId(selectedChannelSavedProjectId);
+      setMemoryProjectId(selectedChannelSavedProjectId);
+    } else {
+      setBatchTargetProjectId('');
+      setMemoryProjectId('');
+    }
+  }, [selectedChannel?.id, selectedChannelSavedProjectId]);
 
   const filteredChannelVideos = useMemo(() => {
     if (!selectedChannel) return [];
@@ -417,12 +471,29 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     }
     setNewFolderName(`${selectedChannel.channelName} - Nguồn ý tưởng`);
     setNewFolderDesc(`Danh sách video từ kênh ${selectedChannel.channelName} (${selectedChannel.platform.toUpperCase()})`);
-    setNewFolderProjectId(selectedChannel.projectId || '');
+    setNewFolderProjectId(selectedChannelSavedProjectId);
     setSaveFolderMode('new');
     if (folders.length > 0 && !targetFolderId) {
       setTargetFolderId(folders[0].id);
     }
     setShowSaveFolderModal(true);
+  };
+
+  const syncChannelProjectMeta = async (channelId: string, projectId: string | null) => {
+    try {
+      const res = await ciApiFetch<CiReferenceChannel>(
+        `/channels/${encodeURIComponent(channelId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ projectId }),
+        }
+      );
+      if (res.data) {
+        setChannels((prev) => prev.map((c) => (c.id === channelId ? res.data! : c)));
+      }
+    } catch {
+      // Keep UI responsive even if secondary channel-project sync fails
+    }
   };
 
   const handleConfirmSaveFolder = async (e: React.FormEvent) => {
@@ -437,6 +508,15 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       return;
     }
 
+    const existingTargetFolder =
+      saveFolderMode === 'existing'
+        ? folders.find((f) => f.id === targetFolderId) || null
+        : null;
+    const folderProjectIdToSave =
+      saveFolderMode === 'existing'
+        ? existingTargetFolder?.projectId || null
+        : newFolderProjectId || null;
+
     setSavingFolder(true);
     setError('');
     try {
@@ -444,7 +524,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
         folderId: saveFolderMode === 'existing' ? targetFolderId : null,
         name: saveFolderMode === 'new' ? newFolderName.trim() : undefined,
         description: newFolderDesc.trim() || undefined,
-        projectId: newFolderProjectId || null,
+        projectId: folderProjectIdToSave,
         sourceChannelId: selectedChannel.id,
         sourceChannelName: selectedChannel.channelName,
         sourceChannelUrl: selectedChannel.channelUrl,
@@ -453,6 +533,12 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       });
       setFolders((prev) => [saved, ...prev.filter((f) => f.id !== saved.id)]);
       setActiveFolderId(saved.id);
+      if (saveFolderMode === 'new' || saved.projectId) {
+        const syncedProjectId = saved.projectId || null;
+        setMemoryProjectId(syncedProjectId || '');
+        setBatchTargetProjectId(syncedProjectId || '');
+        void syncChannelProjectMeta(selectedChannel.id, syncedProjectId);
+      }
       setShowSaveFolderModal(false);
       setNotice(
         `Đã lưu ${videosToSave.length} video vào thư mục "${saved.name}" (tổng ${saved.videos.length} video).`
@@ -471,6 +557,23 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
         projectId: projectId || null,
       });
       setFolders((prev) => prev.map((f) => (f.id === folderId ? updated : f)));
+      const updatedUrl = normalizeChannelUrl(updated.sourceChannelUrl);
+      const matchingChannels = channels.filter(
+        (c) =>
+          (updated.sourceChannelId && c.id === updated.sourceChannelId) ||
+          (updatedUrl && normalizeChannelUrl(c.channelUrl) === updatedUrl)
+      );
+      for (const ch of matchingChannels) {
+        void syncChannelProjectMeta(ch.id, projectId || null);
+      }
+      if (
+        selectedChannel &&
+        ((updated.sourceChannelId && selectedChannel.id === updated.sourceChannelId) ||
+          (updatedUrl && normalizeChannelUrl(selectedChannel.channelUrl) === updatedUrl))
+      ) {
+        setMemoryProjectId(projectId);
+        setBatchTargetProjectId(projectId);
+      }
       setNotice(`Đã cập nhật dự án cho thư mục "${updated.name}".`);
     } catch (err: any) {
       setError(err?.message || 'Không thể cập nhật dự án cho thư mục.');
@@ -547,6 +650,26 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       onDataChanged();
     } catch (err: any) {
       setError(err?.message || 'Không thể xóa kênh.');
+    }
+  };
+
+  const handleChangeChannelProject = async (nextProjectId: string) => {
+    setMemoryProjectId(nextProjectId);
+    setBatchTargetProjectId(nextProjectId);
+    if (!selectedChannel) return;
+    try {
+      const res = await ciApiFetch<CiReferenceChannel>(
+        `/channels/${encodeURIComponent(selectedChannel.id)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ projectId: nextProjectId || null }),
+        }
+      );
+      if (res.data) {
+        setChannels((prev) => prev.map((c) => (c.id === selectedChannel.id ? res.data! : c)));
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Không thể cập nhật dự án cho kênh.');
     }
   };
 
@@ -880,9 +1003,11 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                       <div className="flex items-center gap-1.5">
                         <select
                           value={memoryProjectId}
-                          onChange={(e) => setMemoryProjectId(e.target.value)}
-                          className="px-2.5 py-1.5 rounded-xl text-xs bg-white/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-white max-w-[145px]"
+                          onChange={(e) => void handleChangeChannelProject(e.target.value)}
+                          title="Dự án của kênh (tự động đồng bộ theo Lưu thư mục)"
+                          className="px-2.5 py-1.5 rounded-xl text-xs bg-white/90 dark:bg-[#0c1021]/90 border border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-white max-w-[220px]"
                         >
+                          <option value="">Chưa gắn dự án</option>
                           {projects.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
@@ -891,9 +1016,14 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         </select>
                         <button
                           type="button"
-                          disabled={pushingMemory}
+                          disabled={pushingMemory || !memoryProjectId}
                           onClick={() => void handlePushMemory()}
-                          className="px-3 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer"
+                          title={
+                            !memoryProjectId
+                              ? 'Hãy chọn dự án trước khi Ghi Trí nhớ'
+                              : 'Ghi phân tích kênh vào Trí nhớ dự án'
+                          }
+                          className="px-3 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 disabled:opacity-45 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer"
                         >
                           <Brain className="w-3.5 h-3.5" />
                           <span>Ghi Trí nhớ</span>

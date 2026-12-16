@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.83",
+    "version": "1.0.84",
     "date": "16/12/2026",
-    "title": "feat(ci): integrate channel intelligence with download queue and projects",
+    "title": "feat(channel-intelligence): improve channel and project resolution logic",
     "changes": [
-      "feat(ci): integrate channel intelligence with download queue and projects"
+      "feat(channel-intelligence): improve channel and project resolution logic"
     ]
   },
   {
