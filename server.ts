@@ -12211,7 +12211,7 @@ async function startServer() {
     }
   });
 
-  // Video Copywriter: instant language detection + Gemini multi-platform title/description/hashtag generator
+  // Video Copywriter: instant language detection + AI Muse (muse-spark) multi-platform title/description/hashtag generator
   app.post('/api/studio/copywriter/detect-language', (req, res) => {
     try {
       const text = String(req.body?.text || '').trim();

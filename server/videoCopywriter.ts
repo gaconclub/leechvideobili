@@ -1,5 +1,4 @@
-import { ThinkingLevel, Type } from '@google/genai';
-import { executeWithGeminiKeyFailover } from './geminiPool';
+import { chatWithMuse2ApiSparkFailover } from './muse2api';
 import type {
   CopywriterLanguageCode,
   CopywriterPlatformId,
@@ -405,134 +404,182 @@ export async function generateVideoMetadataCopy(
     .filter(Boolean)
     .join('\n');
 
-  const responseSchema = {
-    type: Type.OBJECT,
-    properties: {
-      detectedLanguageCode: {
-        type: Type.STRING,
-        description: 'ISO 639-1 two-letter language code of the input text, e.g. vi, en, zh, id, fr, ja, ko, th, es.',
-      },
-      detectedLanguageNameVi: {
-        type: Type.STRING,
-        description: 'Display name of detected language in Vietnamese, e.g. Tiếng Trung, Tiếng Việt, Tiếng Anh.',
-      },
-      detectedLanguageNative: {
-        type: Type.STRING,
-        description: 'Native name of detected language, e.g. 中文, English, Français, Bahasa Indonesia, 日本語.',
-      },
-      resolvedOutputLanguageCode: {
-        type: Type.STRING,
-        description: 'ISO 639-1 code of the language used in generated copy.',
-      },
-      results: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            platform: {
-              type: Type.STRING,
-              description: 'Platform id: youtube, youtube_shorts, tiktok, or facebook.',
+  const jsonSchemaTemplate = JSON.stringify(
+    {
+      detectedLanguageCode: 'ISO 639-1 two-letter language code of the input text, e.g. vi, en, zh, id, fr, ja, ko, th, es',
+      detectedLanguageNameVi: 'Display name in Vietnamese, e.g. Tiếng Trung, Tiếng Việt, Tiếng Anh',
+      detectedLanguageNative: 'Native name, e.g. 中文, English, Français, Bahasa Indonesia, 日本語',
+      resolvedOutputLanguageCode: 'ISO 639-1 code of the output language',
+      results: [
+        {
+          platform: 'youtube | youtube_shorts | tiktok | facebook',
+          titles: [
+            {
+              text: 'Ready-to-use video title',
+              angle: 'Short 2-4 word Vietnamese label of hook angle',
             },
-            titles: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  text: { type: Type.STRING, description: 'Ready-to-use video title.' },
-                  angle: { type: Type.STRING, description: 'Short 2-4 word Vietnamese label of hook angle.' },
-                },
-                required: ['text', 'angle'],
-              },
-            },
-            hookLine: {
-              type: Type.STRING,
-              description: 'Strong opening 3-second hook sentence in the output language.',
-            },
-            description: {
-              type: Type.STRING,
-              description: 'Ready-to-paste video description formatted with clean line breaks.',
-            },
-            hashtags: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'Hashtags starting with #.',
-            },
-            seoKeywords: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'Search keywords/tags without #.',
-            },
-            postingTip: {
-              type: Type.STRING,
-              description: 'One concise practical posting tip in Vietnamese for this platform.',
-            },
-          },
-          required: ['platform', 'titles', 'hookLine', 'description', 'hashtags', 'seoKeywords', 'postingTip'],
+          ],
+          hookLine: 'Strong opening 3-second hook sentence in the output language',
+          description: 'Ready-to-paste video description formatted with \\n line breaks',
+          hashtags: ['#tag1', '#tag2'],
+          seoKeywords: ['keyword 1', 'keyword 2'],
+          postingTip: 'One concise practical posting tip in Vietnamese for this platform',
         },
-      },
+      ],
     },
-    required: [
-      'detectedLanguageCode',
-      'detectedLanguageNameVi',
-      'detectedLanguageNative',
-      'resolvedOutputLanguageCode',
-      'results',
-    ],
+    null,
+    2
+  );
+
+  const systemPrompt = [
+    'You are an elite multi-platform video growth strategist and viral copywriter.',
+    'STRICT OUTPUT FORMAT RULE:',
+    '- Return ONLY ONE raw, valid JSON object matching the exact schema below.',
+    '- Do NOT wrap in markdown explanations, do NOT add any intro/outro text before `{` or after `}`.',
+    '- Escape all line breaks inside JSON strings as `\\n` and escape double quotes inside strings as `\\"`.',
+    '',
+    'REQUIRED JSON SCHEMA:',
+    jsonSchemaTemplate,
+  ].join('\n');
+
+  const parseLooseJsonObject = (rawText: string): any => {
+    const cleaned = String(rawText || '')
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    const start = cleaned.indexOf('{');
+    if (start === -1) {
+      throw new Error('AI Muse không trả về khối JSON hợp lệ.');
+    }
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < cleaned.length; i += 1) {
+      const ch = cleaned[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+
+    const candidate = (
+      end !== -1 ? cleaned.slice(start, end + 1) : cleaned.slice(start, cleaned.lastIndexOf('}') + 1)
+    ).trim();
+    if (!candidate) {
+      throw new Error('Không tách được dữ liệu JSON từ phản hồi AI Muse.');
+    }
+
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      // Repair trailing commas and raw unescaped newlines inside quoted strings
+      let repaired = '';
+      let insideStr = false;
+      let esc = false;
+      for (let i = 0; i < candidate.length; i += 1) {
+        const ch = candidate[i];
+        if (insideStr) {
+          if (esc) {
+            repaired += ch;
+            esc = false;
+          } else if (ch === '\\') {
+            repaired += ch;
+            esc = true;
+          } else if (ch === '"') {
+            repaired += ch;
+            insideStr = false;
+          } else if (ch === '\n') {
+            repaired += '\\n';
+          } else if (ch === '\r') {
+            // drop raw CR inside JSON string
+          } else if (ch === '\t') {
+            repaired += '\\t';
+          } else {
+            repaired += ch;
+          }
+        } else {
+          if (ch === '"') insideStr = true;
+          repaired += ch;
+        }
+      }
+      const noTrailingComma = repaired.replace(/,\s*([}\]])/g, '$1');
+      return JSON.parse(noTrailingComma);
+    }
   };
 
-  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
   let lastError: any = null;
   let parsedData: any = null;
-  let modelUsed = '';
+  let modelUsed = 'AI Muse (muse-spark)';
   let keyLabel = '';
 
-  for (const modelName of modelsToTry) {
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
-      const exec = await executeWithGeminiKeyFailover(
-        async ({ ai }) => {
-          const response = await ai.models.generateContent({
-            model: modelName,
-            contents: prompt,
-            config: {
-              responseMimeType: 'application/json',
-              responseSchema,
-              ...(modelName === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-            },
-          });
-          const rawJson = (response.text || '').trim();
-          if (!rawJson) {
-            throw new Error(`Model ${modelName} trả về nội dung rỗng.`);
-          }
-          return JSON.parse(rawJson);
-        },
+      const userContent =
+        attempt === 1
+          ? `${prompt}\n\nIMPORTANT: Output ONLY the valid JSON object matching the required schema (no extra text).`
+          : `${prompt}\n\nCRITICAL RETRY: Your previous response was not valid JSON. Output ONLY a strictly valid JSON object starting with "{" and ending with "}" with "results" containing exact platform IDs: ${platforms.join(', ')}.`;
+
+      const museRes = await chatWithMuse2ApiSparkFailover(
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userContent },
+        ],
         {
-          label: `video-copywriter:${modelName}`,
-          distributeKeys: true,
-          transientRetries: 1,
+          timeoutSec: 120,
+          label: `video-copywriter:muse-spark#${attempt}`,
         }
       );
 
-      parsedData = exec.result;
-      modelUsed = modelName;
-      keyLabel = exec.account?.label || '';
+      const candidate = parseLooseJsonObject(museRes.text);
+      if (!candidate || !Array.isArray(candidate.results) || candidate.results.length === 0) {
+        throw new Error('AI Muse trả về thiếu danh sách nền tảng (results).');
+      }
+
+      parsedData = candidate;
+      modelUsed = 'AI Muse (muse-spark)';
+      keyLabel = museRes.accountLabel || 'AI Muse';
       break;
     } catch (err: any) {
       lastError = err;
       const msg = String(err?.message || err || '');
-      const isAuthMissing = msg.includes('Chưa phát hiện tài khoản Gemini API');
-      if (isAuthMissing) {
+      // Stop immediately if Muse2API service is offline, auth failed, or has no accounts
+      if (
+        msg.includes('Không kết nối được tới Muse2API') ||
+        msg.includes('từ chối xác thực') ||
+        msg.includes('chưa có tài khoản AI Muse') ||
+        msg.includes('Tất cả')
+      ) {
         throw err;
       }
-      console.warn(`[VideoCopywriter] Model ${modelName} failed, trying fallback if available:`, msg.slice(0, 220));
+      console.warn(`[VideoCopywriter] AI Muse attempt #${attempt} parse/format failed:`, msg.slice(0, 220));
     }
   }
 
   if (!parsedData) {
     throw new Error(
       lastError?.message ||
-        'Không thể tạo nội dung tiêu đề/mô tả từ Gemini API lúc này. Vui lòng kiểm tra API Key hoặc thử lại sau.'
+        'Không thể tạo nội dung tiêu đề/mô tả từ AI Muse lúc này. Vui lòng kiểm tra Muse2API trong Cài đặt hoặc thử lại.'
     );
   }
 
@@ -557,17 +604,30 @@ export async function generateVideoMetadataCopy(
   const rawResults: any[] = Array.isArray(parsedData.results) ? parsedData.results : [];
   const byPlatform = new Map<CopywriterPlatformId, VideoCopywriterPlatformResult>();
 
+  const normalizePlatformId = (raw: unknown): CopywriterPlatformId | null => {
+    const s = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[\s-]+/g, '_');
+    if (VALID_PLATFORMS.has(s as CopywriterPlatformId)) return s as CopywriterPlatformId;
+    if (s.includes('short')) return 'youtube_shorts';
+    if (s.includes('youtube') || s === 'yt') return 'youtube';
+    if (s.includes('tiktok') || s.includes('douyin')) return 'tiktok';
+    if (s.includes('facebook') || s === 'fb') return 'facebook';
+    return null;
+  };
+
   for (const item of rawResults) {
-    const platRaw = String(item?.platform || '').trim().toLowerCase() as CopywriterPlatformId;
-    if (!VALID_PLATFORMS.has(platRaw)) continue;
+    const platRaw = normalizePlatformId(item?.platform);
+    if (!platRaw) continue;
 
     const titles = (Array.isArray(item.titles) ? item.titles : [])
       .map((t: any) => {
-        const text = String(t?.text || '').trim();
+        const text = (typeof t === 'string' ? t : String(t?.text || t?.title || '')).trim();
         if (!text) return null;
         return {
           text,
-          angle: String(t?.angle || 'Gợi ý').trim(),
+          angle: (typeof t === 'object' && t ? String(t.angle || t.hook || 'Gợi ý') : 'Gợi ý').trim(),
           charCount: text.length,
         };
       })

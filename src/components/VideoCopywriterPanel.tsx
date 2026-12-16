@@ -468,9 +468,12 @@ export const VideoCopywriterPanel: React.FC<VideoCopywriterPanelProps> = ({
               <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/25">
                 Đa nền tảng · Đa ngôn ngữ
               </span>
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/25">
+                AI Muse (muse-spark)
+              </span>
             </div>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-              Tự động nhận diện ngôn ngữ gốc, tối ưu tiêu đề hút view, mô tả chuẩn thuật toán và bộ hashtag cho YouTube, TikTok, Facebook.
+              Tự động nhận diện ngôn ngữ gốc, tối ưu tiêu đề hút view, mô tả chuẩn thuật toán và bộ hashtag cho YouTube, TikTok, Facebook bằng AI Muse.
             </p>
           </div>
         </div>
@@ -493,10 +496,10 @@ export const VideoCopywriterPanel: React.FC<VideoCopywriterPanelProps> = ({
               type="button"
               onClick={onOpenSettings}
               className="px-3 py-2 rounded-xl text-xs font-medium bg-slate-100 dark:bg-[#0c1021]/85 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-400/20 hover:bg-slate-200/70 dark:hover:bg-white/10 transition flex items-center gap-1.5 cursor-pointer"
-              title="Cấu hình API Key Gemini"
+              title="Cấu hình AI Muse (Muse2API)"
             >
               <Settings className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Cấu hình AI</span>
+              <span className="hidden sm:inline">Cấu hình AI Muse</span>
             </button>
           )}
         </div>
@@ -934,15 +937,18 @@ export const VideoCopywriterPanel: React.FC<VideoCopywriterPanelProps> = ({
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <div className="flex-1 space-y-1.5">
                   <p>{errorMsg}</p>
-                  {onOpenSettings && errorMsg.includes('API') && (
-                    <button
-                      type="button"
-                      onClick={onOpenSettings}
-                      className="text-xs font-bold underline cursor-pointer"
-                    >
-                      Mở Cài đặt kết nối Gemini API →
-                    </button>
-                  )}
+                  {onOpenSettings &&
+                    (errorMsg.includes('Muse') ||
+                      errorMsg.includes('API') ||
+                      errorMsg.includes('Cài đặt')) && (
+                      <button
+                        type="button"
+                        onClick={onOpenSettings}
+                        className="text-xs font-bold underline cursor-pointer"
+                      >
+                        Mở Cài đặt AI Muse (Muse2API) →
+                      </button>
+                    )}
                 </div>
               </div>
             )}
@@ -1017,7 +1023,7 @@ export const VideoCopywriterPanel: React.FC<VideoCopywriterPanelProps> = ({
             <div className="glass-card rounded-2xl p-10 border border-violet-500/30 text-center space-y-3">
               <Loader2 className="w-8 h-8 animate-spin text-violet-500 mx-auto" />
               <div className="text-sm font-bold text-slate-900 dark:text-white">
-                Đang phân tích ngôn ngữ &amp; tối ưu nội dung cho {selectedPlatforms.length} nền tảng...
+                AI Muse đang phân tích ngôn ngữ &amp; tối ưu nội dung cho {selectedPlatforms.length} nền tảng...
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Đang tạo nhiều phương án tiêu đề, hook giữ chân, mô tả và bộ hashtag phù hợp từng nền tảng.
@@ -1040,6 +1046,12 @@ export const VideoCopywriterPanel: React.FC<VideoCopywriterPanelProps> = ({
                       <Globe className="w-3.5 h-3.5" />
                       Đầu ra: {response.resolvedOutputLanguage.name} ({response.resolvedOutputLanguage.nativeName})
                     </span>
+                    {response.modelUsed && (
+                      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border border-cyan-500/25 font-semibold">
+                        <Sparkles className="w-3 h-3" />
+                        {response.modelUsed}
+                      </span>
+                    )}
                   </div>
 
                   <button
