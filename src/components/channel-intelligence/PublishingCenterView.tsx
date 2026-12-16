@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
+  Check,
   CheckCircle2,
   Clock,
   ExternalLink,
   Film,
   Link2,
+  Loader2,
   Plus,
   RefreshCw,
   Send,
@@ -28,6 +30,7 @@ import type {
   CiSocialAccount,
 } from '../../types/channelIntelligence';
 import {
+  bulkDeleteCiPublishJobsApi,
   cancelCiPublishJobApi,
   confirmCiPublishJobApi,
   createCiPublishJobApi,
@@ -156,6 +159,67 @@ function getQueuePriority(status: CiPublishStatus): number {
   }
 }
 
+function getJobProgressDisplay(
+  job: CiPublishJob,
+  isExecutingLocally: boolean,
+  countdown: string
+): { percent: number; label: string; barClass: string; active: boolean } {
+  if (job.status === 'publishing' || isExecutingLocally) {
+    const up = job.uploadProgress;
+    const pct = up ? Math.max(4, Math.min(100, Math.round(up.percent))) : 8;
+    const stage = up?.stage || 'Đang tải video lên API nền tảng...';
+    return {
+      percent: pct,
+      label: stage,
+      barClass: 'bg-gradient-to-r from-violet-600 via-indigo-500 to-blue-500 animate-pulse',
+      active: true,
+    };
+  }
+  if (job.status === 'published') {
+    return {
+      percent: 100,
+      label: job.scheduledOnPlatform ? 'Đã đẩy lên lịch nền tảng' : 'Xuất bản hoàn tất',
+      barClass: 'bg-gradient-to-r from-emerald-500 to-teal-500',
+      active: false,
+    };
+  }
+  if (job.status === 'scheduled') {
+    return {
+      percent: 60,
+      label: countdown ? `Sẵn sàng · ${countdown}` : 'Đã xác nhận · Chờ đăng tải',
+      barClass: 'bg-gradient-to-r from-violet-500 to-indigo-500',
+      active: false,
+    };
+  }
+  if (job.status === 'failed') {
+    const stoppedPct = job.uploadProgress?.percent
+      ? Math.max(12, Math.min(98, Math.round(job.uploadProgress.percent)))
+      : 28;
+    return {
+      percent: stoppedPct,
+      label: job.uploadProgress?.percent
+        ? `Thất bại tại ${job.uploadProgress.percent}%`
+        : 'Thất bại — bấm thử lại hoặc xóa',
+      barClass: 'bg-rose-500',
+      active: false,
+    };
+  }
+  if (job.status === 'cancelled') {
+    return {
+      percent: 0,
+      label: 'Đã hủy',
+      barClass: 'bg-slate-400/50',
+      active: false,
+    };
+  }
+  return {
+    percent: 25,
+    label: 'Chờ xác nhận trước khi đăng',
+    barClass: 'bg-indigo-400/70 dark:bg-indigo-400/50',
+    active: false,
+  };
+}
+
 export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   isActive = true,
   onNavigateScreen,
@@ -215,6 +279,11 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   const [confirmChecked, setConfirmChecked] = useState(false);
   const [confirmNote, setConfirmNote] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedQueueIds, setSelectedQueueIds] = useState<Set<string>>(() => new Set());
+  const [confirmBulkDeleteMode, setConfirmBulkDeleteMode] = useState<
+    null | 'selected' | 'finished' | 'all'
+  >(null);
+  const [executingJobId, setExecutingJobId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [aiRewriteDirection, setAiRewriteDirection] = useState('');
 
@@ -280,18 +349,119 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     return () => window.removeEventListener('ci:publish-jobs-changed', onJobsChanged);
   }, [loadAll]);
 
-  const hasActiveQueuedOrRunningJobs = useMemo(
-    () => jobs.some((j) => j.status === 'scheduled' || j.status === 'publishing'),
+  const hasPublishingJobs = useMemo(
+    () => Boolean(executingJobId) || jobs.some((j) => j.status === 'publishing'),
+    [executingJobId, jobs]
+  );
+
+  const hasScheduledJobs = useMemo(
+    () => jobs.some((j) => j.status === 'scheduled'),
     [jobs]
   );
 
   useEffect(() => {
-    if (!hasActiveQueuedOrRunningJobs) return;
+    if (!hasPublishingJobs && !hasScheduledJobs) return;
+    const intervalMs = hasPublishingJobs ? 2_000 : 15_000;
     const timer = setInterval(() => {
       void loadAll({ silent: true });
-    }, 15_000);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [hasActiveQueuedOrRunningJobs, loadAll]);
+  }, [hasPublishingJobs, hasScheduledJobs, loadAll]);
+
+  // Keep selectedQueueIds synced with currently visible jobs
+  useEffect(() => {
+    setSelectedQueueIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(jobs.map((j) => j.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [jobs]);
+
+  const queueProgressSummary = useMemo(() => {
+    const total = jobs.length;
+    if (total === 0) {
+      return { total: 0, published: 0, publishing: 0, failed: 0, finishedCount: 0, overallPercent: 0 };
+    }
+    let published = 0;
+    let publishing = 0;
+    let failed = 0;
+    let finishedCount = 0;
+    let progressSum = 0;
+
+    for (const job of jobs) {
+      const isLocalExec = executingJobId === job.id;
+      if (job.status === 'published') {
+        published += 1;
+        finishedCount += 1;
+        progressSum += 100;
+      } else if (job.status === 'publishing' || isLocalExec) {
+        publishing += 1;
+        progressSum += Math.max(5, Math.min(99, job.uploadProgress?.percent ?? 10));
+      } else if (job.status === 'scheduled') {
+        progressSum += 55;
+      } else if (job.status === 'awaiting_confirmation' || job.status === 'draft') {
+        progressSum += 20;
+      } else if (job.status === 'failed') {
+        failed += 1;
+        finishedCount += 1;
+      } else if (job.status === 'cancelled') {
+        finishedCount += 1;
+      }
+    }
+
+    return {
+      total,
+      published,
+      publishing,
+      failed,
+      finishedCount,
+      overallPercent: Math.round(progressSum / total),
+    };
+  }, [jobs, executingJobId]);
+
+  const deletableJobsCount = useMemo(
+    () => jobs.filter((j) => j.status !== 'publishing' && executingJobId !== j.id).length,
+    [jobs, executingJobId]
+  );
+
+  const allDeletableSelected = useMemo(() => {
+    if (deletableJobsCount === 0) return false;
+    const deletable = jobs.filter((j) => j.status !== 'publishing' && executingJobId !== j.id);
+    return deletable.every((j) => selectedQueueIds.has(j.id));
+  }, [jobs, deletableJobsCount, executingJobId, selectedQueueIds]);
+
+  const toggleQueueSelect = useCallback((jobId: string) => {
+    setSelectedQueueIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobId)) {
+        next.delete(jobId);
+      } else {
+        next.add(jobId);
+      }
+      return next;
+    });
+    setConfirmBulkDeleteMode(null);
+  }, []);
+
+  const toggleSelectAllQueue = useCallback(() => {
+    const deletable = jobs.filter((j) => j.status !== 'publishing' && executingJobId !== j.id);
+    if (deletable.length === 0) return;
+    if (allDeletableSelected) {
+      setSelectedQueueIds(new Set());
+    } else {
+      setSelectedQueueIds(new Set(deletable.map((j) => j.id)));
+    }
+    setConfirmBulkDeleteMode(null);
+  }, [jobs, executingJobId, allDeletableSelected]);
 
   const selectedJob = useMemo(
     () => jobs.find((j) => j.id === selectedJobId) || null,
@@ -580,6 +750,7 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   const handleExecutePublish = async () => {
     if (!selectedJob) return;
     setBusyAction('execute');
+    setExecutingJobId(selectedJob.id);
     setErrorMsg('');
     setNoticeMsg('');
     try {
@@ -593,6 +764,7 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể thực thi đăng tải.');
     } finally {
+      setExecutingJobId(null);
       setBusyAction(null);
     }
   };
@@ -615,14 +787,57 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
   const handleDeleteJob = async (jobId: string) => {
     setBusyAction('delete');
     setErrorMsg('');
+    setNoticeMsg('');
     try {
       await deleteCiPublishJobApi(jobId);
       setConfirmDeleteId(null);
-      setNoticeMsg('Đã xóa lệnh đăng tải.');
+      setSelectedQueueIds((prev) => {
+        if (!prev.has(jobId)) return prev;
+        const next = new Set(prev);
+        next.delete(jobId);
+        return next;
+      });
+      setNoticeMsg('Đã xóa lệnh khỏi hàng đợi đăng tải.');
       await loadAll();
       onDataChanged?.();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Không thể xóa lệnh đăng.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleBulkDeleteQueue = async (mode: 'selected' | 'finished' | 'all') => {
+    setBusyAction('bulk_delete');
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const payload =
+        mode === 'selected'
+          ? { scope: 'selected' as const, ids: Array.from(selectedQueueIds) }
+          : { scope: mode };
+      const res = await bulkDeleteCiPublishJobsApi(payload);
+      setConfirmBulkDeleteMode(null);
+      if (res.deletedIds.length > 0) {
+        setSelectedQueueIds((prev) => {
+          const next = new Set(prev);
+          for (const id of res.deletedIds) next.delete(id);
+          return next;
+        });
+      }
+      const skippedNote =
+        res.skippedPublishingCount > 0
+          ? ` (giữ lại ${res.skippedPublishingCount} lệnh đang tải lên)`
+          : '';
+      if (res.deletedCount > 0) {
+        setNoticeMsg(`Đã xóa ${res.deletedCount} lệnh khỏi hàng đợi đăng tải${skippedNote}.`);
+      } else {
+        setNoticeMsg(`Không có lệnh nào phù hợp để xóa${skippedNote}.`);
+      }
+      await loadAll();
+      onDataChanged?.();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Không thể xóa hàng đợi đăng tải.');
     } finally {
       setBusyAction(null);
     }
@@ -1017,11 +1232,159 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left: Publish Queue */}
         <div className="lg:col-span-4 glass-card rounded-2xl border border-slate-200/80 dark:border-slate-400/15 overflow-hidden">
-          <div className="border-b border-slate-200/70 dark:border-slate-400/15 px-4 py-3">
-            <h3 className="text-xs font-bold text-slate-700 dark:text-slate-200">
-              Hàng đợi đăng tải ({jobs.length})
-            </h3>
+          <div className="border-b border-slate-200/70 dark:border-slate-400/15 px-4 py-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <h3 className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+                  Hàng đợi đăng tải ({jobs.length})
+                </h3>
+                {queueProgressSummary.publishing > 0 && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 dark:text-indigo-300 shrink-0">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Đang tải ({queueProgressSummary.publishing})
+                  </span>
+                )}
+              </div>
+
+              {jobs.length > 0 && deletableJobsCount > 0 && (
+                <button
+                  type="button"
+                  disabled={busyAction === 'bulk_delete'}
+                  onClick={() =>
+                    setConfirmBulkDeleteMode((prev) => (prev === 'all' ? null : 'all'))
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-1 text-[10px] font-bold text-rose-700 dark:text-rose-200 transition cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Xóa hàng đợi
+                </button>
+              )}
+            </div>
+
+            {/* Overall Queue Progress Bar */}
+            {jobs.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Tiến độ hàng đợi:{' '}
+                    <strong className="text-slate-800 dark:text-slate-100 tabular-nums">
+                      {queueProgressSummary.published}/{queueProgressSummary.total}
+                    </strong>{' '}
+                    đã xuất bản
+                    {queueProgressSummary.failed > 0 && (
+                      <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                        {' '}
+                        · {queueProgressSummary.failed} lỗi
+                      </span>
+                    )}
+                  </span>
+                  <span className="font-mono text-[11px] font-bold text-violet-700 dark:text-violet-300 tabular-nums">
+                    {queueProgressSummary.overallPercent}%
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      queueProgressSummary.published === queueProgressSummary.total &&
+                      queueProgressSummary.total > 0
+                        ? 'bg-gradient-to-r from-emerald-500 to-teal-500'
+                        : 'bg-gradient-to-r from-violet-600 via-indigo-500 to-blue-500'
+                    } ${queueProgressSummary.publishing > 0 ? 'animate-pulse' : ''}`}
+                    style={{ width: `${Math.max(4, queueProgressSummary.overallPercent)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Queue Selection & Quick Cleanup Controls */}
+            {jobs.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  disabled={deletableJobsCount === 0 || busyAction === 'bulk_delete'}
+                  onClick={toggleSelectAllQueue}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-violet-600 dark:hover:text-violet-300 transition cursor-pointer disabled:opacity-50"
+                >
+                  <span
+                    className={`w-4 h-4 rounded flex items-center justify-center border transition ${
+                      allDeletableSelected
+                        ? 'bg-gradient-to-br from-violet-600 to-blue-600 border-violet-500 text-white'
+                        : selectedQueueIds.size > 0
+                        ? 'bg-violet-500/20 border-violet-500 text-violet-600 dark:text-violet-300'
+                        : 'border-slate-300 dark:border-white/25 bg-white/70 dark:bg-white/[0.04]'
+                    }`}
+                  >
+                    {allDeletableSelected ? (
+                      <Check className="w-3 h-3" />
+                    ) : selectedQueueIds.size > 0 ? (
+                      <span className="w-2 h-0.5 rounded-full bg-current" />
+                    ) : null}
+                  </span>
+                  <span>
+                    {allDeletableSelected
+                      ? 'Bỏ chọn tất cả'
+                      : selectedQueueIds.size > 0
+                      ? `Đã chọn (${selectedQueueIds.size})`
+                      : 'Chọn tất cả'}
+                  </span>
+                </button>
+
+                <div className="flex items-center gap-1.5">
+                  {selectedQueueIds.size > 0 && (
+                    <button
+                      type="button"
+                      disabled={busyAction === 'bulk_delete'}
+                      onClick={() => setConfirmBulkDeleteMode('selected')}
+                      className="px-2 py-0.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-rose-700 dark:text-rose-200 text-[10px] font-bold transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      Xóa đã chọn ({selectedQueueIds.size})
+                    </button>
+                  )}
+                  {queueProgressSummary.finishedCount > 0 && selectedQueueIds.size === 0 && (
+                    <button
+                      type="button"
+                      disabled={busyAction === 'bulk_delete'}
+                      onClick={() => setConfirmBulkDeleteMode('finished')}
+                      className="px-2 py-0.5 rounded-md bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-400/30 text-indigo-700 dark:text-indigo-200 text-[10px] font-semibold transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      Dọn đã xong/lỗi ({queueProgressSummary.finishedCount})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Inline 2-step Bulk Delete Confirmation Bar */}
+            {confirmBulkDeleteMode && (
+              <div className="rounded-xl border border-rose-400/35 bg-rose-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-rose-800 dark:text-rose-200">
+                  {confirmBulkDeleteMode === 'selected'
+                    ? `Xóa ${selectedQueueIds.size} lệnh đang chọn?`
+                    : confirmBulkDeleteMode === 'finished'
+                    ? `Dọn ${queueProgressSummary.finishedCount} lệnh đã xuất bản / lỗi / hủy?`
+                    : `Xóa toàn bộ ${deletableJobsCount} lệnh trong hàng đợi?`}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busyAction === 'bulk_delete'}
+                    onClick={() => void handleBulkDeleteQueue(confirmBulkDeleteMode)}
+                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold transition cursor-pointer disabled:opacity-50"
+                  >
+                    {busyAction === 'bulk_delete' ? 'Đang xóa...' : 'Xác nhận xóa'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBulkDeleteMode(null)}
+                    className="px-2 py-1 rounded-lg bg-slate-200/70 dark:bg-white/10 text-slate-700 dark:text-slate-200 text-[10px] font-semibold cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
+
           {loading ? (
             <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
               Đang tải...
@@ -1041,61 +1404,173 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
               {jobs.map((job) => {
                 const st = JOB_STATUS_META[job.status] || JOB_STATUS_META.draft;
                 const active = job.id === selectedJobId;
+                const isChecked = selectedQueueIds.has(job.id);
+                const isLocalExec = executingJobId === job.id;
+                const isBusyUpload = job.status === 'publishing' || isLocalExec;
                 const linked = allContentsMap[job.contentItemId] || null;
                 const projLabel = job.projectId ? projectNameMap.get(job.projectId) : null;
                 const needsRewrite = isRawOrFallbackJobMetadata(job, linked);
                 const statusLabel =
-                  job.status === 'published' && job.scheduledOnPlatform
+                  isLocalExec
+                    ? 'Đang đăng tải'
+                    : job.status === 'published' && job.scheduledOnPlatform
                     ? 'Đã đẩy lịch nền tảng'
                     : st.label;
                 const countdown =
                   job.status === 'scheduled' && job.scheduledAt
                     ? formatScheduleCountdown(job.scheduledAt)
                     : '';
+                const prog = getJobProgressDisplay(job, isLocalExec, countdown);
+
                 return (
-                  <button
+                  <div
                     key={job.id}
-                    type="button"
-                    onClick={() => setSelectedJobId(job.id)}
-                    className={`w-full text-left px-4 py-3.5 transition-colors cursor-pointer ${
+                    className={`flex items-start gap-2.5 px-3.5 py-3 transition-colors ${
                       active
                         ? 'bg-indigo-500/10 dark:bg-indigo-500/15'
+                        : isChecked
+                        ? 'bg-violet-500/[0.06] dark:bg-violet-500/[0.11]'
                         : 'hover:bg-slate-50/70 dark:hover:bg-white/[0.03]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
-                        {PLATFORM_LABELS[job.platform]} · {job.socialAccountName}
-                        {projLabel ? ` · ${projLabel}` : ''}
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-1 text-[11px] font-semibold shrink-0 whitespace-nowrap ${st.textClass}`}
+                    <button
+                      type="button"
+                      disabled={isBusyUpload || busyAction === 'bulk_delete'}
+                      aria-label={isChecked ? `Bỏ chọn ${job.publishTitle}` : `Chọn ${job.publishTitle}`}
+                      aria-pressed={isChecked}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleQueueSelect(job.id);
+                      }}
+                      className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 transition cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                        isChecked
+                          ? 'bg-gradient-to-br from-violet-600 to-blue-600 border-violet-500 text-white'
+                          : 'border-slate-300 dark:border-white/25 bg-white/70 dark:bg-white/[0.04] hover:border-violet-400'
+                      }`}
+                    >
+                      {isChecked && <Check className="w-3 h-3" />}
+                    </button>
+
+                    <div className="flex-1 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedJobId(job.id)}
+                        className="w-full text-left cursor-pointer"
                       >
-                        <span className={`h-1.5 w-1.5 rounded-full ${st.dotClass}`} />
-                        {statusLabel}
-                      </span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-white">
-                      {job.publishTitle}
-                    </p>
-                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                      <span className="inline-flex items-center gap-1 tabular-nums">
-                        <Clock className="h-3 w-3" />
-                        {job.scheduledAt
-                          ? `${new Date(job.scheduledAt).toLocaleString('vi-VN')}${countdown ? ` · ${countdown}` : ''}`
-                          : 'Đăng thủ công'}
-                      </span>
-                      {needsRewrite ? (
-                        <span className="text-amber-600 dark:text-amber-400 font-semibold whitespace-nowrap">
-                          Cần AI viết lại
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate">
+                            {PLATFORM_LABELS[job.platform]} · {job.socialAccountName}
+                            {projLabel ? ` · ${projLabel}` : ''}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold shrink-0 whitespace-nowrap ${
+                              isLocalExec ? 'text-sky-600 dark:text-sky-400' : st.textClass
+                            }`}
+                          >
+                            {isBusyUpload ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <span className={`h-1.5 w-1.5 rounded-full ${st.dotClass}`} />
+                            )}
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-white">
+                          {job.publishTitle}
+                        </p>
+
+                        {/* Per-Job Progress Bar */}
+                        <div className="mt-2 space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <span
+                              className={`truncate ${
+                                prog.active
+                                  ? 'text-indigo-700 dark:text-indigo-300 font-semibold'
+                                  : job.status === 'failed'
+                                  ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {prog.label}
+                            </span>
+                            <span className="font-mono font-bold tabular-nums text-slate-600 dark:text-slate-300 shrink-0">
+                              {prog.percent}%
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all duration-500 ${prog.barClass}`}
+                              style={{ width: `${prog.percent}%` }}
+                            />
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span className="inline-flex items-center gap-1 tabular-nums truncate">
+                          <Clock className="h-3 w-3 shrink-0" />
+                          <span className="truncate">
+                            {job.scheduledAt
+                              ? `${new Date(job.scheduledAt).toLocaleString('vi-VN')}${countdown ? ` · ${countdown}` : ''}`
+                              : 'Đăng thủ công'}
+                          </span>
                         </span>
-                      ) : job.confirmedByUser ? (
-                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold whitespace-nowrap">
-                          {job.scheduleMode === 'platform_native' ? 'Lịch nền tảng' : 'Đã xác nhận'}
-                        </span>
-                      ) : null}
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {needsRewrite && job.status !== 'published' ? (
+                            <span className="text-[10px] text-violet-600 dark:text-violet-300 font-semibold whitespace-nowrap">
+                              Cần AI viết lại
+                            </span>
+                          ) : job.confirmedByUser && job.status !== 'published' ? (
+                            <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold whitespace-nowrap">
+                              {job.scheduleMode === 'platform_native' ? 'Lịch nền tảng' : 'Đã xác nhận'}
+                            </span>
+                          ) : null}
+
+                          {!isBusyUpload && (
+                            confirmDeleteId === job.id ? (
+                              <span className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={busyAction === 'delete'}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDeleteJob(job.id);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  Xóa?
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmDeleteId(null);
+                                  }}
+                                  className="px-1 py-0.5 rounded bg-slate-200 dark:bg-white/10 text-slate-600 dark:text-slate-300 text-[10px] cursor-pointer"
+                                >
+                                  Hủy
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                title="Xóa lệnh khỏi hàng đợi"
+                                aria-label={`Xóa lệnh ${job.publishTitle}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteId(job.id);
+                                }}
+                                className="p-1 rounded-md text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -1141,15 +1616,88 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                         JOB_STATUS_META[selectedJob.status].textClass
                       }`}
                     >
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          JOB_STATUS_META[selectedJob.status].dotClass
-                        }`}
-                      />
+                      {selectedJob.status === 'publishing' || executingJobId === selectedJob.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                      ) : (
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            JOB_STATUS_META[selectedJob.status].dotClass
+                          }`}
+                        />
+                      )}
                       {JOB_STATUS_META[selectedJob.status].label}
                     </span>
+
+                    {selectedJob.status !== 'publishing' && executingJobId !== selectedJob.id && (
+                      confirmDeleteId === selectedJob.id ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={busyAction === 'delete'}
+                            onClick={() => void handleDeleteJob(selectedJob.id)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-bold text-white transition cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Xác nhận xóa
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded-lg bg-slate-200/70 dark:bg-white/10 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(selectedJob.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-200 transition cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Xóa khỏi hàng đợi
+                        </button>
+                      )
+                    )}
                   </div>
                 </div>
+
+                {(selectedJob.status === 'publishing' || executingJobId === selectedJob.id) && (
+                  <div className="rounded-xl border border-indigo-400/35 bg-gradient-to-r from-violet-500/10 via-indigo-500/10 to-blue-500/10 px-4 py-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-bold text-indigo-800 dark:text-indigo-200">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-500" />
+                        {selectedJob.uploadProgress?.stage ||
+                          `Đang tải video lên ${PLATFORM_LABELS[selectedJob.platform]}...`}
+                      </span>
+                      <span className="font-mono font-extrabold tabular-nums text-violet-700 dark:text-violet-300">
+                        {Math.max(4, Math.min(100, selectedJob.uploadProgress?.percent ?? 8))}%
+                      </span>
+                    </div>
+                    <div className="h-2.5 w-full rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-violet-600 via-indigo-500 to-blue-500 transition-all duration-500 animate-pulse"
+                        style={{
+                          width: `${Math.max(
+                            6,
+                            Math.min(100, selectedJob.uploadProgress?.percent ?? 8)
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    {selectedJob.uploadProgress && selectedJob.uploadProgress.totalBytes > 0 && (
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                        Đã tải lên:{' '}
+                        <strong>
+                          {(selectedJob.uploadProgress.uploadedBytes / (1024 * 1024)).toFixed(1)} MB
+                        </strong>{' '}
+                        /{' '}
+                        {(selectedJob.uploadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB
+                        {' · '}Tự động cập nhật mỗi 2 giây
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {selectedJob.status === 'published' && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200">

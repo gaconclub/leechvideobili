@@ -79,6 +79,7 @@ import {
 import {
   addCiMemory,
   approveCiStrategy,
+  bulkDeleteCiPublishJobs,
   createCiProject,
   createCiProjectTask,
   createOrAppendCiVideoFolder,
@@ -1675,6 +1676,33 @@ export function createChannelIntelligenceRouter(
       const msg = String(err?.message || 'Không thể hủy lệnh đăng tải.');
       const status = msg.includes('Không tìm thấy') ? 404 : 400;
       return sendErr(res, status, 'PUBLISH_CANCEL_ERROR', msg);
+    }
+  });
+
+  router.post('/publishing/jobs/bulk-delete', (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const scope =
+        body.scope === 'all' || body.scope === 'finished' || body.scope === 'selected'
+          ? body.scope
+          : undefined;
+      const ids = Array.isArray(body.ids)
+        ? body.ids.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+        : undefined;
+      const result = bulkDeleteCiPublishJobs(ownerId, { ids, scope });
+      return sendOk(res, {
+        deletedCount: result.deletedIds.length,
+        deletedIds: result.deletedIds,
+        skippedPublishingCount: result.skippedPublishingCount,
+      });
+    } catch (err: any) {
+      return sendErr(
+        res,
+        400,
+        'PUBLISH_BULK_DELETE_ERROR',
+        err?.message || 'Không thể xóa hàng đợi đăng tải.'
+      );
     }
   });
 

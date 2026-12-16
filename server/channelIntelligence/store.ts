@@ -1798,12 +1798,46 @@ export function deleteCiPublishJob(ownerId: string, jobId: string): boolean {
   const store = loadStore();
   const existing = store.publishJobs.find((j) => j.id === jobId && j.ownerId === ownerId);
   if (!existing) return false;
-  if (existing.status === 'published') {
-    throw new Error('Không thể xóa lệnh đăng đã xuất bản thành công để bảo toàn nhật ký kiểm toán.');
+  if (existing.status === 'publishing') {
+    throw new Error('Lệnh đăng này đang trong quá trình tải video lên. Vui lòng đợi hoàn tất trước khi xóa.');
   }
   store.publishJobs = store.publishJobs.filter((j) => !(j.id === jobId && j.ownerId === ownerId));
   saveStore(store);
   return true;
+}
+
+export function bulkDeleteCiPublishJobs(
+  ownerId: string,
+  options: { ids?: string[]; scope?: 'selected' | 'all' | 'finished' }
+): { deletedIds: string[]; skippedPublishingCount: number } {
+  const store = loadStore();
+  const idSet = Array.isArray(options.ids) ? new Set(options.ids.filter(Boolean)) : null;
+  const scope = options.scope || (idSet && idSet.size > 0 ? 'selected' : 'finished');
+
+  const deletedIds: string[] = [];
+  let skippedPublishingCount = 0;
+
+  store.publishJobs = store.publishJobs.filter((job) => {
+    if (job.ownerId !== ownerId) return true;
+    const matches =
+      scope === 'all'
+        ? true
+        : scope === 'finished'
+        ? job.status === 'published' || job.status === 'failed' || job.status === 'cancelled'
+        : Boolean(idSet?.has(job.id));
+    if (!matches) return true;
+    if (job.status === 'publishing') {
+      skippedPublishingCount += 1;
+      return true;
+    }
+    deletedIds.push(job.id);
+    return false;
+  });
+
+  if (deletedIds.length > 0) {
+    saveStore(store);
+  }
+  return { deletedIds, skippedPublishingCount };
 }
 
 export function listAllDueScheduledPublishJobs(

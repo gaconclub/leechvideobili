@@ -688,6 +688,14 @@ export interface CiPublishAiScheduleAdvice {
   modelUsed?: string;
 }
 
+export interface CiPublishUploadProgress {
+  percent: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  stage: string;
+  updatedAt: string;
+}
+
 export interface CiPublishJob {
   id: string;
   ownerId: string;
@@ -717,6 +725,7 @@ export interface CiPublishJob {
   publishedAt: string | null;
   lastError: string;
   retryCount: number;
+  uploadProgress?: CiPublishUploadProgress | null;
   publishLogs: CiPublishLogEntry[];
   createdAt: string;
   updatedAt: string;

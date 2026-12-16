@@ -1370,6 +1370,21 @@ export async function deleteCiPublishJobApi(jobId: string): Promise<void> {
   await ciApiFetch(`/publishing/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
 }
 
+export async function bulkDeleteCiPublishJobsApi(payload: {
+  ids?: string[];
+  scope?: 'selected' | 'all' | 'finished';
+}): Promise<{ deletedCount: number; deletedIds: string[]; skippedPublishingCount: number }> {
+  const res = await ciApiFetch<{
+    deletedCount: number;
+    deletedIds: string[];
+    skippedPublishingCount: number;
+  }>('/publishing/jobs/bulk-delete', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return res.data || { deletedCount: 0, deletedIds: [], skippedPublishingCount: 0 };
+}
+
 export async function runCiSchedulerTickApi(): Promise<{
   checkedCount: number;
   triggeredTasks: string[];

@@ -1570,6 +1570,13 @@ export async function executePublishJobNow(
     preflightPassed: preflight.passed,
     preflightChecks: preflight.checks,
     retryCount: existing.status === 'failed' ? existing.retryCount + 1 : existing.retryCount,
+    uploadProgress: {
+      percent: 2,
+      uploadedBytes: 0,
+      totalBytes: 0,
+      stage: `Đang kết nối API ${existing.platform.toUpperCase()}...`,
+      updatedAt: startIso,
+    },
     publishLogs: [
       makePublishLog(
         'info',
@@ -1611,6 +1618,18 @@ export async function executePublishJobNow(
       );
     }
 
+    const localFileSize =
+      localFilePath && fs.existsSync(localFilePath) ? fs.statSync(localFilePath).size : 0;
+    publishingState.uploadProgress = {
+      percent: 5,
+      uploadedBytes: 0,
+      totalBytes: localFileSize,
+      stage: `Đang khởi tạo phiên tải lên ${existing.platform.toUpperCase()}...`,
+      updatedAt: new Date().toISOString(),
+    };
+    publishingState.updatedAt = publishingState.uploadProgress.updatedAt;
+    saveCiPublishJob(publishingState);
+
     let result: {
       externalPostId: string;
       externalPostUrl: string;
@@ -1622,7 +1641,6 @@ export async function executePublishJobNow(
           'YouTube Data API v3 yêu cầu tệp video MP4 cục bộ đã render từ Studio/Video Phái Sinh để tải lên.'
         );
       }
-      let lastHeartbeatAt = Date.now();
       let lastLoggedQuarter = 0;
       result = await uploadToYouTubeReal({
         accessToken: token.accessToken,
@@ -1630,29 +1648,47 @@ export async function executePublishJobNow(
         job: publishingState,
         onProgress: (uploadedBytes, totalBytes) => {
           const nowMs = Date.now();
-          const pct = totalBytes > 0 ? Math.min(100, Math.round((uploadedBytes / totalBytes) * 100)) : 0;
+          const nowIso = new Date(nowMs).toISOString();
+          const rawPct =
+            totalBytes > 0 ? Math.min(99, Math.max(5, Math.round((uploadedBytes / totalBytes) * 100))) : 10;
+          const pct = uploadedBytes >= totalBytes && totalBytes > 0 ? 100 : rawPct;
+          const upMb = (uploadedBytes / (1024 * 1024)).toFixed(1);
+          const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
+          publishingState.uploadProgress = {
+            percent: pct,
+            uploadedBytes,
+            totalBytes,
+            stage:
+              pct >= 100
+                ? 'Đang hoàn tất xác nhận video trên YouTube...'
+                : `Đang tải lên YouTube (${upMb}/${totMb} MB)`,
+            updatedAt: nowIso,
+          };
+          publishingState.updatedAt = nowIso;
           const quarter = Math.floor(pct / 25);
-          if (nowMs - lastHeartbeatAt >= 15_000 || (quarter > lastLoggedQuarter && pct < 100)) {
-            lastHeartbeatAt = nowMs;
-            publishingState.updatedAt = new Date(nowMs).toISOString();
-            if (quarter > lastLoggedQuarter && pct < 100) {
-              lastLoggedQuarter = quarter;
-              const upMb = (uploadedBytes / (1024 * 1024)).toFixed(1);
-              const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
-              publishingState.publishLogs = [
-                makePublishLog(
-                  'info',
-                  'UPLOAD_PROGRESS',
-                  `Đang tải video lên YouTube: ${pct}% (${upMb}/${totMb} MB)...`
-                ),
-                ...publishingState.publishLogs,
-              ].slice(0, 40);
-            }
-            saveCiPublishJob(publishingState);
+          if (quarter > lastLoggedQuarter && pct < 100) {
+            lastLoggedQuarter = quarter;
+            publishingState.publishLogs = [
+              makePublishLog(
+                'info',
+                'UPLOAD_PROGRESS',
+                `Đang tải video lên YouTube: ${pct}% (${upMb}/${totMb} MB)...`
+              ),
+              ...publishingState.publishLogs,
+            ].slice(0, 40);
           }
+          saveCiPublishJob(publishingState);
         },
       });
     } else if (existing.platform === 'tiktok') {
+      publishingState.uploadProgress = {
+        percent: 25,
+        uploadedBytes: 0,
+        totalBytes: localFileSize,
+        stage: 'Đang đẩy video lên máy chủ TikTok...',
+        updatedAt: new Date().toISOString(),
+      };
+      saveCiPublishJob(publishingState);
       result = await uploadToTikTokReal({
         accessToken: token.accessToken,
         localFilePath,
@@ -1665,6 +1701,14 @@ export async function executePublishJobNow(
           'Facebook Graph API yêu cầu kết nối một Facebook Page (pages_manage_posts) có Page Access Token hợp lệ.'
         );
       }
+      publishingState.uploadProgress = {
+        percent: 25,
+        uploadedBytes: 0,
+        totalBytes: localFileSize,
+        stage: 'Đang đẩy video lên Facebook Graph API...',
+        updatedAt: new Date().toISOString(),
+      };
+      saveCiPublishJob(publishingState);
       result = await uploadToFacebookReal({
         pageId: token.pageId,
         pageAccessToken: token.pageAccessToken,
@@ -1684,6 +1728,13 @@ export async function executePublishJobNow(
       externalPostUrl: result.externalPostUrl,
       publishedAt: doneIso,
       lastError: '',
+      uploadProgress: {
+        percent: 100,
+        uploadedBytes: localFileSize,
+        totalBytes: localFileSize,
+        stage: isNativeScheduled ? 'Đã đẩy lên lịch nền tảng' : 'Hoàn tất xuất bản',
+        updatedAt: doneIso,
+      },
       publishLogs: [
         makePublishLog(
           'success',
@@ -1716,10 +1767,18 @@ export async function executePublishJobNow(
   } catch (err: any) {
     const errMsg = String(err?.message || 'Lỗi không xác định khi gọi API đăng tải nền tảng.');
     const failIso = new Date().toISOString();
+    const prevProg = publishingState.uploadProgress;
     const failedJob: CiPublishJob = {
       ...publishingState,
       status: 'failed',
       lastError: errMsg.slice(0, 1000),
+      uploadProgress: prevProg
+        ? {
+            ...prevProg,
+            stage: 'Đăng tải thất bại',
+            updatedAt: failIso,
+          }
+        : null,
       publishLogs: [
         makePublishLog('error', 'PUBLISH_FAILED', errMsg.slice(0, 500)),
         ...publishingState.publishLogs,
