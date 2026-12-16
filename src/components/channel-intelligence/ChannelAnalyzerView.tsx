@@ -19,7 +19,9 @@ import {
   RefreshCw,
   Search,
   SearchCheck,
+  Send,
   Sliders,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -60,6 +62,7 @@ interface ChannelAnalyzerViewProps {
   initialChannelId?: string | null;
   onClearInitialChannel?: () => void;
   onOpenStudioWithIdea: (ideaPrompt: string, projectName: string) => void;
+  onOpenContentLibrary?: (projectId?: string | null, contentId?: string | null) => void;
   onDataChanged: () => void;
   batchDownloadBridge?: CiBatchDownloadBridge;
 }
@@ -118,6 +121,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   initialChannelId,
   onClearInitialChannel,
   onOpenStudioWithIdea,
+  onOpenContentLibrary,
   onDataChanged,
   batchDownloadBridge,
 }) => {
@@ -939,6 +943,36 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {(() => {
+                            const ingestedList = (selectedChannel.sampledVideos || [])
+                              .map((v) =>
+                                batchDownloadBridge
+                                  ? findMatchingQueueItem(
+                                      batchDownloadBridge.queueItems,
+                                      v.url,
+                                      v.id
+                                    )
+                                  : undefined
+                              )
+                              .filter((q): q is QueueVideoItem => Boolean(q?.ciContentId));
+                            if (ingestedList.length === 0 || !onOpenContentLibrary) return null;
+                            const latest = ingestedList[ingestedList.length - 1];
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenContentLibrary(
+                                    latest.ciMeta?.projectId || null,
+                                    latest.ciContentId
+                                  )
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>Mở CI-07 ({ingestedList.length} video sẵn sàng đăng)</span>
+                              </button>
+                            );
+                          })()}
                           <select
                             value={scanLimit}
                             onChange={(e) => setScanLimit(Number(e.target.value))}
@@ -1603,7 +1637,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                         >
                                           {v.title}
                                         </a>
-                                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 mt-0.5">
+                                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5 mt-0.5">
                                           {v.publishedAt && <span>{v.publishedAt.slice(0, 10)}</span>}
                                           {qItem && (
                                             <>
@@ -1625,6 +1659,24 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                                   ? `Tạm dừng ${Math.round(qItem.progress || 0)}%`
                                                   : `Đang tải ${Math.round(qItem.progress || 0)}%`}
                                               </span>
+                                              {qItem.ciIngestStatus === 'analyzing' && (
+                                                <span className="inline-flex items-center gap-1 text-cyan-600 dark:text-cyan-300 font-semibold">
+                                                  · <Loader2 className="w-3 h-3 animate-spin" /> Đang phân tích vào CI-07...
+                                                </span>
+                                              )}
+                                              {qItem.ciIngestStatus === 'done' && qItem.ciContentId && (
+                                                <span className="inline-flex items-center gap-1 text-violet-600 dark:text-violet-300 font-semibold">
+                                                  · <Sparkles className="w-3 h-3" /> Đã vào CI-07
+                                                </span>
+                                              )}
+                                              {qItem.ciIngestStatus === 'error' && qItem.ciIngestError && (
+                                                <span
+                                                  className="text-rose-600 dark:text-rose-300 truncate max-w-[180px]"
+                                                  title={qItem.ciIngestError}
+                                                >
+                                                  · CI-07: {qItem.ciIngestError}
+                                                </span>
+                                              )}
                                             </>
                                           )}
                                         </div>
@@ -1674,12 +1726,29 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                             <Play className="w-3.5 h-3.5" />
                                           </button>
                                         ) : qItem?.status === 'completed' ? (
-                                          <span
-                                            className="p-1.5 text-emerald-600 dark:text-emerald-400"
-                                            title="Đã tải xong"
-                                          >
-                                            <CheckCircle2 className="w-3.5 h-3.5" />
-                                          </span>
+                                          qItem.ciContentId && onOpenContentLibrary ? (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                onOpenContentLibrary(
+                                                  qItem.ciMeta?.projectId || null,
+                                                  qItem.ciContentId
+                                                )
+                                              }
+                                              className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition"
+                                              title="Mở trong CI-07 · Nội dung & Sản xuất để sửa tiêu đề/hashtag và đăng ngay"
+                                            >
+                                              <Send className="w-3 h-3" />
+                                              <span>Đăng (CI-07)</span>
+                                            </button>
+                                          ) : (
+                                            <span
+                                              className="p-1.5 text-emerald-600 dark:text-emerald-400"
+                                              title="Đã tải xong"
+                                            >
+                                              <CheckCircle2 className="w-3.5 h-3.5" />
+                                            </span>
+                                          )
                                         ) : (
                                           <button
                                             type="button"

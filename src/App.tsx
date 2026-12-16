@@ -52,7 +52,12 @@ import {
 import { APP_VERSION } from './version';
 import { onFirebaseUserChanged } from './lib/firebaseFirestore';
 import { hydrateServerGeminiPoolFromCloud } from './lib/geminiAccountCloudSync';
-import { ingestDownloadJobToCiContent } from './lib/channelIntelligenceDb';
+import {
+  fetchCiProjects,
+  hydrateCiProjectsFromFirestore,
+  ingestDownloadJobToCiContent,
+} from './lib/channelIntelligenceDb';
+import type { CiProject, CiScreenId } from './types/channelIntelligence';
 
 async function parseJsonSafe<T = any>(res: Response): Promise<T> {
   const text = await res.text();
@@ -128,6 +133,16 @@ export default function App() {
     query: string;
     nonce: number;
   }>({ videos: [], query: '', nonce: 0 });
+  const [ciProjects, setCiProjects] = useState<CiProject[]>([]);
+  const [batchCiProjectId, setBatchCiProjectId] = useState<string>('');
+  const batchCiProjectIdRef = useRef<string>('');
+  batchCiProjectIdRef.current = batchCiProjectId;
+  const [ciExternalNavRequest, setCiExternalNavRequest] = useState<{
+    screen: CiScreenId;
+    projectId?: string | null;
+    contentId?: string | null;
+    nonce: number;
+  } | null>(null);
 
   const [videoTransform, setVideoTransform] = useState<VideoTransformConfig>(() => {
     try {
@@ -422,15 +437,32 @@ export default function App() {
     fetchCapabilities();
   }, [fetchCapabilities]);
 
+  const loadCiProjectsList = useCallback(async () => {
+    try {
+      const res = await fetchCiProjects();
+      setCiProjects(res.data || []);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCiProjectsList();
+  }, [loadCiProjectsList]);
+
   const hydratedCloudUidRef = useRef<string | null>(null);
   useEffect(() => {
     const unsub = onFirebaseUserChanged((user) => {
       if (!user || !user.emailVerified) {
         hydratedCloudUidRef.current = null;
+        void loadCiProjectsList();
         return;
       }
       if (hydratedCloudUidRef.current === user.uid) return;
       hydratedCloudUidRef.current = user.uid;
+      void hydrateCiProjectsFromFirestore()
+        .then(() => loadCiProjectsList())
+        .catch(() => loadCiProjectsList());
       void hydrateServerGeminiPoolFromCloud(user)
         .then((res) => {
           if (res.syncedCount > 0) {
@@ -443,7 +475,7 @@ export default function App() {
         });
     });
     return () => unsub();
-  }, [fetchCapabilities]);
+  }, [fetchCapabilities, loadCiProjectsList]);
 
   const checkSystemUpdate = useCallback(async () => {
     setIsCheckingUpdate(true);
@@ -935,21 +967,39 @@ export default function App() {
             const targetName =
               jobData.fileName || item.fileName || `${fallbackBase}.${item.selectedFormat}`;
 
+            const isVideoAsset = item.selectedFormat !== 'mp3' && item.selectedFormat !== 'm4a';
+            const resolvedCiMeta = item.ciMeta || {
+              projectId: batchCiProjectIdRef.current || null,
+              targetLanguage: batchLocalizationRef.current.enabled
+                ? BATCH_DUB_LANGUAGES.find(
+                    (l) => l.code === batchLocalizationRef.current.targetLanguage
+                  )?.label.split(' (')[0] || 'Tiếng Việt'
+                : 'Tiếng Việt',
+              subfolder: subfolderRef.current,
+            };
+
             let ingestPromise: Promise<void> = Promise.resolve();
-            if (item.ciMeta) {
+            if (isVideoAsset) {
               setItems((prev) =>
                 prev.map((it) =>
-                  it.id === item.id ? { ...it, ciIngestStatus: 'analyzing', ciIngestError: undefined } : it
+                  it.id === item.id
+                    ? {
+                        ...it,
+                        ciMeta: it.ciMeta || resolvedCiMeta,
+                        ciIngestStatus: 'analyzing',
+                        ciIngestError: undefined,
+                      }
+                    : it
                 )
               );
               ingestPromise = ingestDownloadJobToCiContent({
                 jobId,
                 fileName: targetName,
-                projectId: item.ciMeta.projectId || null,
+                projectId: resolvedCiMeta.projectId || null,
                 sourceUrl: item.sourceUrl,
                 rawTitle: item.partTitle ? `${item.title} - ${item.partTitle}` : item.title,
-                channelName: item.ciMeta.channelName,
-                targetLanguage: item.ciMeta.targetLanguage || 'Tiếng Việt',
+                channelName: resolvedCiMeta.channelName || item.author,
+                targetLanguage: resolvedCiMeta.targetLanguage || 'Tiếng Việt',
               })
                 .then((createdItem) => {
                   setItems((prev) =>
@@ -957,6 +1007,7 @@ export default function App() {
                       it.id === item.id
                         ? {
                             ...it,
+                            ciMeta: it.ciMeta || resolvedCiMeta,
                             ciIngestStatus: 'done',
                             ciContentId: createdItem.id,
                             ciIngestError: undefined,
@@ -974,6 +1025,7 @@ export default function App() {
                       it.id === item.id
                         ? {
                             ...it,
+                            ciMeta: it.ciMeta || resolvedCiMeta,
                             ciIngestStatus: 'error',
                             ciIngestError: ingestErr?.message || 'Không thể đưa vào CI-07',
                           }
@@ -1036,8 +1088,8 @@ export default function App() {
                   );
                 }
               } else {
-                await triggerBrowserFileDownload(item.id, jobId, targetName, Boolean(item.ciMeta));
-                if (item.ciMeta) {
+                await triggerBrowserFileDownload(item.id, jobId, targetName, isVideoAsset);
+                if (isVideoAsset) {
                   await ingestPromise;
                   notifyServerJobSaved(jobId);
                 }
@@ -1143,6 +1195,12 @@ export default function App() {
             continue;
           }
 
+          const activeLangLabel = batchLocalizationRef.current.enabled
+            ? BATCH_DUB_LANGUAGES.find(
+                (l) => l.code === batchLocalizationRef.current.targetLanguage
+              )?.label.split(' (')[0] || 'Tiếng Việt'
+            : 'Tiếng Việt';
+
           const newItems: QueueVideoItem[] = (data.items || []).map((raw: any) => ({
             ...raw,
             selectedQn: globalQn,
@@ -1151,6 +1209,12 @@ export default function App() {
             selected: true,
             status: 'idle',
             progress: 0,
+            ciMeta: {
+              projectId: batchCiProjectIdRef.current || null,
+              channelName: raw.author || undefined,
+              targetLanguage: activeLangLabel,
+              subfolder: subfolderRef.current,
+            },
           }));
           collectedItems.push(...newItems);
 
@@ -1646,6 +1710,12 @@ export default function App() {
           const cleanBvid =
             v.platform === 'bilibili' ? v.id.replace(/^bili_/, '') : v.id;
 
+          const activeLangLabel = batchLocalizationRef.current.enabled
+            ? BATCH_DUB_LANGUAGES.find(
+                (l) => l.code === batchLocalizationRef.current.targetLanguage
+              )?.label.split(' (')[0] || 'Tiếng Việt'
+            : 'Tiếng Việt';
+
           const newItem: QueueVideoItem = {
             id: `${v.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             platform: v.platform,
@@ -1669,6 +1739,12 @@ export default function App() {
             selected: true,
             status: startImmediately ? 'queued' : 'idle',
             progress: 0,
+            ciMeta: {
+              projectId: batchCiProjectIdRef.current || null,
+              channelName: v.author || undefined,
+              targetLanguage: activeLangLabel,
+              subfolder: subfolderRef.current,
+            },
           };
           next.push(newItem);
           byUrl.set(v.sourceUrl, next.length - 1);
@@ -1782,6 +1858,73 @@ export default function App() {
     setStudioIncoming({ videos, query, nonce: Date.now() });
     setActiveTab('studio');
   }, []);
+
+  const handleOpenCi07Target = useCallback(
+    (projectId?: string | null, contentId?: string | null) => {
+      setMountedChannelIntelligence(true);
+      setActiveTab('channel_intelligence');
+      setCiExternalNavRequest({
+        screen: 'CI-07',
+        projectId: projectId || null,
+        contentId: contentId || null,
+        nonce: Date.now(),
+      });
+    },
+    []
+  );
+
+  const handleIngestOrOpenCi07 = useCallback(
+    async (item: QueueVideoItem) => {
+      if (item.ciContentId) {
+        handleOpenCi07Target(item.ciMeta?.projectId || null, item.ciContentId);
+        return;
+      }
+      if (!item.jobId) return;
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === item.id ? { ...it, ciIngestStatus: 'analyzing', ciIngestError: undefined } : it
+        )
+      );
+      try {
+        const createdItem = await ingestDownloadJobToCiContent({
+          jobId: item.jobId,
+          fileName: item.fileName,
+          projectId: item.ciMeta?.projectId ?? (batchCiProjectIdRef.current || null),
+          sourceUrl: item.sourceUrl,
+          rawTitle: item.partTitle ? `${item.title} - ${item.partTitle}` : item.title,
+          channelName: item.ciMeta?.channelName || item.author,
+          targetLanguage: item.ciMeta?.targetLanguage || 'Tiếng Việt',
+        });
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === item.id
+              ? {
+                  ...it,
+                  ciIngestStatus: 'done',
+                  ciContentId: createdItem.id,
+                  ciIngestError: undefined,
+                }
+              : it
+          )
+        );
+        window.dispatchEvent(new CustomEvent('ci:content-ingested', { detail: createdItem }));
+        handleOpenCi07Target(createdItem.projectId || null, createdItem.id);
+      } catch (err: any) {
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === item.id
+              ? {
+                  ...it,
+                  ciIngestStatus: 'error',
+                  ciIngestError: err?.message || 'Không thể đưa vào CI-07',
+                }
+              : it
+          )
+        );
+      }
+    },
+    [handleOpenCi07Target]
+  );
 
   const handleSidebarBatchAction = useCallback(() => {
     if (activeTab === 'studio') {
@@ -2035,6 +2178,9 @@ export default function App() {
                   onPickFolder={handlePickFolder}
                   onClearFolder={handleClearFolder}
                   onApplyToAll={handleApplyToAll}
+                  ciProjects={ciProjects}
+                  batchCiProjectId={batchCiProjectId}
+                  onChangeBatchCiProjectId={setBatchCiProjectId}
                 />
               </div>
             </div>
@@ -2059,6 +2205,8 @@ export default function App() {
                 onSaveSingle={handleSaveSingle}
                 onDownloadZip={handleDownloadZip}
                 onPushToStudio={handleOpenDerivativeStudio}
+                onOpenCi07={handleOpenCi07Target}
+                onIngestToCi07={handleIngestOrOpenCi07}
                 customLogo={customLogo}
                 videoTransform={videoTransform}
                 batchLocalization={batchLocalization}
@@ -2128,6 +2276,8 @@ export default function App() {
                   setStudioIncoming({ videos: [], query: ideaPrompt, nonce: Date.now() });
                   setActiveTab('studio');
                 }}
+                externalNavRequest={ciExternalNavRequest}
+                onClearExternalNav={() => setCiExternalNavRequest(null)}
                 batchDownloadBridge={{
                   queueItems: items,
                   isInspecting,

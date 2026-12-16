@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   CI_MENU_ITEMS,
+  type CiContentItem,
   type CiDashboardOverview,
   type CiScreenId,
 } from '../../types/channelIntelligence';
@@ -97,6 +98,13 @@ interface ChannelIntelligenceWorkspaceProps {
   onOpenGlobalSettings: () => void;
   onOpenStudioWithIdea: (ideaPrompt: string, projectName: string) => void;
   batchDownloadBridge?: CiBatchDownloadBridge;
+  externalNavRequest?: {
+    screen: CiScreenId;
+    projectId?: string | null;
+    contentId?: string | null;
+    nonce: number;
+  } | null;
+  onClearExternalNav?: () => void;
 }
 
 type CiNavGroupId = 'workspace' | 'research' | 'publish' | 'analytics';
@@ -168,6 +176,8 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
   onOpenGlobalSettings,
   onOpenStudioWithIdea,
   batchDownloadBridge,
+  externalNavRequest,
+  onClearExternalNav,
 }) => {
   const [activeScreen, setActiveScreen] = useState<CiScreenId>('CI-01');
   const [mountedScreens, setMountedScreens] = useState<Partial<Record<CiScreenId, boolean>>>({
@@ -182,11 +192,32 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
     projectId?: string;
     contentId?: string;
   } | null>(null);
+  const [recentIngested, setRecentIngested] = useState<{
+    count: number;
+    lastItem: CiContentItem;
+  } | null>(null);
   const [tickingScheduler, setTickingScheduler] = useState(false);
 
   useEffect(() => {
     setMountedScreens((prev) => (prev[activeScreen] ? prev : { ...prev, [activeScreen]: true }));
+    if (activeScreen === 'CI-07') {
+      setRecentIngested(null);
+    }
   }, [activeScreen]);
+
+  useEffect(() => {
+    if (!externalNavRequest) return;
+    if (externalNavRequest.screen === 'CI-07') {
+      setPendingContentTarget({
+        projectId: externalNavRequest.projectId || undefined,
+        contentId: externalNavRequest.contentId || undefined,
+      });
+    } else if (externalNavRequest.screen === 'CI-05' && externalNavRequest.projectId) {
+      setPendingProjectId(externalNavRequest.projectId);
+    }
+    setActiveScreen(externalNavRequest.screen);
+    onClearExternalNav?.();
+  }, [externalNavRequest, onClearExternalNav]);
 
   const clearPendingProject = useCallback(() => setPendingProjectId(null), []);
   const clearPendingChannel = useCallback(() => setPendingChannelId(null), []);
@@ -234,8 +265,11 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
     setActiveScreen('CI-03');
   }, []);
 
-  const handleOpenContentLibrary = useCallback((projectId: string, contentId?: string) => {
-    setPendingContentTarget({ projectId, contentId });
+  const handleOpenContentLibrary = useCallback((projectId?: string | null, contentId?: string | null) => {
+    setPendingContentTarget({
+      projectId: projectId || undefined,
+      contentId: contentId || undefined,
+    });
     setActiveScreen('CI-07');
   }, []);
 
@@ -255,7 +289,14 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
   }, [loadDashboard]);
 
   useEffect(() => {
-    const onIngested = () => {
+    const onIngested = (evt: Event) => {
+      const detail = (evt as CustomEvent<CiContentItem | undefined>).detail;
+      if (detail && detail.id) {
+        setRecentIngested((prev) => ({
+          count: (prev?.count || 0) + 1,
+          lastItem: detail,
+        }));
+      }
       void loadDashboard();
     };
     window.addEventListener('ci:content-ingested', onIngested);
@@ -409,6 +450,42 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
         </div>
       </div>
 
+      {/* Live Notification Banner when batch-downloaded videos finish analyzing into CI-07 */}
+      {recentIngested && activeScreen !== 'CI-07' && (
+        <div className="rounded-2xl bg-emerald-500/12 border border-emerald-500/35 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-emerald-900 dark:text-emerald-100 min-w-0">
+            <Film className="w-4 h-4 text-emerald-600 dark:text-emerald-300 shrink-0" />
+            <span className="truncate">
+              Đã tự động phân tích &amp; lưu <strong>{recentIngested.count} video</strong> vào{' '}
+              <strong>CI-07 · Nội dung &amp; Sản xuất</strong> (mới nhất:{' '}
+              <span className="font-semibold">{recentIngested.lastItem.title}</span>)
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                handleOpenContentLibrary(
+                  recentIngested.lastItem.projectId || null,
+                  recentIngested.lastItem.id
+                )
+              }
+              className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>Mở CI-07 để sửa &amp; đăng ngay</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRecentIngested(null)}
+              className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-white px-1.5 py-1 cursor-pointer"
+            >
+              Ẩn
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Active Screen Viewport (Lazy-mount + CSS hidden so incomplete tasks keep running across tab switches) */}
       {mountedScreens['CI-01'] && (
         <div className={activeScreen === 'CI-01' ? 'block' : 'hidden'}>
@@ -439,6 +516,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
             initialChannelId={pendingChannelId}
             onClearInitialChannel={clearPendingChannel}
             onOpenStudioWithIdea={onOpenStudioWithIdea}
+            onOpenContentLibrary={handleOpenContentLibrary}
             onDataChanged={loadDashboard}
             batchDownloadBridge={batchDownloadBridge}
           />

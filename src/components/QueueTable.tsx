@@ -11,6 +11,9 @@ import {
   Play,
   Save,
   Clapperboard,
+  Send,
+  Loader2,
+  Sparkles,
 } from 'lucide-react';
 import {
   BATCH_DUB_LANGUAGES,
@@ -54,6 +57,8 @@ interface QueueTableProps {
   onSaveSingle: (item: QueueVideoItem) => void;
   onDownloadZip: () => void;
   onPushToStudio?: (videos: TrendingVideoItem[], query?: string) => void;
+  onOpenCi07?: (projectId?: string | null, contentId?: string | null) => void;
+  onIngestToCi07?: (item: QueueVideoItem) => void;
   customLogo?: CustomLogoConfig;
   videoTransform?: VideoTransformConfig;
   batchLocalization?: BatchLocalizationConfig;
@@ -118,6 +123,8 @@ export const QueueTable: React.FC<QueueTableProps> = ({
   onSaveSingle,
   onDownloadZip,
   onPushToStudio,
+  onOpenCi07,
+  onIngestToCi07,
   customLogo,
   videoTransform,
   batchLocalization,
@@ -707,10 +714,29 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                     )}
 
                     {item.status === 'completed' && (
-                      <div className="space-y-0.5">
-                        <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-400/30 text-[11px] font-semibold">
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          <span>{item.savedToDisk ? 'Đã lưu' : 'Hoàn tất'}</span>
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-400/30 text-[11px] font-semibold">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{item.savedToDisk ? 'Đã lưu' : 'Hoàn tất'}</span>
+                          </div>
+                          {item.ciIngestStatus === 'analyzing' && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30 text-[10px] font-semibold">
+                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                              <span>Đang phân tích vào CI-07...</span>
+                            </span>
+                          )}
+                          {item.ciIngestStatus === 'done' && item.ciContentId && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenCi07?.(item.ciMeta?.projectId || null, item.ciContentId)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 text-violet-700 dark:text-violet-200 border border-violet-400/35 text-[10px] font-semibold cursor-pointer transition"
+                              title="Mở video này trong CI-07 · Nội dung & Sản xuất để chỉnh sửa và đăng"
+                            >
+                              <Sparkles className="w-3 h-3 shrink-0" />
+                              <span>Đã vào CI-07</span>
+                            </button>
+                          )}
                         </div>
                         {item.fileSize && (
                           <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -723,6 +749,14 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                             title={item.saveError}
                           >
                             {item.saveError}
+                          </p>
+                        )}
+                        {item.ciIngestStatus === 'error' && item.ciIngestError && (
+                          <p
+                            className="text-[10px] text-rose-600 dark:text-rose-300 truncate max-w-full"
+                            title={item.ciIngestError}
+                          >
+                            CI-07: {item.ciIngestError}
                           </p>
                         )}
                       </div>
@@ -789,6 +823,36 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                           )}
                         </button>
                       )}
+
+                      {item.status === 'completed' && item.ciContentId && onOpenCi07 && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenCi07(item.ciMeta?.projectId || null, item.ciContentId)}
+                          title="Mở trong CI-07 · Nội dung & Sản xuất để sửa tiêu đề/hashtag và đăng ngay"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition whitespace-nowrap cursor-pointer"
+                        >
+                          <Send className="w-3 h-3" />
+                          <span>Đăng (CI-07)</span>
+                        </button>
+                      )}
+
+                      {item.status === 'completed' &&
+                        !item.ciContentId &&
+                        item.jobId &&
+                        item.selectedFormat !== 'mp3' &&
+                        item.selectedFormat !== 'm4a' &&
+                        onIngestToCi07 && (
+                          <button
+                            type="button"
+                            disabled={item.ciIngestStatus === 'analyzing'}
+                            onClick={() => onIngestToCi07(item)}
+                            title="Phân tích video này vào CI-07 để chỉnh sửa và đăng"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/35 text-violet-700 dark:text-violet-200 text-[11px] font-semibold transition whitespace-nowrap cursor-pointer disabled:opacity-50"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>+ CI-07</span>
+                          </button>
+                        )}
 
                       {onPushToStudio && (
                         <button
