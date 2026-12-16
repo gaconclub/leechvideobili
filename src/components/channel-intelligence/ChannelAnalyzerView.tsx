@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Bookmark,
   BookmarkCheck,
   BookmarkPlus,
@@ -17,6 +18,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   SearchCheck,
   Send,
@@ -27,6 +29,7 @@ import {
 } from 'lucide-react';
 import type {
   CiChannelComparisonResult,
+  CiContentItem,
   CiProject,
   CiReferenceChannel,
   CiSignalVideo,
@@ -47,6 +50,7 @@ import {
   ciApiFetch,
   compareCiChannels,
   deleteCiVideoFolderApi,
+  fetchCiContentItems,
   fetchCiProjects,
   fetchCiReferenceChannels,
   fetchCiVideoFolders,
@@ -54,6 +58,13 @@ import {
   saveCiVideoFolderApi,
   updateCiVideoFolderApi,
 } from '../../lib/channelIntelligenceDb';
+import {
+  buildDownloadedLookupIndexes,
+  DOWNLOADED_HISTORY_EVENT,
+  loadDownloadedHistory,
+  resolveVideoDownloadStatus,
+  type DownloadedVideoRecord,
+} from '../../utils/downloadHistory';
 import type { CiBatchDownloadBridge } from './ChannelIntelligenceWorkspace';
 import { VideoTransformEditor } from '../VideoTransformModal';
 import { BatchLocalizationEditor } from '../BatchLocalizationModal';
@@ -191,6 +202,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   // Channel Videos Filter / Sort / Selection
   const [videoSearch, setVideoSearch] = useState('');
   const [videoFormatFilter, setVideoFormatFilter] = useState<'all' | 'shorts' | 'long'>('all');
+  const [videoDownloadFilter, setVideoDownloadFilter] = useState<'all' | 'undownloaded' | 'downloaded'>('all');
   const [videoSort, setVideoSort] = useState<'default' | 'views' | 'outlier' | 'duration'>('default');
   const [selectedVideoUrls, setSelectedVideoUrls] = useState<string[]>([]);
   const [scanLimit, setScanLimit] = useState<number>(100);
@@ -200,6 +212,29 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   const [activeBatchConfigPanel, setActiveBatchConfigPanel] = useState<
     'none' | 'output' | 'transform' | 'localization'
   >('none');
+
+  // Downloaded video notice & duplicate protection
+  const [downloadedHistory, setDownloadedHistory] = useState<DownloadedVideoRecord[]>(() =>
+    loadDownloadedHistory()
+  );
+  const [ciContentItems, setCiContentItems] = useState<CiContentItem[]>([]);
+  const [showDownloadedNotice, setShowDownloadedNotice] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ci_show_downloaded_notice') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [duplicateDownloadPrompt, setDuplicateDownloadPrompt] = useState<{
+    urls: string[];
+    skippedUrls: string[];
+    duplicateCount: number;
+    duplicateTitles: string[];
+    subfolderLabel?: string;
+    openTab?: boolean;
+    explicitProjectId?: string | null;
+    explicitChannelName?: string;
+  } | null>(null);
 
   // Save to Folder / Project Modal
   const [showSaveFolderModal, setShowSaveFolderModal] = useState(false);
@@ -223,14 +258,16 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [chList, projRes, folderList] = await Promise.all([
+      const [chList, projRes, folderList, contentRes] = await Promise.all([
         fetchCiReferenceChannels(),
         fetchCiProjects({ page: 1, pageSize: 100 }),
         fetchCiVideoFolders(),
+        fetchCiContentItems().catch(() => ({ items: [] as CiContentItem[] })),
       ]);
       setChannels(chList);
       setProjects(projRes.data || []);
       setFolders(folderList);
+      setCiContentItems(contentRes.items || []);
       setSelectedId((prev) => prev || chList[0]?.id || null);
       setActiveFolderId((prev) => prev || folderList[0]?.id || null);
     } catch (err: any) {
@@ -243,6 +280,33 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ci_show_downloaded_notice', showDownloadedNotice ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [showDownloadedNotice]);
+
+  useEffect(() => {
+    const onHistoryUpdated = () => {
+      setDownloadedHistory(loadDownloadedHistory());
+    };
+    const onCiIngested = (ev: Event) => {
+      const created = (ev as CustomEvent<CiContentItem>).detail;
+      if (created?.id) {
+        setCiContentItems((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+      }
+      setDownloadedHistory(loadDownloadedHistory());
+    };
+    window.addEventListener(DOWNLOADED_HISTORY_EVENT, onHistoryUpdated);
+    window.addEventListener('ci:content-ingested', onCiIngested);
+    return () => {
+      window.removeEventListener(DOWNLOADED_HISTORY_EVENT, onHistoryUpdated);
+      window.removeEventListener('ci:content-ingested', onCiIngested);
+    };
+  }, []);
 
   useEffect(() => {
     if (!initialChannelId) return;
@@ -265,11 +329,28 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     [selectedChannel, folders, validProjectIds]
   );
 
+  const downloadLookupIndexes = useMemo(
+    () =>
+      buildDownloadedLookupIndexes({
+        queueItems: batchDownloadBridge?.queueItems,
+        history: downloadedHistory,
+        ciItems: ciContentItems,
+      }),
+    [batchDownloadBridge?.queueItems, downloadedHistory, ciContentItems]
+  );
+
+  const getVideoDownloadStatus = useCallback(
+    (url: string, videoId?: string) =>
+      resolveVideoDownloadStatus(url, videoId, downloadLookupIndexes),
+    [downloadLookupIndexes]
+  );
+
   useEffect(() => {
     if (selectedChannel) {
       setSimViews(selectedChannel.revenueEstimate.eligibleMonetizedViews || 100000);
       setSimRpmBase(selectedChannel.revenueEstimate.rpmBaseUsd || 1.0);
       setSelectedVideoUrls([]);
+      setDuplicateDownloadPrompt(null);
       setLocalSubfolder(sanitizeFolderSlug(selectedChannel.channelName));
     }
   }, [selectedChannel?.id]);
@@ -283,6 +364,19 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       setMemoryProjectId('');
     }
   }, [selectedChannel?.id, selectedChannelSavedProjectId]);
+
+  const channelDownloadStats = useMemo(() => {
+    const videos = selectedChannel?.sampledVideos || [];
+    let downloadedCount = 0;
+    for (const v of videos) {
+      if (getVideoDownloadStatus(v.url, v.id).isDownloaded) downloadedCount += 1;
+    }
+    return {
+      total: videos.length,
+      downloadedCount,
+      undownloadedCount: Math.max(0, videos.length - downloadedCount),
+    };
+  }, [selectedChannel, getVideoDownloadStatus]);
 
   const filteredChannelVideos = useMemo(() => {
     if (!selectedChannel) return [];
@@ -300,6 +394,12 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       );
     }
 
+    if (videoDownloadFilter === 'downloaded') {
+      list = list.filter((v) => getVideoDownloadStatus(v.url, v.id).isDownloaded);
+    } else if (videoDownloadFilter === 'undownloaded') {
+      list = list.filter((v) => !getVideoDownloadStatus(v.url, v.id).isDownloaded);
+    }
+
     if (q) {
       list = list.filter((v) => v.title.toLowerCase().includes(q));
     }
@@ -312,7 +412,14 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       list.sort((a, b) => (b.durationSec || 0) - (a.durationSec || 0));
     }
     return list;
-  }, [selectedChannel, videoSearch, videoFormatFilter, videoSort]);
+  }, [
+    selectedChannel,
+    videoSearch,
+    videoFormatFilter,
+    videoDownloadFilter,
+    videoSort,
+    getVideoDownloadStatus,
+  ]);
 
   const filteredFolders = useMemo(() => {
     const q = folderSearch.trim().toLowerCase();
@@ -402,6 +509,13 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     setSelectedVideoUrls(filteredChannelVideos.map((v) => v.url));
   };
 
+  const handleSelectUndownloadedFiltered = () => {
+    const urls = filteredChannelVideos
+      .filter((v) => !getVideoDownloadStatus(v.url, v.id).isDownloaded)
+      .map((v) => v.url);
+    setSelectedVideoUrls(urls);
+  };
+
   const handleSelectTop10Views = () => {
     const top10 = [...filteredChannelVideos]
       .sort((a, b) => (b.views || 0) - (a.views || 0))
@@ -415,7 +529,8 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
     subfolderLabel?: string,
     openTab = false,
     explicitProjectId?: string | null,
-    explicitChannelName?: string
+    explicitChannelName?: string,
+    forceSkipDuplicateCheck = false
   ) => {
     if (!batchDownloadBridge) {
       setError('Bộ tải hàng loạt chưa được kết nối.');
@@ -425,6 +540,48 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
       setError('Vui lòng tick chọn ít nhất 1 video cần tải.');
       return;
     }
+
+    if (!forceSkipDuplicateCheck && showDownloadedNotice) {
+      const videoMetaMap = new Map<string, { id?: string; title?: string }>();
+      for (const v of selectedChannel?.sampledVideos || []) {
+        videoMetaMap.set(v.url, { id: v.id, title: v.title });
+      }
+      for (const v of activeFolder?.videos || []) {
+        if (!videoMetaMap.has(v.url)) {
+          videoMetaMap.set(v.url, { id: v.id, title: v.title });
+        }
+      }
+      const duplicateUrls: string[] = [];
+      const duplicateTitles: string[] = [];
+      const undownloadedUrls: string[] = [];
+
+      for (const u of urls) {
+        const meta = videoMetaMap.get(u);
+        const st = getVideoDownloadStatus(u, meta?.id);
+        if (st.isDownloaded) {
+          duplicateUrls.push(u);
+          if (meta?.title) duplicateTitles.push(meta.title);
+        } else {
+          undownloadedUrls.push(u);
+        }
+      }
+
+      if (duplicateUrls.length > 0) {
+        setDuplicateDownloadPrompt({
+          urls,
+          skippedUrls: undownloadedUrls,
+          duplicateCount: duplicateUrls.length,
+          duplicateTitles: duplicateTitles.slice(0, 3),
+          subfolderLabel,
+          openTab,
+          explicitProjectId,
+          explicitChannelName,
+        });
+        return;
+      }
+    }
+
+    setDuplicateDownloadPrompt(null);
     setError('');
     setNotice('');
     setDownloadingBatch(true);
@@ -1611,7 +1768,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                             value={videoSearch}
                             onChange={(e) => setVideoSearch(e.target.value)}
                             placeholder="Tìm theo tiêu đề video..."
-                            className="pl-8 pr-3 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 w-52"
+                            className="pl-8 pr-3 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 w-48"
                           />
                         </div>
 
@@ -1628,6 +1785,27 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         </select>
 
                         <select
+                          value={videoDownloadFilter}
+                          onChange={(e) =>
+                            setVideoDownloadFilter(
+                              e.target.value as 'all' | 'undownloaded' | 'downloaded'
+                            )
+                          }
+                          className="px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#0c1021] border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+                          title="Lọc theo trạng thái đã tải về hay chưa"
+                        >
+                          <option value="all">
+                            Tất cả trạng thái ({channelDownloadStats.total})
+                          </option>
+                          <option value="undownloaded">
+                            Chưa tải ({channelDownloadStats.undownloadedCount})
+                          </option>
+                          <option value="downloaded">
+                            Đã tải ({channelDownloadStats.downloadedCount})
+                          </option>
+                        </select>
+
+                        <select
                           value={videoSort}
                           onChange={(e) =>
                             setVideoSort(
@@ -1641,9 +1819,48 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                           <option value="outlier">Bứt phá so trung vị</option>
                           <option value="duration">Thời lượng dài nhất</option>
                         </select>
+
+                        <label
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer select-none transition ${
+                            showDownloadedNotice
+                              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-white dark:bg-[#0c1021] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          }`}
+                          title="Bật để hiển thị thông báo Đã tải trên từng video và cảnh báo tránh tải trùng"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={showDownloadedNotice}
+                            onChange={(e) => setShowDownloadedNotice(e.target.checked)}
+                            className="rounded border-slate-300 dark:border-slate-600 accent-emerald-500 cursor-pointer"
+                          />
+                          <span>Thông báo đã tải</span>
+                          {channelDownloadStats.downloadedCount > 0 && (
+                            <span className="font-mono tabular-nums font-bold">
+                              ({channelDownloadStats.downloadedCount}/{channelDownloadStats.total})
+                            </span>
+                          )}
+                        </label>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        {channelDownloadStats.downloadedCount > 0 &&
+                          channelDownloadStats.undownloadedCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleSelectUndownloadedFiltered}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-semibold cursor-pointer"
+                              title="Chỉ tick chọn các video chưa tải về"
+                            >
+                              Chọn chưa tải (
+                              {
+                                filteredChannelVideos.filter(
+                                  (v) => !getVideoDownloadStatus(v.url, v.id).isDownloaded
+                                ).length
+                              }
+                              )
+                            </button>
+                          )}
                         <button
                           type="button"
                           onClick={handleSelectAllFiltered}
@@ -1678,6 +1895,75 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                         )}
                       </div>
                     </div>
+
+                    {duplicateDownloadPrompt && (
+                      <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="font-semibold text-amber-800 dark:text-amber-200">
+                              Phát hiện {duplicateDownloadPrompt.duplicateCount}/
+                              {duplicateDownloadPrompt.urls.length} video đã được tải về trước đó
+                            </div>
+                            {duplicateDownloadPrompt.duplicateTitles.length > 0 && (
+                              <div className="text-[11px] text-amber-700/90 dark:text-amber-300/90 truncate max-w-2xl">
+                                Video trùng: {duplicateDownloadPrompt.duplicateTitles.join(' · ')}
+                                {duplicateDownloadPrompt.duplicateCount >
+                                duplicateDownloadPrompt.duplicateTitles.length
+                                  ? ` (+${
+                                      duplicateDownloadPrompt.duplicateCount -
+                                      duplicateDownloadPrompt.duplicateTitles.length
+                                    } video khác)`
+                                  : ''}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {duplicateDownloadPrompt.skippedUrls.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleBatchDownloadVideos(
+                                  duplicateDownloadPrompt.skippedUrls,
+                                  duplicateDownloadPrompt.subfolderLabel,
+                                  duplicateDownloadPrompt.openTab,
+                                  duplicateDownloadPrompt.explicitProjectId,
+                                  duplicateDownloadPrompt.explicitChannelName,
+                                  true
+                                )
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer transition"
+                            >
+                              Chỉ tải {duplicateDownloadPrompt.skippedUrls.length} video chưa tải
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleBatchDownloadVideos(
+                                duplicateDownloadPrompt.urls,
+                                duplicateDownloadPrompt.subfolderLabel,
+                                duplicateDownloadPrompt.openTab,
+                                duplicateDownloadPrompt.explicitProjectId,
+                                duplicateDownloadPrompt.explicitChannelName,
+                                true
+                              )
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-800 dark:text-amber-100 font-semibold cursor-pointer transition"
+                          >
+                            Vẫn tải lại ({duplicateDownloadPrompt.urls.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDuplicateDownloadPrompt(null)}
+                            className="px-2.5 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/10 font-medium cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Video List Table */}
                     {filteredChannelVideos.length === 0 ? (
@@ -1721,12 +2007,16 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                       (v.views / selectedChannel.observedMetrics.medianViews) * 10
                                     ) / 10
                                   : null;
-                              const qItem = findMatchingQueueItem(queueItems, v.url, v.id);
+                              const dlStatus = getVideoDownloadStatus(v.url, v.id);
+                              const qItem =
+                                dlStatus.queueItem || findMatchingQueueItem(queueItems, v.url, v.id);
                               const isDownloading =
                                 qItem &&
                                 (qItem.status === 'queued' ||
                                   qItem.status === 'downloading' ||
                                   qItem.status === 'processing');
+                              const isDownloadedMarked =
+                                showDownloadedNotice && dlStatus.isDownloaded && !isDownloading;
 
                               return (
                                 <tr
@@ -1734,6 +2024,8 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                   className={`transition-colors ${
                                     checked
                                       ? 'bg-violet-500/[0.06] dark:bg-violet-500/10'
+                                      : isDownloadedMarked
+                                      ? 'bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06] hover:bg-emerald-500/[0.08]'
                                       : 'hover:bg-slate-50/80 dark:hover:bg-white/[0.02]'
                                   }`}
                                 >
@@ -1769,26 +2061,44 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                         </a>
                                         <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5 mt-0.5">
                                           {v.publishedAt && <span>{v.publishedAt.slice(0, 10)}</span>}
+                                          {isDownloadedMarked && (
+                                            <span
+                                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-semibold"
+                                              title={
+                                                dlStatus.fileName
+                                                  ? `Đã tải về: ${dlStatus.fileName}`
+                                                  : 'Video này đã được tải về trước đó'
+                                              }
+                                            >
+                                              <CheckCircle2 className="w-3 h-3" />
+                                              <span>
+                                                Đã tải
+                                                {dlStatus.downloadedAt
+                                                  ? ` (${new Date(dlStatus.downloadedAt).toLocaleDateString('vi-VN', {
+                                                      day: '2-digit',
+                                                      month: '2-digit',
+                                                    })})`
+                                                  : ''}
+                                              </span>
+                                            </span>
+                                          )}
                                           {qItem && (
                                             <>
-                                              {v.publishedAt && <span>·</span>}
-                                              <span
-                                                className={`font-mono font-semibold ${
-                                                  qItem.status === 'completed'
-                                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                                    : qItem.status === 'error'
-                                                    ? 'text-rose-600 dark:text-rose-400'
-                                                    : 'text-cyan-600 dark:text-cyan-400'
-                                                }`}
-                                              >
-                                                {qItem.status === 'completed'
-                                                  ? 'Đã tải xong'
-                                                  : qItem.status === 'error'
-                                                  ? 'Lỗi tải'
-                                                  : qItem.status === 'paused'
-                                                  ? `Tạm dừng ${Math.round(qItem.progress || 0)}%`
-                                                  : `Đang tải ${Math.round(qItem.progress || 0)}%`}
-                                              </span>
+                                              {qItem.status !== 'completed' && (
+                                                <span
+                                                  className={`font-mono font-semibold ${
+                                                    qItem.status === 'error'
+                                                      ? 'text-rose-600 dark:text-rose-400'
+                                                      : 'text-cyan-600 dark:text-cyan-400'
+                                                  }`}
+                                                >
+                                                  {qItem.status === 'error'
+                                                    ? 'Lỗi tải'
+                                                    : qItem.status === 'paused'
+                                                    ? `Tạm dừng ${Math.round(qItem.progress || 0)}%`
+                                                    : `Đang tải ${Math.round(qItem.progress || 0)}%`}
+                                                </span>
+                                              )}
                                               {qItem.ciIngestStatus === 'analyzing' && (
                                                 <span className="inline-flex items-center gap-1 text-cyan-600 dark:text-cyan-300 font-semibold">
                                                   · <Loader2 className="w-3 h-3 animate-spin" /> Đang phân tích vào CI-07...
@@ -1809,6 +2119,13 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                               )}
                                             </>
                                           )}
+                                          {!qItem?.ciContentId &&
+                                            isDownloadedMarked &&
+                                            dlStatus.ciContentId && (
+                                              <span className="inline-flex items-center gap-1 text-violet-600 dark:text-violet-300 font-semibold">
+                                                · <Sparkles className="w-3 h-3" /> Đã vào CI-07
+                                              </span>
+                                            )}
                                         </div>
                                       </div>
                                     </div>
@@ -1855,30 +2172,58 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                           >
                                             <Play className="w-3.5 h-3.5" />
                                           </button>
-                                        ) : qItem?.status === 'completed' ? (
-                                          qItem.ciContentId && onOpenContentLibrary ? (
+                                        ) : isDownloadedMarked || qItem?.status === 'completed' ? (
+                                          <>
+                                            {(qItem?.ciContentId || dlStatus.ciContentId) &&
+                                            onOpenContentLibrary ? (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  onOpenContentLibrary(
+                                                    qItem?.ciMeta?.projectId ??
+                                                      dlStatus.projectId ??
+                                                      null,
+                                                    qItem?.ciContentId || dlStatus.ciContentId
+                                                  )
+                                                }
+                                                className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition"
+                                                title="Mở trong CI-07 · Nội dung & Sản xuất để sửa tiêu đề/hashtag và đăng ngay"
+                                              >
+                                                <Send className="w-3 h-3" />
+                                                <span>Đăng (CI-07)</span>
+                                              </button>
+                                            ) : (
+                                              <span
+                                                className="px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-semibold inline-flex items-center gap-1"
+                                                title={
+                                                  dlStatus.fileName
+                                                    ? `Đã tải về: ${dlStatus.fileName}`
+                                                    : 'Video này đã được tải về'
+                                                }
+                                              >
+                                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                                <span>Đã tải</span>
+                                              </span>
+                                            )}
                                             <button
                                               type="button"
+                                              disabled={downloadingBatch}
                                               onClick={() =>
-                                                onOpenContentLibrary(
-                                                  qItem.ciMeta?.projectId || null,
-                                                  qItem.ciContentId
+                                                void handleBatchDownloadVideos(
+                                                  [v.url],
+                                                  localSubfolder,
+                                                  false,
+                                                  undefined,
+                                                  undefined,
+                                                  true
                                                 )
                                               }
-                                              className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition"
-                                              title="Mở trong CI-07 · Nội dung & Sản xuất để sửa tiêu đề/hashtag và đăng ngay"
+                                              className="p-1.5 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-amber-500/15 hover:text-amber-600 dark:hover:text-amber-300 border border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400 cursor-pointer transition"
+                                              title="Tải lại video này"
                                             >
-                                              <Send className="w-3 h-3" />
-                                              <span>Đăng (CI-07)</span>
+                                              <RotateCcw className="w-3.5 h-3.5" />
                                             </button>
-                                          ) : (
-                                            <span
-                                              className="p-1.5 text-emerald-600 dark:text-emerald-400"
-                                              title="Đã tải xong"
-                                            >
-                                              <CheckCircle2 className="w-3.5 h-3.5" />
-                                            </span>
-                                          )
+                                          </>
                                         ) : (
                                           <button
                                             type="button"
@@ -2076,6 +2421,61 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                 </div>
                               </div>
 
+                              {duplicateDownloadPrompt && (
+                                <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                                    <span className="font-semibold text-amber-800 dark:text-amber-200">
+                                      Có {duplicateDownloadPrompt.duplicateCount}/
+                                      {duplicateDownloadPrompt.urls.length} video trong thư mục đã được tải về trước đó.
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {duplicateDownloadPrompt.skippedUrls.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void handleBatchDownloadVideos(
+                                            duplicateDownloadPrompt.skippedUrls,
+                                            duplicateDownloadPrompt.subfolderLabel,
+                                            duplicateDownloadPrompt.openTab,
+                                            duplicateDownloadPrompt.explicitProjectId,
+                                            duplicateDownloadPrompt.explicitChannelName,
+                                            true
+                                          )
+                                        }
+                                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                                      >
+                                        Chỉ tải {duplicateDownloadPrompt.skippedUrls.length} chưa tải
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleBatchDownloadVideos(
+                                          duplicateDownloadPrompt.urls,
+                                          duplicateDownloadPrompt.subfolderLabel,
+                                          duplicateDownloadPrompt.openTab,
+                                          duplicateDownloadPrompt.explicitProjectId,
+                                          duplicateDownloadPrompt.explicitChannelName,
+                                          true
+                                        )
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-800 dark:text-amber-100 font-semibold cursor-pointer"
+                                    >
+                                      Vẫn tải lại
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDuplicateDownloadPrompt(null)}
+                                      className="px-2 py-1 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+                                    >
+                                      Hủy
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
                               <div className="overflow-x-auto border border-slate-200/80 dark:border-slate-400/15 rounded-xl">
                                 <table className="w-full text-left border-collapse text-xs">
                                   <thead>
@@ -2110,10 +2510,17 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                   <tbody className="divide-y divide-slate-200/60 dark:divide-slate-400/10">
                                     {activeFolder.videos.map((v) => {
                                       const isSel = selectedFolderVideoUrls.includes(v.url);
+                                      const dlStatus = getVideoDownloadStatus(v.url, v.id);
+                                      const isDownloadedMarked =
+                                        showDownloadedNotice && dlStatus.isDownloaded;
                                       return (
                                         <tr
                                           key={`${v.id}-${v.url}`}
-                                          className="hover:bg-slate-50/80 dark:hover:bg-white/[0.02]"
+                                          className={
+                                            isDownloadedMarked
+                                              ? 'bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06] hover:bg-emerald-500/[0.08]'
+                                              : 'hover:bg-slate-50/80 dark:hover:bg-white/[0.02]'
+                                          }
                                         >
                                           <td className="py-2 pl-3 pr-2">
                                             <input
@@ -2138,8 +2545,14 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                             >
                                               {v.title}
                                             </a>
-                                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                              {v.author || activeFolder.sourceChannelName}
+                                            <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5 mt-0.5">
+                                              <span>{v.author || activeFolder.sourceChannelName}</span>
+                                              {isDownloadedMarked && (
+                                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-semibold">
+                                                  <CheckCircle2 className="w-3 h-3" />
+                                                  <span>Đã tải</span>
+                                                </span>
+                                              )}
                                             </div>
                                           </td>
                                           <td className="py-2 px-2 text-right font-mono tabular-nums">
@@ -2151,22 +2564,48 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                           <td className="py-2 pl-2 pr-3 text-right whitespace-nowrap">
                                             <div className="inline-flex items-center gap-1">
                                               {batchDownloadBridge && (
-                                                <button
-                                                  type="button"
-                                                  onClick={() =>
-                                                    void handleBatchDownloadVideos(
-                                                      [v.url],
-                                                      activeFolder.name,
-                                                      false,
-                                                      activeFolder.projectId || null,
-                                                      activeFolder.sourceChannelName || undefined
-                                                    )
-                                                  }
-                                                  className="p-1.5 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/22 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 transition cursor-pointer"
-                                                  title="Tải video này"
-                                                >
-                                                  <Download className="w-3.5 h-3.5" />
-                                                </button>
+                                                isDownloadedMarked ? (
+                                                  <>
+                                                    <span className="px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-semibold inline-flex items-center gap-1">
+                                                      <CheckCircle2 className="w-3 h-3" />
+                                                      <span>Đã tải</span>
+                                                    </span>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        void handleBatchDownloadVideos(
+                                                          [v.url],
+                                                          activeFolder.name,
+                                                          false,
+                                                          activeFolder.projectId || null,
+                                                          activeFolder.sourceChannelName || undefined,
+                                                          true
+                                                        )
+                                                      }
+                                                      className="p-1.5 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-amber-500/15 hover:text-amber-600 border border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400 transition cursor-pointer"
+                                                      title="Tải lại video này"
+                                                    >
+                                                      <RotateCcw className="w-3.5 h-3.5" />
+                                                    </button>
+                                                  </>
+                                                ) : (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      void handleBatchDownloadVideos(
+                                                        [v.url],
+                                                        activeFolder.name,
+                                                        false,
+                                                        activeFolder.projectId || null,
+                                                        activeFolder.sourceChannelName || undefined
+                                                      )
+                                                    }
+                                                    className="p-1.5 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/22 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 transition cursor-pointer"
+                                                    title="Tải video này"
+                                                  >
+                                                    <Download className="w-3.5 h-3.5" />
+                                                  </button>
+                                                )
                                               )}
                                               <button
                                                 type="button"
