@@ -73,21 +73,50 @@ export function isValidSocialPlatform(val: string): val is CiPlatformId {
 const LOCAL_LOOPBACK_HOST_RE = /^(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
 
 function getAppBaseUrl(req?: Request): string {
-  const raw = String(process.env['APP_URL'] || '').trim();
+  const raw = String(process.env['APP_URL'] || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
   if (raw && /^https?:\/\//i.test(raw) && !raw.includes('MY_APP_URL')) {
     return raw.replace(/\/+$/, '');
   }
-  // Local PC mode (APP_URL unset): match the exact loopback host the user opened
-  // (localhost vs 127.0.0.1) so cookies and popup postMessage share the same origin.
-  const reqHost = req ? String(req.get('host') || '').trim() : '';
-  if (reqHost && LOCAL_LOOPBACK_HOST_RE.test(reqHost)) {
-    return `http://${reqHost.toLowerCase()}`;
+  // Detect the exact host/protocol from the incoming request (supports localhost,
+  // 127.0.0.1, ngrok, Cloudflare Tunnel, and reverse proxies when APP_URL is unset).
+  if (req) {
+    const rawHost = String(req.get('x-forwarded-host') || req.get('host') || '')
+      .split(',')[0]
+      .trim();
+    if (rawHost) {
+      const forwardedProto = String(req.get('x-forwarded-proto') || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      if (LOCAL_LOOPBACK_HOST_RE.test(rawHost)) {
+        const proto = forwardedProto === 'https' ? 'https' : 'http';
+        return `${proto}://${rawHost.toLowerCase()}`;
+      }
+      const proto = forwardedProto === 'http' ? 'http' : 'https';
+      return `${proto}://${rawHost}`;
+    }
   }
   const port = process.env['PORT'] || '6868';
   return `http://localhost:${port}`;
 }
 
 export function getSocialOAuthCallbackUrl(platform: CiPlatformId, req?: Request): string {
+  const overrideEnvName =
+    platform === 'tiktok'
+      ? 'TIKTOK_REDIRECT_URI'
+      : platform === 'youtube'
+        ? 'YOUTUBE_REDIRECT_URI'
+        : 'FACEBOOK_REDIRECT_URI';
+  const explicitOverride = String(process.env[overrideEnvName] || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+  if (explicitOverride && /^https?:\/\//i.test(explicitOverride)) {
+    return explicitOverride;
+  }
   return `${getAppBaseUrl(req)}/auth/ci-social/${platform}/callback`;
 }
 
@@ -209,7 +238,7 @@ const PROVIDER_CONFIGS: Record<CiPlatformId, ProviderConfig> = {
     scopes: ['user.info.basic', 'video.upload', 'video.publish'],
     developerConsoleUrl: 'https://developers.tiktok.com/apps',
     setupHint:
-      'Bật Login Kit & Content Posting API trong TikTok Developer Portal và đăng ký Callback URL trong Redirect URI.',
+      'Bật Login Kit (chọn Desktop nếu chạy localhost, hoặc Web nếu dùng domain HTTPS) & Content Posting API trong TikTok Developer Portal. Nếu app chưa duyệt Production, dùng Client Key của Sandbox (sbaw...), thêm nick vào Target Users và dán đúng từng ký tự Callback URL.',
   },
   facebook: {
     platform: 'facebook',
@@ -252,12 +281,23 @@ export function buildSocialOAuthAuthorizationUrl(params: {
   res: Response;
 }): { url: string; callbackUrl: string } {
   const cfg = PROVIDER_CONFIGS[params.platform];
-  const clientId = String(process.env[cfg.clientIdEnv] || '').trim();
-  const clientSecret = String(process.env[cfg.clientSecretEnv] || '').trim();
+  const clientId = String(process.env[cfg.clientIdEnv] || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+  const clientSecret = String(process.env[cfg.clientSecretEnv] || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
 
   if (!clientId || !clientSecret) {
     throw new Error(
       `Chưa cấu hình khóa OAuth cho ${cfg.displayName}. Vui lòng thêm ${cfg.clientIdEnv} và ${cfg.clientSecretEnv} trong Settings > Secrets.`
+    );
+  }
+  if (params.platform === 'tiktok' && /^\d+$/.test(clientId)) {
+    throw new Error(
+      'TIKTOK_CLIENT_KEY đang là chuỗi số (App ID). Vui lòng nhập đúng "Client Key" dạng chữ+số (VD: sbaw... trong Sandbox hoặc aw... trong Production) từ TikTok Developer Portal.'
     );
   }
 
@@ -272,14 +312,32 @@ export function buildSocialOAuthAuthorizationUrl(params: {
   const state = crypto.randomBytes(24).toString('base64url');
   const nonce = crypto.randomBytes(24).toString('base64url');
   const nonceHash = crypto.createHash('sha256').update(nonce).digest('hex');
-  const baseUrl = getAppBaseUrl(params.req);
-  const callbackUrl = `${baseUrl}/auth/ci-social/${params.platform}/callback`;
+  const callbackUrl = getSocialOAuthCallbackUrl(params.platform, params.req);
+
+  const isLoopbackCallback = (() => {
+    try {
+      const u = new URL(callbackUrl);
+      const host = u.hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1';
+    } catch {
+      return false;
+    }
+  })();
+
+  // TikTok Login Kit for Desktop (localhost / 127.0.0.1) requires PKCE with SHA-256 HEX code_challenge
+  // per https://developers.tiktok.com/docs/en/login-kit-desktop
+  const useTikTokDesktopPkce =
+    params.platform === 'tiktok' &&
+    (isLoopbackCallback ||
+      String(process.env['TIKTOK_OAUTH_MODE'] || '').trim().toLowerCase() === 'desktop');
 
   let codeVerifier: string | undefined;
   let codeChallenge: string | undefined;
-  if (params.platform === 'tiktok') {
-    codeVerifier = crypto.randomBytes(32).toString('base64url');
-    codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  if (useTikTokDesktopPkce) {
+    // 64 unreserved chars ([A-Za-z0-9-_]), within TikTok's 43-128 char requirement
+    codeVerifier = crypto.randomBytes(48).toString('base64url');
+    // TikTok Desktop PKCE explicitly requires lowercase HEX of SHA-256 (NOT base64url)
+    codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('hex');
   }
 
   pendingStates.set(state, {
@@ -294,8 +352,8 @@ export function buildSocialOAuthAuthorizationUrl(params: {
   });
 
   // Bind state to initiating browser session via HttpOnly cookie
-  // (SameSite=None; Secure on HTTPS iframe; SameSite=Lax on local HTTP loopback)
-  const isHttps = baseUrl.startsWith('https://');
+  // (SameSite=None; Secure on HTTPS iframe/tunnel; SameSite=Lax on local HTTP loopback)
+  const isHttps = callbackUrl.startsWith('https://');
   params.res.cookie(STATE_COOKIE_NAME, nonce, {
     httpOnly: true,
     secure: isHttps,
@@ -324,8 +382,12 @@ export function buildSocialOAuthAuthorizationUrl(params: {
       response_type: 'code',
       scope: cfg.scopes.join(','),
       state,
-      code_challenge: codeChallenge || '',
-      code_challenge_method: 'S256',
+      ...(codeChallenge
+        ? {
+            code_challenge: codeChallenge,
+            code_challenge_method: 'S256',
+          }
+        : {}),
     });
     authUrl = `https://www.tiktok.com/v2/auth/authorize/?${q.toString()}`;
   } else {
@@ -422,8 +484,14 @@ async function exchangeOAuthCodeForProfile(params: {
   warningNote: string;
 }> {
   const cfg = PROVIDER_CONFIGS[params.platform];
-  const clientId = String(process.env[cfg.clientIdEnv] || '').trim();
-  const clientSecret = String(process.env[cfg.clientSecretEnv] || '').trim();
+  const clientId = String(process.env[cfg.clientIdEnv] || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+  const clientSecret = String(process.env[cfg.clientSecretEnv] || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
   const nowIso = new Date().toISOString();
 
   if (params.platform === 'youtube') {
@@ -658,7 +726,9 @@ async function exchangeOAuthCodeForProfile(params: {
 
 export async function handleCiSocialOAuthCallback(req: Request, res: Response): Promise<void> {
   const platformParam = String(req.params.platform || '').trim().toLowerCase();
-  const isHttps = getAppBaseUrl(req).startsWith('https://');
+  const isHttps = isValidSocialPlatform(platformParam)
+    ? getSocialOAuthCallbackUrl(platformParam, req).startsWith('https://')
+    : getAppBaseUrl(req).startsWith('https://');
   const clearNonceCookie = () => {
     res.clearCookie(STATE_COOKIE_NAME, {
       path: '/auth/ci-social',
@@ -846,8 +916,14 @@ export async function refreshSocialAccountHealthOrToken(
   }
 
   const cfg = PROVIDER_CONFIGS[account.platform];
-  const clientId = String(process.env[cfg.clientIdEnv] || '').trim();
-  const clientSecret = String(process.env[cfg.clientSecretEnv] || '').trim();
+  const clientId = String(process.env[cfg.clientIdEnv] || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+  const clientSecret = String(process.env[cfg.clientSecretEnv] || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
 
   // Attempt real refresh_token flow for YouTube or TikTok when available and env configured
   if (decrypted.refreshToken && clientId && clientSecret) {

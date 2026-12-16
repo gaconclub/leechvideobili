@@ -483,6 +483,15 @@ export const SocialAccountsView: React.FC<SocialAccountsViewProps> = ({
                       }
                       return null;
                     })()}
+                    {prov.platform === 'tiktok' && prov.callbackUrl.startsWith('http://') && (
+                      <p className="mt-1.5 text-[11px] leading-snug text-indigo-700 dark:text-indigo-300">
+                        Chế độ chạy máy cục bộ (Desktop PKCE tự động bật): Trong TikTok Portal bật
+                        nền tảng <span className="font-semibold">Desktop</span> ở mục{' '}
+                        <span className="font-semibold">Login Kit → Desktop → Redirect URI</span> và
+                        dán đúng từng ký tự URL phía trên (không thêm dấu{' '}
+                        <span className="font-mono">/</span> ở cuối).
+                      </p>
+                    )}
                   </div>
                 </div>
 
