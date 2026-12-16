@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.89",
+    "version": "1.0.90",
     "date": "16/12/2026",
-    "title": "feat(channel-intelligence): add support for batch local video uploads",
+    "title": "feat(channel-intelligence): implement chunked local video uploads",
     "changes": [
-      "feat(channel-intelligence): add support for batch local video uploads"
+      "feat(channel-intelligence): implement chunked local video uploads"
     ]
   },
   {

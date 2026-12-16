@@ -224,6 +224,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   const [batchUploadProgress, setBatchUploadProgress] = useState<{
     done: number;
     total: number;
+    percent: number;
     currentFile: string;
   } | null>(null);
   const [socialAccounts, setSocialAccounts] = useState<CiSocialAccount[]>([]);
@@ -573,7 +574,12 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
         : (['youtube', 'tiktok'] as CiPlatformId[]);
 
     setUploadingLocalVideo(true);
-    setBatchUploadProgress({ done: 0, total: files.length, currentFile: files[0]?.name || '' });
+    setBatchUploadProgress({
+      done: 0,
+      total: files.length,
+      percent: 0,
+      currentFile: files[0]?.name || '',
+    });
     setErrorMsg('');
     setNoticeMsg('');
 
@@ -586,10 +592,18 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
         setBatchUploadProgress({
           done: i,
           total: files.length,
+          percent: 0,
           currentFile: file.name || `video_${i + 1}.mp4`,
         });
         try {
-          const uploaded = await uploadLocalVideoForCiContent(file);
+          const uploaded = await uploadLocalVideoForCiContent(file, (percent) => {
+            setBatchUploadProgress({
+              done: i,
+              total: files.length,
+              percent,
+              currentFile: file.name || `video_${i + 1}.mp4`,
+            });
+          });
           const cleanTitle =
             (uploaded.localFileName || file.name || '')
               .replace(/\.[^/.]+$/, '')
@@ -1309,7 +1323,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
               </div>
               <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
                 {batchUploadProgress
-                  ? `Đang tải lên (${batchUploadProgress.done}/${batchUploadProgress.total}): ${batchUploadProgress.currentFile}`
+                  ? `Đang tải lên (${batchUploadProgress.done + 1}/${batchUploadProgress.total} · ${batchUploadProgress.percent}%): ${batchUploadProgress.currentFile}`
                   : 'Chỉ cần chọn đúng dự án cần lưu trữ và chọn hàng loạt video trên máy — hệ thống tự nhận tên file, thời lượng, khung hình và lưu thẳng vào Thư viện.'}
               </p>
             </div>
@@ -1341,7 +1355,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 )}
                 <span>
                   {batchUploadProgress
-                    ? `Đang tải ${batchUploadProgress.done}/${batchUploadProgress.total}...`
+                    ? `Đang tải ${batchUploadProgress.done + 1}/${batchUploadProgress.total} (${batchUploadProgress.percent}%)`
                     : 'Chọn nhiều video từ máy tính'}
                 </span>
               </button>
@@ -1581,14 +1595,14 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                   )}
                   <span>
                     {batchUploadProgress
-                      ? `Đang tải (${batchUploadProgress.done}/${batchUploadProgress.total})...`
+                      ? `Đang tải ${batchUploadProgress.done + 1}/${batchUploadProgress.total} (${batchUploadProgress.percent}%)`
                       : 'Chọn tệp video trên máy tính'}
                   </span>
                 </button>
               </div>
               {batchUploadProgress && (
                 <p className="text-[11px] text-cyan-600 dark:text-cyan-300 truncate">
-                  Đang xử lý: {batchUploadProgress.currentFile}
+                  Đang xử lý ({batchUploadProgress.percent}%): {batchUploadProgress.currentFile}
                 </p>
               )}
             </div>

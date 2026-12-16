@@ -851,7 +851,45 @@ export async function syncStudioVideosToCiContent(projectId?: string | null): Pr
   return res.data || { importedCount: 0, totalStudioFound: 0, items: [] };
 }
 
-export async function uploadLocalVideoForCiContent(file: File): Promise<{
+const CI_UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB chunks (safely below Cloud Run's 32 MiB HTTP/1.1 limit)
+
+async function postCiChunkWithRetry(
+  url: string,
+  slice: Blob,
+  ownerId: string,
+  maxRetries = 2
+): Promise<Response> {
+  let lastErr: any;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-CI-Owner-Id': ownerId,
+        },
+        body: slice,
+      });
+      if (res.status >= 500 && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        continue;
+      }
+    }
+  }
+  throw lastErr || new Error('Mất kết nối mạng khi tải đoạn video lên máy chủ.');
+}
+
+export async function uploadLocalVideoForCiContent(
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<{
   storedFileName: string;
   mediaUrl: string;
   localFileName: string;
@@ -860,27 +898,106 @@ export async function uploadLocalVideoForCiContent(file: File): Promise<{
   fileSize: number;
 }> {
   const ownerId = getActiveCiOwnerId();
-  const res = await fetch(`${API_BASE}/content/upload-local-video`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'X-File-Name': encodeURIComponent(file.name || 'video.mp4'),
-      'X-CI-Owner-Id': ownerId,
-    },
-    body: file,
-  });
-  const parsed = (await res.json().catch(() => ({}))) as CiApiResponse<{
+  type UploadVideoResult = {
     storedFileName: string;
     mediaUrl: string;
     localFileName: string;
     durationSec: number | null;
     aspectRatio: CiAspectRatio;
     fileSize: number;
-  }>;
-  if (!res.ok || !parsed?.ok || !parsed.data) {
-    throw new Error(parsed?.error?.message || `Lỗi tải lên tệp video (HTTP ${res.status})`);
+  };
+
+  // Fast path for small files <= 4 MiB
+  if (file.size <= CI_UPLOAD_CHUNK_SIZE) {
+    const res = await fetch(`${API_BASE}/content/upload-local-video`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name || 'video.mp4'),
+        'X-CI-Owner-Id': ownerId,
+      },
+      body: file,
+    });
+    const parsed = (await res.json().catch(() => ({}))) as CiApiResponse<UploadVideoResult>;
+    if (!res.ok || !parsed?.ok || !parsed.data) {
+      throw new Error(parsed?.error?.message || `Lỗi tải lên tệp video (HTTP ${res.status})`);
+    }
+    onProgress?.(100);
+    return parsed.data;
   }
-  return parsed.data;
+
+  // Chunked upload for files > 4 MiB (prevents HTTP 413 Payload Too Large on Cloud Run)
+  onProgress?.(0);
+  const initRes = await fetch(`${API_BASE}/content/upload-local-video/init`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CI-Owner-Id': ownerId,
+    },
+    body: JSON.stringify({ fileName: file.name || 'video.mp4', fileSize: file.size }),
+  });
+  const initParsed = (await initRes.json().catch(() => ({}))) as CiApiResponse<{
+    uploadId: string;
+    storedFileName: string;
+    localFileName: string;
+  }>;
+  if (!initRes.ok || !initParsed?.ok || !initParsed.data?.uploadId) {
+    throw new Error(
+      initParsed?.error?.message || `Không thể khởi tạo tải lên (HTTP ${initRes.status})`
+    );
+  }
+
+  const { uploadId } = initParsed.data;
+  try {
+    let offset = 0;
+    let chunkIndex = 0;
+    while (offset < file.size) {
+      const end = Math.min(file.size, offset + CI_UPLOAD_CHUNK_SIZE);
+      const slice = file.slice(offset, end);
+      const chunkRes = await postCiChunkWithRetry(
+        `${API_BASE}/content/upload-local-video/${encodeURIComponent(uploadId)}/chunk?index=${chunkIndex}`,
+        slice,
+        ownerId
+      );
+      const chunkParsed = (await chunkRes.json().catch(() => ({}))) as CiApiResponse<{
+        receivedBytes: number;
+      }>;
+      if (!chunkRes.ok || !chunkParsed?.ok) {
+        throw new Error(
+          chunkParsed?.error?.message || `Lỗi tải đoạn #${chunkIndex + 1} (HTTP ${chunkRes.status})`
+        );
+      }
+      offset = end;
+      chunkIndex += 1;
+      onProgress?.(Math.min(95, Math.round((offset / file.size) * 95)));
+    }
+
+    const completeRes = await fetch(
+      `${API_BASE}/content/upload-local-video/${encodeURIComponent(uploadId)}/complete`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CI-Owner-Id': ownerId,
+        },
+        body: JSON.stringify({}),
+      }
+    );
+    const completeParsed = (await completeRes.json().catch(() => ({}))) as CiApiResponse<UploadVideoResult>;
+    if (!completeRes.ok || !completeParsed?.ok || !completeParsed.data) {
+      throw new Error(
+        completeParsed?.error?.message || `Không thể hoàn tất lưu video (HTTP ${completeRes.status})`
+      );
+    }
+    onProgress?.(100);
+    return completeParsed.data;
+  } catch (err) {
+    void fetch(`${API_BASE}/content/upload-local-video/${encodeURIComponent(uploadId)}`, {
+      method: 'DELETE',
+      headers: { 'X-CI-Owner-Id': ownerId },
+    }).catch(() => {});
+    throw err;
+  }
 }
 
 export async function ingestDownloadJobToCiContent(payload: {
