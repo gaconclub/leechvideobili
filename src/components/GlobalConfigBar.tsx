@@ -20,6 +20,7 @@ import {
   WATERMARK_PRESETS,
   WatermarkMode,
 } from '../types/bilibili';
+import type { CiProject } from '../types/channelIntelligence';
 import { VideoTransformEditor } from './VideoTransformModal';
 import { BatchLocalizationEditor } from './BatchLocalizationModal';
 
@@ -56,6 +57,9 @@ interface GlobalConfigBarProps {
   onPickFolder: () => void;
   onClearFolder: () => void;
   onApplyToAll: () => void;
+  ciProjects?: CiProject[];
+  batchCiProjectId?: string;
+  onChangeBatchCiProjectId?: (projectId: string) => void;
 }
 
 type ConfigSubTab = 'output' | 'transform' | 'localization';
@@ -91,6 +95,9 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
   onPickFolder,
   onClearFolder,
   onApplyToAll,
+  ciProjects = [],
+  batchCiProjectId = '',
+  onChangeBatchCiProjectId,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<ConfigSubTab>('output');
   const [isExpanded, setIsExpanded] = useState(false);
@@ -476,6 +483,28 @@ export const GlobalConfigBar: React.FC<GlobalConfigBarProps> = ({
                     ? `Đang lưu vào: ${folderName}${subfolderName ? `/${subfolderName}` : ''}`
                     : `Xuất ZIP theo thư mục "${subfolderName || 'BiliBatch_Downloads'}"`}
                 </p>
+              )}
+
+              {onChangeBatchCiProjectId && (
+                <div className="pt-2 border-t border-slate-200/80 dark:border-white/10 flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <label htmlFor="storage-ci-project" className="text-slate-500 dark:text-slate-400 shrink-0">
+                    Dự án CI-07
+                  </label>
+                  <select
+                    id="storage-ci-project"
+                    value={batchCiProjectId}
+                    onChange={(e) => onChangeBatchCiProjectId(e.target.value)}
+                    className="flex-1 min-w-0 rounded-xl bg-white dark:bg-[#131a35] border border-slate-200 dark:border-slate-400/20 px-2.5 py-1.5 text-slate-900 dark:text-white font-medium focus:border-emerald-400 focus:outline-none cursor-pointer"
+                    title="Video tải xong sẽ tự động phân tích nội dung và xếp vào dự án này trong CI-07"
+                  >
+                    <option value="">Chưa gán dự án (vẫn lưu vào CI-07)</option>
+                    {ciProjects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        Dự án: {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               )}
             </div>
           </div>

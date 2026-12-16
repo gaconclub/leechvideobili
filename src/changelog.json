@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.83",
+    "date": "16/12/2026",
+    "title": "feat(ci): integrate channel intelligence with download queue and projects",
+    "changes": [
+      "feat(ci): integrate channel intelligence with download queue and projects"
+    ]
+  },
+  {
     "version": "1.0.82",
     "date": "15/12/2026",
     "title": "feat[server]: add batch download integration to channel intelligence module",

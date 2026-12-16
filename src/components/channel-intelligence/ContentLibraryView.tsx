@@ -1196,8 +1196,19 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 Chưa có nội dung nào phù hợp bộ lọc.
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Hãy bấm &ldquo;Đồng bộ video từ Studio&rdquo;, &ldquo;AI Lập kế hoạch loạt tập&rdquo; hoặc &ldquo;Thêm video / Ý tưởng&rdquo; để bắt đầu.
+                Video tải xong từ <strong>Tải hàng loạt</strong> hoặc <strong>CI-03 Phân tích kênh</strong> sẽ tự động hiển thị tại đây. Bạn cũng có thể bấm &ldquo;Thêm video / Ý tưởng&rdquo; để chọn tệp video có sẵn trên máy tính.
               </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddForm(true);
+                  setShowAiPlanForm(false);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-800 dark:text-cyan-100 text-xs font-bold cursor-pointer transition"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>Chọn tệp video trên máy tính</span>
+              </button>
             </div>
           ) : (
             <div className="divide-y divide-slate-200/80 dark:divide-white/10 max-h-[680px] overflow-y-auto">
