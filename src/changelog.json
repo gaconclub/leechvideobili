@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.85",
+    "version": "1.0.86",
     "date": "16/12/2026",
-    "title": "feat: add download history tracking and status resolution utils",
+    "title": "feat(ai): add image attachment support for Muse2API chat streams",
     "changes": [
-      "feat: add download history tracking and status resolution utils"
+      "feat(ai): add image attachment support for Muse2API chat streams"
     ]
   },
   {

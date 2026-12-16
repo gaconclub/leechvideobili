@@ -910,6 +910,7 @@ export async function chatWithMuse2ApiSparkFailover(
     timeoutSec?: number;
     label?: string;
     preferredAccountId?: string;
+    attachments?: string[];
     onRotateNotice?: (accountLabel: string, attempt: number, total: number) => void;
   }
 ): Promise<{ text: string; accountId?: string; accountLabel: string }> {
@@ -954,7 +955,7 @@ export async function chatWithMuse2ApiSparkFailover(
   if (pool.length === 0) {
     if (status.ready && status.accountsCount > 0) {
       // Proxy/gateway mode without detailed /admin/accounts list: let server auto-route
-      const text = await chatWithMuse2ApiSpark(messages, opts?.timeoutSec);
+      const text = await chatWithMuse2ApiSpark(messages, opts?.timeoutSec, opts?.attachments);
       return { text, accountLabel: 'Muse Auto' };
     }
     throw new Error(
@@ -983,7 +984,7 @@ export async function chatWithMuse2ApiSparkFailover(
     const acc = ordered[idx];
     try {
       opts?.onRotateNotice?.(acc.label, idx + 1, ordered.length);
-      const text = await chatWithMuse2ApiSpark(messages, opts?.timeoutSec, undefined, acc.id);
+      const text = await chatWithMuse2ApiSpark(messages, opts?.timeoutSec, opts?.attachments, acc.id);
       museSparkCooldownUntil.delete(acc.id);
       return { text, accountId: acc.id, accountLabel: acc.label };
     } catch (err: any) {
@@ -1001,7 +1002,7 @@ export async function chatWithMuse2ApiSparkFailover(
   }
 
   throw new Error(
-    `Tất cả ${ordered.length} tài khoản AI Muse đều gặp lỗi khi dịch: ${String(
+    `Tất cả ${ordered.length} tài khoản AI Muse đều gặp lỗi khi xử lý: ${String(
       lastErr?.message || lastErr || 'Không xác định'
     )}`
   );

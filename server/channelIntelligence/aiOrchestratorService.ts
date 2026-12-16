@@ -4,6 +4,7 @@ import {
   getGeminiPoolSummary,
   resolveChairmanGeminiAccount,
 } from '../geminiPool';
+import { chatWithMuse2ApiSparkFailover } from '../muse2api';
 import type {
   CiAgentId,
   CiAiTask,
@@ -27,6 +28,98 @@ import {
 
 const VALID_AGENTS = new Set<CiAgentId>(CI_AGENTS.map((a) => a.id));
 const activeTaskCancelSet = new Set<string>();
+
+export function parseLooseJsonObject<T>(rawText: string): T {
+  const cleaned = String(rawText || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/```(?:json)?\s*([\s\S]*?)```/gi, '$1')
+    .trim();
+
+  if (!cleaned) {
+    throw new Error('Phản hồi AI rỗng, không có dữ liệu JSON.');
+  }
+
+  try {
+    const direct = JSON.parse(cleaned);
+    if (direct && typeof direct === 'object') return direct as T;
+  } catch {
+    // scan for outermost balanced JSON object
+  }
+
+  const start = cleaned.indexOf('{');
+  if (start === -1) {
+    throw new Error(`AI không trả về đối tượng JSON hợp lệ: ${cleaned.slice(0, 120)}`);
+  }
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+
+  for (let i = start; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+
+  const candidate = (
+    end !== -1 ? cleaned.slice(start, end + 1) : cleaned.slice(start, cleaned.lastIndexOf('}') + 1)
+  ).trim();
+  if (!candidate) {
+    throw new Error('Không tách được khối JSON từ phản hồi AI.');
+  }
+
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    const noTrailingComma = candidate.replace(/,\s*([}\]])/g, '$1');
+    return JSON.parse(noTrailingComma) as T;
+  }
+}
+
+function summarizeResponseSchema(schema: Record<string, unknown>, depth = 0): string {
+  if (!schema || typeof schema !== 'object') return 'object';
+  const props = (schema as any).properties;
+  if (props && typeof props === 'object' && depth < 3) {
+    const entries = Object.entries(props).map(([k, v]: [string, any]) => {
+      const t = String(v?.type || 'string').toLowerCase();
+      if (t === 'object' && v?.properties) {
+        return `"${k}": ${summarizeResponseSchema(v, depth + 1)}`;
+      }
+      if (t === 'array' && v?.items) {
+        const itemDesc = v.items?.properties
+          ? summarizeResponseSchema(v.items, depth + 1)
+          : String(v.items?.type || 'string').toLowerCase();
+        return `"${k}": [${itemDesc}]`;
+      }
+      if (Array.isArray(v?.enum)) {
+        return `"${k}": ${v.enum.map((x: unknown) => JSON.stringify(x)).join('|')}`;
+      }
+      return `"${k}": ${t}`;
+    });
+    return `{ ${entries.join(', ')} }`;
+  }
+  return String((schema as any).type || 'object').toLowerCase();
+}
 
 function resolveModelCandidatesForAgent(
   ownerId: string,
@@ -90,16 +183,48 @@ export async function callGeminiStructuredJson<T>(params: {
     } catch (err: any) {
       lastError = err;
       const msg = String(err?.message || err || '');
-      if (msg.includes('Chưa phát hiện tài khoản Gemini API')) {
-        throw err;
-      }
       console.warn(`[CI Orchestrator] Model ${modelName} failed for ${params.agent}:`, msg.slice(0, 220));
+      if (msg.includes('Chưa phát hiện tài khoản Gemini API')) {
+        break;
+      }
     }
+  }
+
+  // Automatic failover to AI Muse (muse-spark) when Gemini keys hit 503/429 or are missing
+  try {
+    console.warn(
+      `[CI Orchestrator] Gemini lỗi/hết hạn mức (${params.label}) -> Tự động chuyển sang AI Muse (muse-spark)...`
+    );
+    const schemaHint = summarizeResponseSchema(params.responseSchema);
+    const museRes = await chatWithMuse2ApiSparkFailover(
+      [
+        {
+          role: 'system',
+          content: `${params.systemInstruction}\n\nQUY ĐỊNH ĐẦU RA BẮT BUỘC: Chỉ trả về DUY NHẤT 1 đối tượng JSON thuần túy hợp lệ (không markdown, không lời giải thích thêm) khớp đúng cấu trúc:\n${schemaHint}`,
+        },
+        {
+          role: 'user',
+          content: `${params.prompt}\n\nLưu ý: Chỉ trả về JSON hợp lệ theo cấu trúc: ${schemaHint}`,
+        },
+      ],
+      {
+        timeoutSec: 120,
+        label: `muse-fallback:${params.label}`,
+      }
+    );
+    const parsed = parseLooseJsonObject<T>(museRes.text);
+    return {
+      data: parsed,
+      modelUsed: 'muse-spark (AI Muse)',
+      keyLabel: museRes.accountLabel || 'AI Muse',
+    };
+  } catch (museErr: any) {
+    console.warn(`[CI Orchestrator] AI Muse fallback failed (${params.label}):`, String(museErr?.message || museErr));
   }
 
   throw new Error(
     lastError?.message ||
-      'Không thể thực thi tác vụ AI qua Gemini API lúc này. Vui lòng kiểm tra tài khoản Gemini trong Cài đặt.'
+      'Không thể thực thi tác vụ AI qua Gemini API hoặc AI Muse lúc này. Vui lòng kiểm tra tài khoản Gemini hoặc Muse2API trong Cài đặt.'
   );
 }
 

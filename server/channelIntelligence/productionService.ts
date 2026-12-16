@@ -3,8 +3,8 @@ import os from 'os';
 import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { GoogleGenAI, Type } from '@google/genai';
-import { executeWithGeminiKeyFailover } from '../geminiPool';
+import { Type } from '@google/genai';
+import { chatWithMuse2ApiSparkFailover } from '../muse2api';
 import type {
   CiAspectRatio,
   CiContentItem,
@@ -15,7 +15,7 @@ import type {
   CiPlatformCopyVariant,
   CiPlatformId,
 } from '../../src/types/channelIntelligence';
-import { callGeminiStructuredJson } from './aiOrchestratorService';
+import { callGeminiStructuredJson, parseLooseJsonObject } from './aiOrchestratorService';
 import { buildProjectContextBlock, SPECIALIST_AGENT_PROMPTS } from './prompts';
 import {
   addCiMemory,
@@ -1335,10 +1335,18 @@ export async function analyzeDownloadedVideoAndIngest(params: {
   });
 
   try {
+    const selectedFrames =
+      keyframes.length <= 3
+        ? keyframes
+        : [keyframes[0], keyframes[Math.floor(keyframes.length / 2)], keyframes[keyframes.length - 1]];
+    const frameAttachments = selectedFrames.map(
+      (frame) => `data:${frame.mimeType};base64,${frame.base64}`
+    );
+
     const promptText = [
       `Bạn là chuyên gia biên tập & tối ưu SEO video đa nền tảng (${language}).`,
-      keyframes.length > 0
-        ? `Hãy quan sát kỹ ${keyframes.length} khung hình trích xuất theo trình tự từ đầu đến cuối video này kết hợp thông tin nguồn bên dưới để hiểu nội dung thực tế bên trong video.`
+      frameAttachments.length > 0
+        ? `Hãy quan sát kỹ ${frameAttachments.length} khung hình trích xuất từ đầu, giữa và cuối video này kết hợp thông tin nguồn bên dưới để hiểu nội dung thực tế bên trong video.`
         : 'Hãy phân tích thông tin tệp media và bối cảnh bên dưới để đề xuất bộ tiêu đề, mô tả và hashtag thu hút.',
       '',
       `Thông tin video tải xuống:`,
@@ -1349,95 +1357,54 @@ export async function analyzeDownloadedVideoAndIngest(params: {
       `- Ngôn ngữ đầu ra bắt buộc: ${language}`,
       projectContext ? `\nNgữ cảnh dự án kênh đích:\n${projectContext}` : '',
       '',
-      'Hãy trả về JSON hợp lệ gồm:',
-      '1. title: Tiêu đề hấp dẫn, tự nhiên, sát nội dung thực tế thấy trong video (tối đa 120 ký tự).',
-      '2. description: Mô tả chi tiết nội dung video, tóm tắt bối cảnh/diễn biến chính + lời kêu gọi hành động.',
-      '3. hashtags: Mảng 6-10 hashtag chuẩn SEO bắt đầu bằng #.',
-      '4. hook: Câu mở đầu 3 giây đầu gây tò mò.',
-      '5. cta: Lời kêu gọi tương tác cuối video.',
-      '6. youtube, tiktok, facebook: Bộ tối ưu riêng cho từng nền tảng (title, description, hashtags, pinnedComment, thumbnailConcept).',
+      'CHỈ trả về DUY NHẤT 1 đối tượng JSON thuần túy hợp lệ (không markdown, không giải thích ngoài JSON) gồm đúng các trường sau:',
+      '{',
+      '  "title": "Tiêu đề hấp dẫn, tự nhiên, sát nội dung thực tế trong video (tối đa 120 ký tự)",',
+      '  "description": "Mô tả chi tiết nội dung video, tóm tắt diễn biến chính + lời kêu gọi hành động",',
+      '  "hashtags": ["#hashtag1", "#hashtag2", "... (6-10 hashtag chuẩn SEO)"],',
+      '  "hook": "Câu mở đầu 3 giây đầu gây tò mò",',
+      '  "cta": "Lời kêu gọi tương tác cuối video",',
+      '  "youtube": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." },',
+      '  "tiktok": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." },',
+      '  "facebook": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." }',
+      '}',
     ]
       .filter(Boolean)
       .join('\n');
 
-    const variantJsonSchema = {
-      type: 'object',
-      properties: {
-        title: { type: 'string' },
-        description: { type: 'string' },
-        hashtags: { type: 'array', items: { type: 'string' } },
-        pinnedComment: { type: 'string' },
-        thumbnailConcept: { type: 'string' },
-      },
-      required: ['title', 'description', 'hashtags', 'pinnedComment', 'thumbnailConcept'],
-    };
+    console.log(
+      `[CI-07 Video Content Analysis] Điều phối trực tiếp qua AI Muse (muse-spark): ${rawTitle.slice(0, 48)} (frames=${frameAttachments.length})...`
+    );
 
-    const jsonSchema = {
-      type: 'object',
-      properties: {
-        title: { type: 'string' },
-        description: { type: 'string' },
-        hashtags: { type: 'array', items: { type: 'string' } },
-        hook: { type: 'string' },
-        cta: { type: 'string' },
-        youtube: variantJsonSchema,
-        tiktok: variantJsonSchema,
-        facebook: variantJsonSchema,
-      },
-      required: ['title', 'description', 'hashtags', 'hook', 'cta', 'youtube', 'tiktok', 'facebook'],
-    };
-
-    const exec = await executeWithGeminiKeyFailover(
-      async ({ account }) => {
-        const ai = new GoogleGenAI({
-          apiKey: account.apiKey,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        });
-        const inputParts: Array<
-          | { type: 'text'; text: string }
-          | { type: 'image'; mime_type: string; data: string }
-        > = [{ type: 'text', text: promptText }];
-        for (const frame of keyframes) {
-          inputParts.push({
-            type: 'image',
-            mime_type: frame.mimeType,
-            data: frame.base64,
-          });
-        }
-        const interaction = await ai.interactions.create({
-          model: 'gemini-4-hydrogen',
-          system_instruction: SPECIALIST_AGENT_PROMPTS.PUBLISHING_MANAGER,
-          input: inputParts,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: jsonSchema,
-          },
-          store: false,
-        });
-        const textOut = interaction.output_text?.trim();
-        if (!textOut) {
-          throw new Error('Gemini không trả về dữ liệu phân tích JSON.');
-        }
-        return JSON.parse(textOut) as {
-          title: string;
-          description: string;
-          hashtags: string[];
-          hook: string;
-          cta: string;
-          youtube: CiPlatformCopyVariant;
-          tiktok: CiPlatformCopyVariant;
-          facebook: CiPlatformCopyVariant;
-        };
-      },
+    const museRes = await chatWithMuse2ApiSparkFailover(
+      [
+        {
+          role: 'system',
+          content: `${SPECIALIST_AGENT_PROMPTS.PUBLISHING_MANAGER}\n\nBẮT BUỘC: Chỉ trả về 1 đối tượng JSON thuần túy hợp lệ, không kèm văn bản giải thích bên ngoài JSON.`,
+        },
+        {
+          role: 'user',
+          content: promptText,
+        },
+      ],
       {
+        timeoutSec: 120,
         label: `CI-07 Video Content Analysis: ${rawTitle.slice(0, 32)}`,
-        distributeKeys: true,
-        transientRetries: 1,
+        attachments: frameAttachments.length > 0 ? frameAttachments : undefined,
       }
     );
 
-    const parsed = exec.result;
+    const parsed = parseLooseJsonObject<{
+      title: string;
+      description: string;
+      hashtags: string[];
+      hook: string;
+      cta: string;
+      youtube: CiPlatformCopyVariant;
+      tiktok: CiPlatformCopyVariant;
+      facebook: CiPlatformCopyVariant;
+    }>(museRes.text);
+
     const normTags = (arr: unknown): string[] =>
       Array.isArray(arr)
         ? arr
@@ -1470,9 +1437,9 @@ export async function analyzeDownloadedVideoAndIngest(params: {
       },
     };
     aiAnalyzed = true;
-    aiModelLabel = 'gemini-4-hydrogen';
+    aiModelLabel = `muse-spark (AI Muse${museRes.accountLabel ? ` · ${museRes.accountLabel}` : ''})`;
   } catch (err: any) {
-    console.warn('[CI-07 Video Ingest] AI analysis fallback used:', String(err?.message || err));
+    console.warn('[CI-07 Video Ingest] AI Muse analysis fallback used:', String(err?.message || err));
   }
 
   const created = createContentItemValidated({
@@ -1506,7 +1473,7 @@ export async function analyzeDownloadedVideoAndIngest(params: {
         dataSource: 'user_input',
         confidenceScore: 70,
         limitations: [
-          'Chưa phân tích sâu nội dung khung hình bằng Gemini (đã dùng tiêu đề và thông tin gốc từ video tải về). Bạn có thể chỉnh sửa trực tiếp hoặc bấm "AI Đóng gói Metadata".',
+          'Chưa phân tích sâu nội dung khung hình bằng AI Muse (đã dùng tiêu đề và thông tin gốc từ video tải về). Bạn có thể chỉnh sửa trực tiếp hoặc bấm "AI Đóng gói Metadata".',
         ],
       },
     });
