@@ -218,8 +218,14 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   // Local file upload & direct publish state
   const editFileInputRef = useRef<HTMLInputElement | null>(null);
   const newFileInputRef = useRef<HTMLInputElement | null>(null);
+  const batchLocalFilesInputRef = useRef<HTMLInputElement | null>(null);
   const directPublishBoxRef = useRef<HTMLDivElement | null>(null);
   const [uploadingLocalVideo, setUploadingLocalVideo] = useState(false);
+  const [batchUploadProgress, setBatchUploadProgress] = useState<{
+    done: number;
+    total: number;
+    currentFile: string;
+  } | null>(null);
   const [socialAccounts, setSocialAccounts] = useState<CiSocialAccount[]>([]);
   const [selectedDirectAccountIds, setSelectedDirectAccountIds] = useState<string[]>([]);
   const [directVisibility, setDirectVisibility] = useState<CiPublishVisibility>('public');
@@ -549,10 +555,109 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
     }
   };
 
-  const handlePickLocalVideoForNew = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const uploadMultipleLocalVideosToProject = async (
+    files: File[],
+    targetProjectId: string
+  ) => {
+    if (!files || files.length === 0) return;
+    const resolvedProjectId = targetProjectId || null;
+    const targetProject = resolvedProjectId
+      ? projects.find((p) => p.id === resolvedProjectId) || null
+      : null;
+    const resolvedLang = targetProject?.primaryLanguage || 'Tiếng Việt';
+    const resolvedPlatforms =
+      newPlatforms.length > 0
+        ? newPlatforms
+        : targetProject?.platforms?.length
+        ? targetProject.platforms
+        : (['youtube', 'tiktok'] as CiPlatformId[]);
+
+    setUploadingLocalVideo(true);
+    setBatchUploadProgress({ done: 0, total: files.length, currentFile: files[0]?.name || '' });
+    setErrorMsg('');
+    setNoticeMsg('');
+
+    const createdIds: string[] = [];
+    const failedFiles: string[] = [];
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        setBatchUploadProgress({
+          done: i,
+          total: files.length,
+          currentFile: file.name || `video_${i + 1}.mp4`,
+        });
+        try {
+          const uploaded = await uploadLocalVideoForCiContent(file);
+          const cleanTitle =
+            (uploaded.localFileName || file.name || '')
+              .replace(/\.[^/.]+$/, '')
+              .replace(/[_]+/g, ' ')
+              .trim() || uploaded.localFileName || `Video ${i + 1}`;
+          const created = await createCiContentItem({
+            projectId: resolvedProjectId,
+            sourceModule: newSource || 'manual',
+            title: cleanTitle,
+            aspectRatio: uploaded.aspectRatio || newAspect,
+            durationSec: uploaded.durationSec,
+            language: resolvedLang,
+            targetPlatforms: resolvedPlatforms,
+            mediaUrl: uploaded.mediaUrl,
+            localFileName: uploaded.localFileName,
+            workflowStatus: 'approved',
+          });
+          createdIds.push(created.id);
+        } catch (err: any) {
+          failedFiles.push(`${file.name}: ${err?.message || 'Lỗi tải lên'}`);
+        }
+      }
+
+      if (createdIds.length > 0) {
+        setSelectedId(createdIds[0]);
+        setShowAddForm(false);
+        setFilterReadiness('all');
+        if (filterProject !== 'all') {
+          const expectedFilter = resolvedProjectId || 'unassigned';
+          if (filterProject !== expectedFilter) {
+            setFilterProject(expectedFilter);
+          }
+        }
+        await loadAll();
+        onDataChanged();
+        const projLabel = targetProject ? `"${targetProject.name}"` : 'Chưa gán dự án';
+        setNoticeMsg(
+          `Đã tải lên thành công ${createdIds.length}/${files.length} video từ máy tính vào dự án ${projLabel}.`
+        );
+      }
+
+      if (failedFiles.length > 0) {
+        setErrorMsg(
+          `Không thể tải lên ${failedFiles.length} tệp: ${failedFiles.slice(0, 3).join(' | ')}`
+        );
+      }
+    } finally {
+      setBatchUploadProgress(null);
+      setUploadingLocalVideo(false);
+    }
+  };
+
+  const handlePickBatchLocalVideos = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []) as File[];
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
+    await uploadMultipleLocalVideosToProject(files, newProjectId);
+  };
+
+  const handlePickLocalVideoForNew = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []) as File[];
+    e.target.value = '';
+    if (files.length === 0) return;
+    if (files.length > 1) {
+      await uploadMultipleLocalVideosToProject(files, newProjectId);
+      return;
+    }
+    const file = files[0];
     setUploadingLocalVideo(true);
     setErrorMsg('');
     try {
@@ -990,9 +1095,26 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
             />
           </div>
 
+          <input
+            ref={batchLocalFilesInputRef}
+            type="file"
+            accept="video/*"
+            multiple
+            onChange={handlePickBatchLocalVideos}
+            className="hidden"
+          />
+
           <select
             value={filterProject}
-            onChange={(e) => setFilterProject(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setFilterProject(val);
+              if (val === 'unassigned') {
+                setNewProjectId('');
+              } else if (val !== 'all') {
+                setNewProjectId(val);
+              }
+            }}
             className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white"
           >
             <option value="all">Tất cả dự án kênh</option>
@@ -1177,10 +1299,59 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
               Đóng
             </button>
           </div>
+
+          {/* Tải nhanh nhiều video từ máy tính (chỉ cần chọn Dự án) */}
+          <div className="rounded-xl bg-cyan-500/8 border border-cyan-500/25 p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-cyan-800 dark:text-cyan-200 flex items-center gap-1.5">
+                <Upload className="w-3.5 h-3.5 shrink-0" />
+                <span>Tải lên nhiều video từ máy tính cùng lúc</span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                {batchUploadProgress
+                  ? `Đang tải lên (${batchUploadProgress.done}/${batchUploadProgress.total}): ${batchUploadProgress.currentFile}`
+                  : 'Chỉ cần chọn đúng dự án cần lưu trữ và chọn hàng loạt video trên máy — hệ thống tự nhận tên file, thời lượng, khung hình và lưu thẳng vào Thư viện.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <select
+                value={newProjectId}
+                disabled={uploadingLocalVideo}
+                onChange={(e) => setNewProjectId(e.target.value)}
+                aria-label="Dự án lưu trữ khi tải lên hàng loạt"
+                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/15 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="">Chưa gán dự án</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={uploadingLocalVideo}
+                onClick={() => batchLocalFilesInputRef.current?.click()}
+                className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/45 text-cyan-900 dark:text-cyan-100 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition"
+              >
+                {uploadingLocalVideo ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FolderOpen className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {batchUploadProgress
+                    ? `Đang tải ${batchUploadProgress.done}/${batchUploadProgress.total}...`
+                    : 'Chọn nhiều video từ máy tính'}
+                </span>
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
             <div className="md:col-span-2">
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                Tiêu đề video *
+                Tiêu đề video * (dùng khi thêm lẻ 1 video hoặc ý tưởng)
               </label>
               <input
                 type="text"
@@ -1254,6 +1425,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                   ref={newFileInputRef}
                   type="file"
                   accept="video/*"
+                  multiple
                   onChange={handlePickLocalVideoForNew}
                   className="hidden"
                 />
@@ -1262,7 +1434,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                   disabled={uploadingLocalVideo}
                   onClick={() => newFileInputRef.current?.click()}
                   className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
-                  title="Chọn video từ máy tính"
+                  title="Chọn 1 hoặc nhiều video từ máy tính"
                 >
                   {uploadingLocalVideo ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1373,25 +1545,52 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
           </div>
 
           {filteredItems.length === 0 ? (
-            <div className="p-8 text-center space-y-2.5">
+            <div className="p-8 text-center space-y-3">
               <Video className="w-8 h-8 mx-auto text-slate-400" />
               <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                 Chưa có nội dung nào phù hợp bộ lọc.
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Video tải xong từ <strong>Tải hàng loạt</strong> hoặc <strong>CI-03 Phân tích kênh</strong> sẽ tự động hiển thị tại đây. Bạn cũng có thể bấm &ldquo;Thêm video / Ý tưởng&rdquo; để chọn tệp video có sẵn trên máy tính.
+                Video tải xong từ <strong>Tải hàng loạt</strong> hoặc <strong>CI-03 Phân tích kênh</strong> sẽ tự động hiển thị tại đây. Bạn cũng có thể chọn đúng dự án bên dưới rồi tải lên nhiều video từ máy tính cùng lúc.
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowAddForm(true);
-                  setShowAiPlanForm(false);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-800 dark:text-cyan-100 text-xs font-bold cursor-pointer transition"
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>Chọn tệp video trên máy tính</span>
-              </button>
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1">
+                <select
+                  value={newProjectId}
+                  disabled={uploadingLocalVideo}
+                  onChange={(e) => setNewProjectId(e.target.value)}
+                  aria-label="Chọn dự án lưu trữ video"
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-white/15 text-xs text-slate-900 dark:text-white max-w-[220px]"
+                >
+                  <option value="">Chưa gán dự án</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      Dự án: {p.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={uploadingLocalVideo}
+                  onClick={() => batchLocalFilesInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-800 dark:text-cyan-100 text-xs font-bold cursor-pointer transition disabled:opacity-50"
+                >
+                  {uploadingLocalVideo ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {batchUploadProgress
+                      ? `Đang tải (${batchUploadProgress.done}/${batchUploadProgress.total})...`
+                      : 'Chọn tệp video trên máy tính'}
+                  </span>
+                </button>
+              </div>
+              {batchUploadProgress && (
+                <p className="text-[11px] text-cyan-600 dark:text-cyan-300 truncate">
+                  Đang xử lý: {batchUploadProgress.currentFile}
+                </p>
+              )}
             </div>
           ) : (
             <div className="divide-y divide-slate-200/80 dark:divide-white/10 max-h-[680px] overflow-y-auto">
