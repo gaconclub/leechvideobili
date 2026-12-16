@@ -42,6 +42,7 @@ import type {
   CiProject,
   CiProjectTask,
   CiPublishJob,
+  CiPublishScheduleMode,
   CiPublishingStats,
   CiPublishVisibility,
   CiRecommendation,
@@ -910,6 +911,7 @@ export async function directPublishCiContentApi(
     publishHashtags?: string[];
     pinnedComment?: string;
     scheduledAt?: string | null;
+    scheduleMode?: CiPublishScheduleMode;
     executeNow?: boolean;
   }
 ): Promise<{ content: CiContentItem; jobs: CiPublishJob[] }> {
@@ -1094,6 +1096,9 @@ export async function createCiPublishJobApi(payload: {
   publishHashtags?: string[];
   pinnedComment?: string;
   scheduledAt?: string | null;
+  scheduleMode?: CiPublishScheduleMode;
+  confirmNow?: boolean;
+  confirmationNote?: string;
 }): Promise<CiPublishJob> {
   const res = await ciApiFetch<CiPublishJob>('/publishing/jobs', {
     method: 'POST',
@@ -1112,6 +1117,7 @@ export async function updateCiPublishJobApi(
     publishHashtags: string[];
     pinnedComment: string;
     scheduledAt: string | null;
+    scheduleMode: CiPublishScheduleMode;
   }>
 ): Promise<CiPublishJob> {
   const res = await ciApiFetch<CiPublishJob>(`/publishing/jobs/${encodeURIComponent(jobId)}`, {
@@ -1187,6 +1193,38 @@ export async function cancelCiPublishJobApi(jobId: string): Promise<CiPublishJob
 
 export async function deleteCiPublishJobApi(jobId: string): Promise<void> {
   await ciApiFetch(`/publishing/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+}
+
+export async function runCiSchedulerTickApi(): Promise<{
+  checkedCount: number;
+  triggeredTasks: string[];
+  checkedAt: string;
+  publishTick?: {
+    checkedAt: string;
+    dueCount: number;
+    executedCount: number;
+    publishedCount: number;
+    failedCount: number;
+    recoveredCount: number;
+    processedJobIds: string[];
+  };
+}> {
+  return (
+    await ciApiFetch<{
+      checkedCount: number;
+      triggeredTasks: string[];
+      checkedAt: string;
+      publishTick?: {
+        checkedAt: string;
+        dueCount: number;
+        executedCount: number;
+        publishedCount: number;
+        failedCount: number;
+        recoveredCount: number;
+        processedJobIds: string[];
+      };
+    }>('/scheduler/tick', { method: 'POST', body: JSON.stringify({}) })
+  ).data!;
 }
 
 // =========================================================================

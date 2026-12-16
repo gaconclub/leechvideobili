@@ -282,6 +282,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
     setTickingScheduler(true);
     try {
       await ciApiFetch('/scheduler/tick', { method: 'POST' });
+      window.dispatchEvent(new CustomEvent('ci:publish-jobs-changed'));
       await loadDashboard();
     } finally {
       setTickingScheduler(false);
@@ -583,6 +584,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
       {mountedScreens['CI-09'] && (
         <div className={activeScreen === 'CI-09' ? 'block' : 'hidden'}>
           <PublishingCenterView
+            isActive={activeScreen === 'CI-09'}
             onNavigateScreen={setActiveScreen}
             onOpenContentLibrary={handleOpenContentLibrary}
             onDataChanged={loadDashboard}

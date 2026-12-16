@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.87",
+    "version": "1.0.88",
     "date": "16/12/2026",
-    "title": "feat(channel-intelligence): enhance AI video analysis and metadata validation",
+    "title": "feat(channel-intelligence): add background scheduler daemon for publishing jobs",
     "changes": [
-      "feat(channel-intelligence): enhance AI video analysis and metadata validation"
+      "feat(channel-intelligence): add background scheduler daemon for publishing jobs"
     ]
   },
   {

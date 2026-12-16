@@ -1800,6 +1800,64 @@ export function deleteCiPublishJob(ownerId: string, jobId: string): boolean {
   return true;
 }
 
+export function listAllDueScheduledPublishJobs(
+  nowMs = Date.now(),
+  ownerId?: string
+): CiPublishJob[] {
+  const store = loadStore();
+  return store.publishJobs
+    .filter((job) => {
+      if (ownerId && job.ownerId !== ownerId) return false;
+      if (job.status !== 'scheduled' || !job.confirmedByUser) return false;
+      if (!job.scheduledAt) return false;
+      const dueMs = Date.parse(job.scheduledAt);
+      if (!Number.isFinite(dueMs)) return false;
+      return dueMs <= nowMs;
+    })
+    .sort((a, b) => Date.parse(a.scheduledAt || '') - Date.parse(b.scheduledAt || ''));
+}
+
+export function recoverStalePublishingJobs(staleThresholdMs = 15 * 60 * 1000): number {
+  const store = loadStore();
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  let recovered = 0;
+  store.publishJobs = store.publishJobs.map((job): CiPublishJob => {
+    if (job.status !== 'publishing') return job;
+    const updatedMs = Date.parse(job.updatedAt);
+    if (Number.isFinite(updatedMs) && now - updatedMs < staleThresholdMs) {
+      return job;
+    }
+    recovered += 1;
+    const nextStatus: CiPublishJob['status'] =
+      job.confirmedByUser && job.scheduledAt ? 'scheduled' : 'failed';
+    return {
+      ...job,
+      status: nextStatus,
+      lastError:
+        nextStatus === 'failed'
+          ? 'Tác vụ đăng tải bị gián đoạn quá lâu hoặc máy chủ khởi động lại.'
+          : '',
+      publishLogs: [
+        {
+          id: generateCiId('plog'),
+          timestamp: nowIso,
+          level: 'warn' as const,
+          event: 'STALE_JOB_RECOVERED',
+          message:
+            nextStatus === 'scheduled'
+              ? 'Phát hiện tác vụ đang gửi dở khi khởi động lại — tự động đưa lại vào hàng đợi hẹn giờ.'
+              : 'Phát hiện tác vụ bị treo quá 15 phút — đã đánh dấu Thất bại để thử lại.',
+        },
+        ...job.publishLogs,
+      ].slice(0, 40),
+      updatedAt: nowIso,
+    };
+  });
+  if (recovered > 0) saveStore(store);
+  return recovered;
+}
+
 // =========================================================================
 // PHASE 5 STORAGE: CI-10 Performance Snapshots & Insight Reports
 // =========================================================================

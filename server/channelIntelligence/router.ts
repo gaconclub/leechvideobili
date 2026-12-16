@@ -57,6 +57,7 @@ import {
   executePublishJobNow,
   generatePublishScheduleAdviceWithAi,
   rewritePublishJobMetadataWithAi,
+  runDueScheduledPublishJobs,
   runPublishJobPreflight,
   updatePublishJobValidated,
 } from './publishingService';
@@ -529,10 +530,20 @@ export function createChannelIntelligenceRouter(
     return sendOk(res, updated);
   });
 
-  router.post('/scheduler/tick', (req, res) => {
-    const ownerId = resolveOwnerId(req);
-    const result = runScheduledTasksTick(ownerId);
-    return sendOk(res, result);
+  router.post('/scheduler/tick', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const result = runScheduledTasksTick(ownerId);
+      const publishTick = await runDueScheduledPublishJobs({ ownerId });
+      return sendOk(res, { ...result, publishTick });
+    } catch (err: any) {
+      return sendErr(
+        res,
+        500,
+        'SCHEDULER_TICK_ERROR',
+        err?.message || 'Lỗi khi chạy chu kỳ lịch tự động.'
+      );
+    }
   });
 
   router.get('/audit-logs', (req, res) => {
@@ -1196,6 +1207,8 @@ export function createChannelIntelligenceRouter(
         pinnedComment: typeof body.pinnedComment === 'string' ? body.pinnedComment : undefined,
         scheduledAt:
           typeof body.scheduledAt === 'string' ? body.scheduledAt : body.scheduledAt ?? null,
+        scheduleMode:
+          body.scheduleMode === 'platform_native' ? 'platform_native' : 'server_queue',
         executeNow: body.executeNow !== false,
       });
       return sendOk(res, result);
@@ -1332,11 +1345,11 @@ export function createChannelIntelligenceRouter(
     return sendOk(res, job);
   });
 
-  router.post('/publishing/jobs', (req, res) => {
+  router.post('/publishing/jobs', async (req, res) => {
     try {
       const ownerId = resolveOwnerId(req);
       const body = req.body || {};
-      const job = createPublishJobValidated({
+      let job = createPublishJobValidated({
         ownerId,
         contentItemId: String(body.contentItemId || '').trim(),
         socialAccountId: String(body.socialAccountId || '').trim(),
@@ -1348,7 +1361,25 @@ export function createChannelIntelligenceRouter(
         pinnedComment: typeof body.pinnedComment === 'string' ? body.pinnedComment : undefined,
         scheduledAt:
           typeof body.scheduledAt === 'string' ? body.scheduledAt : body.scheduledAt ?? null,
+        scheduleMode:
+          body.scheduleMode === 'platform_native' ? 'platform_native' : 'server_queue',
       });
+      if (body.confirmNow === true) {
+        job = confirmPublishJob({
+          ownerId,
+          jobId: job.id,
+          confirmedByUser: true,
+          confirmationNote:
+            typeof body.confirmationNote === 'string' && body.confirmationNote.trim()
+              ? body.confirmationNote.trim()
+              : job.scheduledAt
+                ? 'Xác nhận lên lịch tự động đăng tải ngay khi khởi tạo lệnh.'
+                : 'Xác nhận sẵn sàng đăng tải ngay khi khởi tạo lệnh.',
+        });
+        if (job.scheduledAt && job.scheduleMode === 'platform_native') {
+          job = await executePublishJobNow(ownerId, job.id);
+        }
+      }
       return res.status(201).json({ ok: true, data: job });
     } catch (err: any) {
       const msg = String(err?.message || 'Không thể tạo lệnh đăng tải.');

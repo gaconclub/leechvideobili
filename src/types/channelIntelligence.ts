@@ -660,6 +660,8 @@ export type CiPublishStatus =
 
 export type CiPublishVisibility = 'public' | 'unlisted' | 'private';
 
+export type CiPublishScheduleMode = 'server_queue' | 'platform_native';
+
 export interface CiPublishPreflightCheck {
   code: string;
   label: string;
@@ -700,6 +702,8 @@ export interface CiPublishJob {
   publishHashtags: string[];
   pinnedComment: string;
   scheduledAt: string | null;
+  scheduleMode?: CiPublishScheduleMode;
+  scheduledOnPlatform?: boolean;
   status: CiPublishStatus;
   preflightPassed: boolean;
   preflightChecks: CiPublishPreflightCheck[];
