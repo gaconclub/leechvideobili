@@ -35,6 +35,7 @@ import {
   createContentItemValidated,
   generatePlatformMetadataPackageWithAi,
   generateProjectContentPlanWithAi,
+  reanalyzeContentItemFromVideoWithAi,
   resolveCiMediaFilePath,
   runContentPrePublishQaCheck,
   saveCiLocalMediaBuffer,
@@ -55,6 +56,7 @@ import {
   directPublishContentToAccounts,
   executePublishJobNow,
   generatePublishScheduleAdviceWithAi,
+  rewritePublishJobMetadataWithAi,
   runPublishJobPreflight,
   updatePublishJobValidated,
 } from './publishingService';
@@ -1121,6 +1123,24 @@ export function createChannelIntelligenceRouter(
     }
   });
 
+  router.post('/content/:id/analyze-video', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const updated = await reanalyzeContentItemFromVideoWithAi({
+        ownerId,
+        contentId: req.params.id,
+        targetLanguage: typeof body.targetLanguage === 'string' ? body.targetLanguage : undefined,
+        customDirection: typeof body.customDirection === 'string' ? body.customDirection : undefined,
+      });
+      return sendOk(res, updated);
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể phân tích lại video bằng AI Muse.');
+      const status = msg.includes('Không tìm thấy') ? 404 : msg.includes('đã xuất bản') ? 400 : 500;
+      return sendErr(res, status, 'CONTENT_VIDEO_ANALYZE_ERROR', msg);
+    }
+  });
+
   router.post('/content/:id/qa-check', async (req, res) => {
     try {
       const ownerId = resolveOwnerId(req);
@@ -1370,6 +1390,24 @@ export function createChannelIntelligenceRouter(
       const msg = String(err?.message || 'Không thể lấy tư vấn khung giờ AI.');
       const status = msg.includes('Không tìm thấy') ? 404 : 500;
       return sendErr(res, status, 'PUBLISH_AI_ADVICE_ERROR', msg);
+    }
+  });
+
+  router.post('/publishing/jobs/:id/ai-rewrite', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const updated = await rewritePublishJobMetadataWithAi({
+        ownerId,
+        jobId: req.params.id,
+        targetLanguage: typeof body.targetLanguage === 'string' ? body.targetLanguage : undefined,
+        customDirection: typeof body.customDirection === 'string' ? body.customDirection : undefined,
+      });
+      return sendOk(res, updated);
+    } catch (err: any) {
+      const msg = String(err?.message || 'Không thể dùng AI phân tích video và viết lại nội dung đăng.');
+      const status = msg.includes('Không tìm thấy') ? 404 : msg.includes('đang chạy') ? 400 : 500;
+      return sendErr(res, status, 'PUBLISH_AI_REWRITE_ERROR', msg);
     }
   });
 

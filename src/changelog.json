@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.86",
+    "version": "1.0.87",
     "date": "16/12/2026",
-    "title": "feat(ai): add image attachment support for Muse2API chat streams",
+    "title": "feat(channel-intelligence): enhance AI video analysis and metadata validation",
     "changes": [
-      "feat(ai): add image attachment support for Muse2API chat streams"
+      "feat(channel-intelligence): enhance AI video analysis and metadata validation"
     ]
   },
   {

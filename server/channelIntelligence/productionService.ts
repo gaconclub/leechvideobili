@@ -5,6 +5,11 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { Type } from '@google/genai';
 import { chatWithMuse2ApiSparkFailover } from '../muse2api';
+import {
+  callLocalOllamaChat,
+  detectLocalAiStatus,
+  transcribeAudioWithLocalWhisper,
+} from '../localAi';
 import type {
   CiAspectRatio,
   CiContentItem,
@@ -12,8 +17,10 @@ import type {
   CiContentQaReport,
   CiContentSourceModule,
   CiContentWorkflowStatus,
+  CiMemoryRecord,
   CiPlatformCopyVariant,
   CiPlatformId,
+  CiProject,
 } from '../../src/types/channelIntelligence';
 import { callGeminiStructuredJson, parseLooseJsonObject } from './aiOrchestratorService';
 import { buildProjectContextBlock, SPECIALIST_AGENT_PROMPTS } from './prompts';
@@ -576,7 +583,8 @@ export async function generatePlatformMetadataPackageWithAi(params: {
     throw new Error('Không tìm thấy video trong thư viện nội dung.');
   }
   const project = item.projectId ? getCiProjectById(params.ownerId, item.projectId) : null;
-  const language = String(params.targetLanguage || item.language || 'Tiếng Việt').trim();
+  const memories = project ? listCiMemories(params.ownerId, project.id) : [];
+  const language = String(params.targetLanguage || item.language || project?.primaryLanguage || 'Tiếng Việt').trim();
   const platforms =
     Array.isArray(params.platforms) && params.platforms.length > 0
       ? normalizePlatforms(params.platforms)
@@ -584,91 +592,71 @@ export async function generatePlatformMetadataPackageWithAi(params: {
       ? item.targetPlatforms
       : (['youtube', 'tiktok', 'facebook'] as CiPlatformId[]);
 
-  const prompt = [
-    `Hãy tạo trọn gói Metadata đăng tải tối ưu riêng biệt cho từng nền tảng (${platforms.join(', ')}) bằng ngôn ngữ "${language}".`,
-    project ? `- Dự án kênh: ${project.name} (Ngách: ${project.niche}, Thị trường: ${project.targetMarket})` : '',
-    `- Tiêu đề làm việc: ${item.title}`,
-    item.contentPillar ? `- Trụ cột nội dung: ${item.contentPillar}` : '',
-    item.workingIdea ? `- Ý tưởng cốt lõi: ${item.workingIdea}` : '',
-    item.scriptHook ? `- Hook 3 giây: ${item.scriptHook}` : '',
-    item.scriptOutline ? `- Dàn ý kịch bản: ${item.scriptOutline.slice(0, 1800)}` : '',
-    `- Tỷ lệ khung hình: ${item.aspectRatio} | Thời lượng: ${item.durationSec ? `${item.durationSec}s` : 'Chưa rõ'}`,
-    '',
-    'Quy chuẩn bắt buộc:',
-    '- YouTube: Tiêu đề SEO rõ lợi ích (<= 70 ký tự lý tưởng), mô tả có cấu trúc rõ ràng + từ khóa tự nhiên, 5–8 hashtag chuẩn, ý tưởng thumbnail tương phản cao, bình luận ghim kéo thảo luận.',
-    '- TikTok: Tiêu đề/caption ngắn gọn kích thích xem hết + thảo luận, 4–6 hashtag đúng ngách (không spam #fyp quá đà), bình luận ghim khơi gợi tranh luận nhẹ.',
-    '- Facebook Reels/Video: Tiêu đề/mô tả tự nhiên thân thiện chia sẻ cộng đồng, 3–5 hashtag, bình luận ghim hỏi ý kiến người xem.',
-    '- Tuyệt đối không giật tít sai sự thật hoặc vi phạm chính sách nền tảng.',
-    '- Viết tự nhiên theo góc nhìn nhà sáng tạo nội dung; TUYỆT ĐỐI không nhắc tên hệ thống nội bộ hay mã agent (ví dụ "AGENT 08", "AI Agent") trong tiêu đề, mô tả hoặc hashtag.',
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const platformVariantSchema = {
-    type: Type.OBJECT,
-    properties: {
-      title: { type: Type.STRING },
-      description: { type: Type.STRING },
-      hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
-      pinnedComment: { type: Type.STRING },
-      thumbnailConcept: { type: Type.STRING },
-    },
-    required: ['title', 'description', 'hashtags', 'pinnedComment', 'thumbnailConcept'],
-  };
-
-  const responseSchema = {
-    type: Type.OBJECT,
-    properties: {
-      refinedHook: { type: Type.STRING },
-      refinedCta: { type: Type.STRING },
-      youtube: platformVariantSchema,
-      tiktok: platformVariantSchema,
-      facebook: platformVariantSchema,
-    },
-    required: ['refinedHook', 'refinedCta', 'youtube', 'tiktok', 'facebook'],
-  };
-
-  const aiRes = await callGeminiStructuredJson<{
-    refinedHook: string;
-    refinedCta: string;
-    youtube: CiPlatformCopyVariant;
-    tiktok: CiPlatformCopyVariant;
-    facebook: CiPlatformCopyVariant;
-  }>({
+  const localVideoPath = resolveContentLocalVideoFile(item.mediaUrl);
+  const analysis = await generateVideoMetadataWithAiMuse({
     ownerId: params.ownerId,
-    agent: 'PUBLISHING_MANAGER',
-    systemInstruction: SPECIALIST_AGENT_PROMPTS.PUBLISHING_MANAGER,
-    prompt,
-    responseSchema,
-    label: `CI-07 Packaging: ${item.title.slice(0, 36)}`,
+    project,
+    memories,
+    filePath: localVideoPath,
+    durationSec: item.durationSec,
+    aspectRatio: item.aspectRatio,
+    rawTitle: item.title,
+    existingIdea: [item.workingIdea, item.scriptOutline, item.notes].filter(Boolean).join('\n'),
+    targetLanguage: language,
+    targetPlatforms: platforms,
+    labelPrefix: 'CI-07 Packaging',
   });
 
-  const cleanVariant = (v?: CiPlatformCopyVariant): CiPlatformCopyVariant => ({
-    title: String(v?.title || item.title).trim().slice(0, 200),
-    description: String(v?.description || '').trim().slice(0, 5000),
-    hashtags: Array.isArray(v?.hashtags)
-      ? v.hashtags
-          .map((h) => String(h).trim())
-          .filter(Boolean)
-          .map((h) => (h.startsWith('#') ? h : `#${h.replace(/\s+/g, '')}`))
-          .slice(0, 15)
-      : [],
-    pinnedComment: String(v?.pinnedComment || '').trim().slice(0, 800),
-    thumbnailConcept: String(v?.thumbnailConcept || '').trim().slice(0, 600),
-  });
+  if (!analysis.aiAnalyzed) {
+    throw new Error(
+      analysis.errorDetail ||
+        'AI Muse hiện không khả dụng để đóng gói Metadata. Vui lòng kiểm tra kết nối Muse2API trong Cài đặt.'
+    );
+  }
 
   const nextCopy: Partial<Record<CiPlatformId, CiPlatformCopyVariant>> = {
     ...item.platformCopy,
   };
-  if (platforms.includes('youtube')) nextCopy.youtube = cleanVariant(aiRes.data.youtube);
-  if (platforms.includes('tiktok')) nextCopy.tiktok = cleanVariant(aiRes.data.tiktok);
-  if (platforms.includes('facebook')) nextCopy.facebook = cleanVariant(aiRes.data.facebook);
+  for (const p of platforms) {
+    if (analysis.metadata.platformCopy[p]) {
+      nextCopy[p] = analysis.metadata.platformCopy[p];
+    }
+  }
 
+  const looksRawOrFallback = isMetadataRawOrFallback(item.title, item.notes, item.tags, language);
   const updated = updateCiContentItemRecord(params.ownerId, item.id, {
     language,
-    scriptHook: item.scriptHook || String(aiRes.data.refinedHook || '').trim(),
-    ctaText: item.ctaText || String(aiRes.data.refinedCta || '').trim(),
+    ...(looksRawOrFallback
+      ? {
+          title: analysis.metadata.title,
+          notes: analysis.metadata.description,
+          tags: analysis.metadata.hashtags,
+          scriptOutline: analysis.metadata.scriptOutline || analysis.metadata.description,
+        }
+      : {}),
+    scriptHook:
+      looksRawOrFallback || !item.scriptHook
+        ? analysis.metadata.hook
+        : item.scriptHook,
+    ctaText:
+      looksRawOrFallback || !item.ctaText
+        ? analysis.metadata.cta
+        : item.ctaText,
     platformCopy: nextCopy,
+    trustMeta: {
+      ...item.trustMeta,
+      dataSource: localVideoPath ? 'public_metadata' : 'estimated',
+      confidenceScore: Math.max(
+        item.trustMeta.confidenceScore || 75,
+        analysis.framesCount > 0 ? 90 : analysis.hasTranscript ? 86 : 82
+      ),
+      analysisPeriod: localVideoPath
+        ? 'Phân tích AI Muse trực tiếp từ video & ngữ cảnh dự án'
+        : 'Đóng gói Metadata AI Muse theo nội dung CI-07',
+      limitations: [
+        `Đóng gói bởi ${analysis.modelLabel}${analysis.framesCount > 0 ? ` · ${analysis.framesCount} khung hình video` : ''}${analysis.hasTranscript ? ' · có nhận dạng thoại' : ''}.`,
+      ],
+    },
   });
 
   if (!updated) throw new Error('Không thể lưu gói metadata.');
@@ -678,7 +666,7 @@ export async function generatePlatformMetadataPackageWithAi(params: {
     action: 'CONTENT_METADATA_PACKAGED',
     targetType: 'content_item',
     targetId: item.id,
-    summary: `Tạo gói Metadata đa nền tảng (${platforms.join(', ')}) bằng ${aiRes.modelUsed} cho "${item.title}".`,
+    summary: `Tạo gói Metadata đa nền tảng (${platforms.join(', ')}) bằng ${analysis.modelLabel} cho "${updated.title}".`,
   });
 
   return updated;
@@ -1160,7 +1148,61 @@ export async function copyLocalFileToCiMedia(
   };
 }
 
-async function extractVideoKeyframes(
+export function resolveContentLocalVideoFile(mediaUrl: string): string | null {
+  const raw = String(mediaUrl || '').trim();
+  if (!raw) return null;
+
+  const allowedRoots = [
+    path.resolve(process.cwd(), 'data'),
+    path.resolve(process.cwd(), 'tmp'),
+    path.resolve(process.cwd(), 'public', 'uploads'),
+  ];
+
+  let candidateRel = '';
+  if (raw.startsWith('/api/v1/channel-intelligence/media/')) {
+    const safeName = path.basename(
+      decodeURIComponent(raw.replace('/api/v1/channel-intelligence/media/', ''))
+    );
+    candidateRel = path.join('data', 'ci_media', safeName);
+  } else if (raw.startsWith('/api/derivative/file/')) {
+    candidateRel = path.join(
+      'data',
+      'derivative',
+      decodeURIComponent(raw.replace('/api/derivative/file/', ''))
+    );
+  } else if (raw.startsWith('/api/studio/file/')) {
+    candidateRel = path.join(
+      'data',
+      'studio',
+      decodeURIComponent(raw.replace('/api/studio/file/', ''))
+    );
+  } else if (raw.startsWith('/uploads/')) {
+    candidateRel = path.join(
+      'public',
+      'uploads',
+      decodeURIComponent(raw.replace('/uploads/', ''))
+    );
+  } else if (!/^https?:\/\//i.test(raw) && !raw.startsWith('/api/')) {
+    candidateRel = raw.replace(/^\/+/, '');
+  } else {
+    return null;
+  }
+
+  const resolved = path.resolve(process.cwd(), candidateRel);
+  const insideAllowed = allowedRoots.some(
+    (root) => resolved === root || resolved.startsWith(root + path.sep)
+  );
+  if (!insideAllowed) return null;
+
+  try {
+    const stat = fs.statSync(resolved);
+    return stat.isFile() && stat.size > 0 ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function extractVideoKeyframes(
   filePath: string,
   durationSec: number | null
 ): Promise<Array<{ base64: string; mimeType: 'image/jpeg' }>> {
@@ -1172,7 +1214,7 @@ async function extractVideoKeyframes(
   const frames: Array<{ base64: string; mimeType: 'image/jpeg' }> = [];
   try {
     const dur = durationSec && durationSec > 0 ? durationSec : 20;
-    const fractions = dur >= 10 ? [0.08, 0.28, 0.5, 0.72, 0.9] : [0.15, 0.5, 0.82];
+    const fractions = dur >= 12 ? [0.08, 0.34, 0.62, 0.86] : [0.15, 0.5, 0.82];
     for (let i = 0; i < fractions.length; i += 1) {
       const ts = Math.max(0.2, Math.round(dur * fractions[i] * 10) / 10);
       const outPath = path.join(tmpDir, `frame_${i}.jpg`);
@@ -1188,9 +1230,9 @@ async function extractVideoKeyframes(
             '-frames:v',
             '1',
             '-vf',
-            'scale=640:-2',
+            'scale=512:-2',
             '-q:v',
-            '5',
+            '6',
             outPath,
           ],
           { timeout: 12_000 }
@@ -1215,45 +1257,178 @@ async function extractVideoKeyframes(
   return frames;
 }
 
-function buildFallbackVideoMetadata(params: {
-  rawTitle: string;
-  channelName: string;
+export async function extractVideoSpeechTranscript(params: {
+  filePath: string;
   durationSec: number | null;
-  aspectRatio: CiAspectRatio;
-  targetLanguage: string;
-  targetPlatforms: CiPlatformId[];
-}): {
+  hintText?: string;
+}): Promise<string> {
+  try {
+    const localStatus = await detectLocalAiStatus(undefined, false).catch(() => null);
+    if (!localStatus?.fasterWhisperInstalled) return '';
+
+    const ext = path.extname(params.filePath).toLowerCase();
+    if (!['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.mp3', '.m4a'].includes(ext)) {
+      return '';
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ci-asr-'));
+    const wavPath = path.join(tmpDir, 'speech_16k.wav');
+    try {
+      const clipSec = Math.min(75, Math.max(15, params.durationSec || 60));
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          params.filePath,
+          '-vn',
+          '-t',
+          String(clipSec),
+          '-af',
+          'highpass=f=90,lowpass=f=7600,dynaudnorm=f=150:g=13',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-c:a',
+          'pcm_s16le',
+          wavPath,
+        ],
+        { timeout: 18_000 }
+      );
+      if (!fs.existsSync(wavPath) || fs.statSync(wavPath).size < 2000) {
+        return '';
+      }
+
+      const hintIsChinese = /[\u4e00-\u9fff]/.test(params.hintText || '');
+      const res = await Promise.race([
+        transcribeAudioWithLocalWhisper({
+          audioPath: wavPath,
+          model: 'small',
+          workDir: tmpDir,
+          durationSec: clipSec,
+          hintLanguage: hintIsChinese ? 'zh' : 'auto',
+        }).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 28_000)),
+      ]);
+
+      if (!res?.segments?.length) return '';
+      const text = res.segments
+        .map((s) => s.text)
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return text.slice(0, 1400);
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup
+      }
+    }
+  } catch {
+    return '';
+  }
+}
+
+const BANNED_HASHTAGS = new Set([
+  '#reup',
+  '#reupload',
+  '#copy',
+  '#copied',
+  '#clone',
+  '#spam',
+]);
+
+export function sanitizePublicHashtags(
+  input: unknown,
+  fallbackTags: string[] = []
+): string[] {
+  const arr = Array.isArray(input) ? input : [];
+  const cleaned = arr
+    .map((t) => String(t || '').trim())
+    .filter(Boolean)
+    .map((t) => (t.startsWith('#') ? t : `#${t.replace(/\s+/g, '')}`))
+    .filter((t) => t.length > 1 && !BANNED_HASHTAGS.has(t.toLowerCase()));
+  if (cleaned.length > 0) {
+    return Array.from(new Set(cleaned)).slice(0, 12);
+  }
+  return fallbackTags.filter((t) => !BANNED_HASHTAGS.has(t.toLowerCase())).slice(0, 10);
+}
+
+export function sanitizePublicDescription(raw: unknown): string {
+  const lines = String(raw || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(
+      (l) =>
+        l &&
+        !/^nguồn\s+tham\s+khảo\s*:/i.test(l) &&
+        !/^thời\s+lượng\s*:/i.test(l) &&
+        !/agent\s*0\d/i.test(l)
+    );
+  return lines.join('\n').trim().slice(0, 4500);
+}
+
+export function isMetadataRawOrFallback(
+  title: string,
+  description: string,
+  hashtags: string[],
+  targetLanguage = 'Tiếng Việt'
+): boolean {
+  const t = String(title || '').trim();
+  const d = String(description || '').trim();
+  const tagsLower = (hashtags || []).map((h) => h.toLowerCase());
+  if (tagsLower.includes('#reup') || tagsLower.includes('#reupload')) return true;
+  if (/^nguồn\s+tham\s+khảo\s*:/im.test(d) || /^thời\s+lượng\s*:/im.test(d)) return true;
+  const wantsVietnamese = /việt|viet/i.test(targetLanguage);
+  if (wantsVietnamese && /[\u4e00-\u9fff]{3,}/.test(t)) return true;
+  if (!d || d === t) return true;
+  return false;
+}
+
+export interface GeneratedVideoMetadataBundle {
   title: string;
   description: string;
   hashtags: string[];
   hook: string;
+  scriptOutline: string;
   cta: string;
   platformCopy: Partial<Record<CiPlatformId, CiPlatformCopyVariant>>;
-} {
-  const cleanedTitle = String(params.rawTitle || 'Video tải từ kênh')
-    .replace(/^\[[^\]]+\]\s*/g, '')
-    .trim()
-    .slice(0, 140) || 'Video tải từ kênh';
-  const hashtags = ['#video', '#trending', '#viral', '#shorts', '#reup']
-    .concat(
-      params.channelName
-        ? [
-            `#${params.channelName
-              .replace(/[^a-zA-Z0-9\u00C0-\u024F\u1E00-\u1EFF]+/g, '')
-              .slice(0, 24)}`,
-          ]
-        : []
-    )
-    .filter((h) => h.length > 1)
-    .slice(0, 8);
-  const description = [
-    cleanedTitle,
-    params.channelName ? `Nguồn tham khảo: ${params.channelName}` : '',
-    params.durationSec ? `Thời lượng: ${params.durationSec} giây (${params.aspectRatio})` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const cta = 'Theo dõi kênh và để lại bình luận cảm nhận của bạn bên dưới!';
+}
+
+function buildCleanFallbackVideoMetadata(params: {
+  rawTitle: string;
+  existingIdea?: string;
+  project?: CiProject | null;
+  targetLanguage: string;
+  targetPlatforms: CiPlatformId[];
+}): GeneratedVideoMetadataBundle {
+  const cleanedTitle =
+    String(params.rawTitle || 'Video mới')
+      .replace(/^\[[^\]]+\]\s*/g, '')
+      .replace(/\(\d+\)\s*$/g, '')
+      .trim()
+      .slice(0, 110) || 'Video mới';
+
+  const nicheSlug = params.project?.niche
+    ? `#${params.project.niche
+        .replace(/[^a-zA-Z0-9\u00C0-\u024F\u1E00-\u1EFF]+/g, '')
+        .slice(0, 24)}`
+    : '';
+  const hashtags = sanitizePublicHashtags(
+    [nicheSlug, '#chiaSe', '#cuocSong', '#cauChuyenHay', '#shorts'].filter(Boolean)
+  );
+
+  const isVi = /việt|viet/i.test(params.targetLanguage || 'Tiếng Việt');
+  const description = sanitizePublicDescription(params.existingIdea) ||
+    (isVi
+      ? `${cleanedTitle}\n\nTheo dõi kênh để đón xem thêm nhiều nội dung giá trị và để lại bình luận cảm nhận của bạn bên dưới.`
+      : `${cleanedTitle}\n\nFollow and share your thoughts in the comments below.`);
+  const cta = isVi
+    ? 'Bạn nghĩ sao về câu chuyện này? Hãy để lại bình luận bên dưới nhé!'
+    : 'What do you think? Share your thoughts in the comments!';
   const hook = cleanedTitle.slice(0, 120);
 
   const platformCopy: Partial<Record<CiPlatformId, CiPlatformCopyVariant>> = {};
@@ -1263,7 +1438,7 @@ function buildFallbackVideoMetadata(params: {
       description,
       hashtags,
       pinnedComment: cta,
-      thumbnailConcept: `Ảnh nổi bật theo chủ đề: ${cleanedTitle.slice(0, 80)}`,
+      thumbnailConcept: `Khung hình biểu cảm rõ nét chủ đề: ${cleanedTitle.slice(0, 75)}`,
     };
   }
   return {
@@ -1271,9 +1446,268 @@ function buildFallbackVideoMetadata(params: {
     description,
     hashtags,
     hook,
+    scriptOutline: description,
     cta,
     platformCopy,
   };
+}
+
+export async function generateVideoMetadataWithAiMuse(params: {
+  ownerId: string;
+  project?: CiProject | null;
+  memories?: CiMemoryRecord[];
+  filePath?: string | null;
+  durationSec?: number | null;
+  aspectRatio: CiAspectRatio;
+  rawTitle: string;
+  existingIdea?: string;
+  channelName?: string;
+  sourceUrl?: string;
+  targetLanguage: string;
+  targetPlatforms: CiPlatformId[];
+  customDirection?: string;
+  labelPrefix?: string;
+}): Promise<{
+  aiAnalyzed: boolean;
+  metadata: GeneratedVideoMetadataBundle;
+  modelLabel: string;
+  framesCount: number;
+  hasTranscript: boolean;
+  transcriptExcerpt: string;
+  errorDetail?: string;
+}> {
+  const language = String(params.targetLanguage || params.project?.primaryLanguage || 'Tiếng Việt').trim();
+  const memories = params.memories || [];
+  const strategies = params.project ? listCiStrategies(params.ownerId, params.project.id) : [];
+  const activeStrategy =
+    strategies.find((s) => s.approvalStatus === 'approved') || strategies[0] || null;
+
+  let keyframes: Array<{ base64: string; mimeType: 'image/jpeg' }> = [];
+  let transcriptExcerpt = '';
+  if (params.filePath && fs.existsSync(params.filePath)) {
+    const [framesRes, transcriptRes] = await Promise.all([
+      extractVideoKeyframes(params.filePath, params.durationSec ?? null),
+      extractVideoSpeechTranscript({
+        filePath: params.filePath,
+        durationSec: params.durationSec ?? null,
+        hintText: `${params.rawTitle} ${params.existingIdea || ''}`,
+      }),
+    ]);
+    keyframes = framesRes;
+    transcriptExcerpt = transcriptRes;
+  }
+
+  const fallbackMeta = buildCleanFallbackVideoMetadata({
+    rawTitle: params.rawTitle,
+    existingIdea: params.existingIdea,
+    project: params.project,
+    targetLanguage: language,
+    targetPlatforms: params.targetPlatforms,
+  });
+
+  const frameAttachments = keyframes
+    .slice(0, 3)
+    .map((f) => `data:${f.mimeType};base64,${f.base64}`);
+
+  const projectContext = params.project
+    ? buildProjectContextBlock(params.project, memories)
+    : '';
+  const strategyLines = activeStrategy
+    ? [
+        `Định vị chiến lược kênh: ${activeStrategy.positioning}`,
+        activeStrategy.contentPillars.length > 0
+          ? `Trụ cột nội dung: ${activeStrategy.contentPillars.slice(0, 4).join(' | ')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+
+  const buildPromptText = (withImages: boolean) =>
+    [
+      `Bạn là chuyên gia biên tập nội dung & tối ưu SEO video đa nền tảng (${language}).`,
+      withImages && frameAttachments.length > 0
+        ? `Hãy quan sát kỹ ${frameAttachments.length} khung hình trích xuất từ đầu, giữa và cuối video kết hợp thông tin bên dưới để hiểu trọn vẹn nội dung thực tế.`
+        : 'Hãy phân tích toàn bộ thông tin nội dung, lời thoại (nếu có) và bối cảnh dự án dưới đây để viết lại trọn bộ tiêu đề, mô tả và hashtag chuyên nghiệp.',
+      '',
+      '=== DỮ LIỆU VIDEO ĐẦU VÀO ===',
+      `- Tiêu đề gốc / tên tệp: ${params.rawTitle}`,
+      params.existingIdea ? `- Mô tả / ghi chú hiện có: ${params.existingIdea.slice(0, 1200)}` : '',
+      transcriptExcerpt ? `- Lời thoại trích xuất từ video (ASR): "${transcriptExcerpt}"` : '',
+      params.channelName ? `- Kênh tham khảo: ${params.channelName}` : '',
+      params.sourceUrl ? `- URL tham khảo: ${params.sourceUrl}` : '',
+      `- Khung hình: ${params.aspectRatio} | Thời lượng: ${params.durationSec ? `${params.durationSec} giây` : 'Chưa xác định'}`,
+      `- Nền tảng mục tiêu: ${params.targetPlatforms.join(', ')}`,
+      `- Ngôn ngữ đầu ra BẮT BUỘC: ${language}`,
+      params.customDirection ? `- Yêu cầu biên tập thêm của người dùng: ${params.customDirection}` : '',
+      projectContext ? `\n${projectContext}` : '',
+      strategyLines ? `\n${strategyLines}` : '',
+      '',
+      '=== QUY TẮC CHẤT LƯỢNG BẮT BUỘC ===',
+      `1. Dịch sạch và chuyển ngữ tự nhiên 100% tiêu đề/mô tả sang "${language}". TUYỆT ĐỐI KHÔNG để nguyên tiêu đề tiếng Trung/nước ngoài hoặc số tập thừa như "(34)".`,
+      '2. Mô tả phải là văn phong tự nhiên dành cho NGƯỜI XEM (tóm tắt hấp dẫn diễn biến/thông điệp chính + câu hỏi tương tác). TUYỆT ĐỐI KHÔNG chèn dòng máy móc như "Nguồn tham khảo:", "Thời lượng:", "AGENT 08".',
+      '3. TUYỆT ĐỐI CẤM dùng các hashtag rác hoặc vi phạm chính sách như #reup, #reupload, #copy.',
+      '4. Tối ưu chuẩn từng nền tảng: YouTube (tiêu đề SEO <= 90 ký tự, mô tả có cấu trúc + từ khóa), TikTok (ngắn gọn bắt tai <= 120 ký tự), Facebook (gần gũi dễ chia sẻ).',
+      '5. CHỈ trả về DUY NHẤT 1 đối tượng JSON thuần túy hợp lệ (không markdown, không văn bản ngoài JSON) theo mẫu:',
+      '{',
+      '  "title": "Tiêu đề chính hấp dẫn, tự nhiên bằng ngôn ngữ đích (<= 100 ký tự)",',
+      '  "description": "Mô tả hoàn chỉnh thân thiện người xem (2 đoạn ngắn gọn, súc tích, không boilerplate)",',
+      '  "hashtags": ["#hashtag1", "#hashtag2", "... (6-10 hashtag đúng ngách, cấm #reup)"],',
+      '  "hook": "Câu mở đầu 3 giây đầu gây tò mò mạnh",',
+      '  "scriptOutline": "Tóm tắt nội dung video theo 3 phần (Mở đầu - Diễn biến chính - Kết/Bài học)",',
+      '  "cta": "Lời kêu gọi bình luận / theo dõi tự nhiên",',
+      '  "youtube": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." },',
+      '  "tiktok": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." },',
+      '  "facebook": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." }',
+      '}',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+  const normalizeAiPayload = (rawText: string): GeneratedVideoMetadataBundle => {
+    const parsed = parseLooseJsonObject<{
+      title?: string;
+      description?: string;
+      hashtags?: string[];
+      hook?: string;
+      scriptOutline?: string;
+      cta?: string;
+      youtube?: CiPlatformCopyVariant;
+      tiktok?: CiPlatformCopyVariant;
+      facebook?: CiPlatformCopyVariant;
+    }>(rawText);
+
+    const mainTitle = String(parsed.title || '').trim().slice(0, 180) || fallbackMeta.title;
+    const mainDesc = sanitizePublicDescription(parsed.description) || fallbackMeta.description;
+    const mainTags = sanitizePublicHashtags(parsed.hashtags, fallbackMeta.hashtags);
+    const mainCta = String(parsed.cta || '').trim().slice(0, 400) || fallbackMeta.cta;
+    const mainHook = String(parsed.hook || '').trim().slice(0, 400) || mainTitle;
+    const mainOutline =
+      sanitizePublicDescription(parsed.scriptOutline) || mainDesc;
+
+    const cleanVar = (v: CiPlatformCopyVariant | undefined, maxTitle: number): CiPlatformCopyVariant => ({
+      title: (String(v?.title || mainTitle).trim() || mainTitle).slice(0, maxTitle),
+      description: sanitizePublicDescription(v?.description) || mainDesc,
+      hashtags: sanitizePublicHashtags(v?.hashtags, mainTags),
+      pinnedComment: String(v?.pinnedComment || mainCta).trim().slice(0, 600),
+      thumbnailConcept:
+        String(v?.thumbnailConcept || '').trim().slice(0, 500) ||
+        `Khung hình cảm xúc rõ nét: ${mainTitle.slice(0, 70)}`,
+    });
+
+    return {
+      title: mainTitle,
+      description: mainDesc,
+      hashtags: mainTags,
+      hook: mainHook,
+      scriptOutline: mainOutline,
+      cta: mainCta,
+      platformCopy: {
+        youtube: cleanVar(parsed.youtube, 100),
+        tiktok: cleanVar(parsed.tiktok, 150),
+        facebook: cleanVar(parsed.facebook, 220),
+      },
+    };
+  };
+
+  const label = `${params.labelPrefix || 'CI-07 Video Content Analysis'}: ${params.rawTitle.slice(0, 32)}`;
+  const systemPrompt =
+    'Bạn là chuyên gia biên tập video & SEO đa nền tảng. BẮT BUỘC chỉ trả về đúng 1 đối tượng JSON thuần túy hợp lệ, không kèm văn bản giải thích.';
+
+  // Stage 1: AI Muse with keyframes + transcript
+  try {
+    console.log(
+      `[${params.labelPrefix || 'CI-07 Video Content Analysis'}] Điều phối trực tiếp qua AI Muse (muse-spark, frames=${frameAttachments.length}, transcript=${transcriptExcerpt.length} chars)...`
+    );
+    const museRes = await chatWithMuse2ApiSparkFailover(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: buildPromptText(true) },
+      ],
+      {
+        timeoutSec: 120,
+        label,
+        attachments: frameAttachments.length > 0 ? frameAttachments : undefined,
+      }
+    );
+    return {
+      aiAnalyzed: true,
+      metadata: normalizeAiPayload(museRes.text),
+      modelLabel: `muse-spark (AI Muse${museRes.accountLabel ? ` · ${museRes.accountLabel}` : ''})`,
+      framesCount: frameAttachments.length,
+      hasTranscript: Boolean(transcriptExcerpt),
+      transcriptExcerpt,
+    };
+  } catch (errWithAttachments: any) {
+    const firstErrMsg = String(errWithAttachments?.message || errWithAttachments || '');
+    console.warn(
+      `[CI Video Analysis] AI Muse (with attachments=${frameAttachments.length}) lỗi: ${firstErrMsg.slice(0, 180)}`
+    );
+
+    // Stage 2: If attachments caused the failure, retry AI Muse with transcript + context only (no attachments)
+    if (frameAttachments.length > 0) {
+      try {
+        const museTextRes = await chatWithMuse2ApiSparkFailover(
+          [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: buildPromptText(false) },
+          ],
+          {
+            timeoutSec: 90,
+            label: `${label} (text-retry)`,
+          }
+        );
+        return {
+          aiAnalyzed: true,
+          metadata: normalizeAiPayload(museTextRes.text),
+          modelLabel: `muse-spark (AI Muse${museTextRes.accountLabel ? ` · ${museTextRes.accountLabel}` : ''})`,
+          framesCount: 0,
+          hasTranscript: Boolean(transcriptExcerpt),
+          transcriptExcerpt,
+        };
+      } catch (errTextOnly: any) {
+        console.warn(
+          `[CI Video Analysis] AI Muse text-retry cũng lỗi: ${String(errTextOnly?.message || errTextOnly).slice(0, 180)}`
+        );
+      }
+    }
+
+    // Stage 3: Local Ollama fallback if available (never Gemini)
+    try {
+      const localStatus = await detectLocalAiStatus(undefined, false);
+      if (localStatus.ollamaReachable && localStatus.ollamaModels.length > 0) {
+        const ollamaRes = await callLocalOllamaChat({
+          systemPrompt,
+          userPrompt: buildPromptText(true),
+          jsonMode: true,
+          imagesBase64: keyframes.slice(0, 3).map((k) => k.base64),
+          timeoutMs: 90_000,
+        });
+        return {
+          aiAnalyzed: true,
+          metadata: normalizeAiPayload(ollamaRes.text),
+          modelLabel: `Ollama (${ollamaRes.model})`,
+          framesCount: keyframes.length,
+          hasTranscript: Boolean(transcriptExcerpt),
+          transcriptExcerpt,
+        };
+      }
+    } catch (ollamaErr: any) {
+      console.warn(
+        `[CI Video Analysis] Ollama fallback lỗi: ${String(ollamaErr?.message || ollamaErr).slice(0, 160)}`
+      );
+    }
+
+    return {
+      aiAnalyzed: false,
+      metadata: fallbackMeta,
+      modelLabel: 'fallback',
+      framesCount: keyframes.length,
+      hasTranscript: Boolean(transcriptExcerpt),
+      transcriptExcerpt,
+      errorDetail: firstErrMsg,
+    };
+  }
 }
 
 export async function analyzeDownloadedVideoAndIngest(params: {
@@ -1298,12 +1732,14 @@ export async function analyzeDownloadedVideoAndIngest(params: {
   }
 
   let validProjectId: string | null = null;
-  let projectContext = '';
+  let project: CiProject | null = null;
+  let memories: CiMemoryRecord[] = [];
   if (params.projectId && String(params.projectId).trim()) {
     const proj = getCiProjectById(params.ownerId, String(params.projectId).trim());
     if (proj) {
       validProjectId = proj.id;
-      projectContext = buildProjectContextBlock(proj, listCiMemories(params.ownerId, proj.id));
+      project = proj;
+      memories = listCiMemories(params.ownerId, proj.id);
     }
   }
 
@@ -1317,140 +1753,43 @@ export async function analyzeDownloadedVideoAndIngest(params: {
     params.targetPlatforms,
     savedMedia.aspectRatio === '16:9' ? ['youtube', 'facebook'] : ['youtube', 'tiktok', 'facebook']
   );
-  const language = String(params.targetLanguage || 'Tiếng Việt').trim() || 'Tiếng Việt';
+  const language =
+    String(params.targetLanguage || project?.primaryLanguage || 'Tiếng Việt').trim() ||
+    'Tiếng Việt';
   const rawTitle = String(params.rawTitle || savedMedia.localFileName || 'Video mới tải về').trim();
   const channelName = String(params.channelName || '').trim();
 
-  const keyframes = await extractVideoKeyframes(savedMedia.destPath, savedMedia.durationSec);
-
-  let aiAnalyzed = false;
-  let aiModelLabel = '';
-  let generated = buildFallbackVideoMetadata({
-    rawTitle,
-    channelName,
+  const analysis = await generateVideoMetadataWithAiMuse({
+    ownerId: params.ownerId,
+    project,
+    memories,
+    filePath: savedMedia.destPath,
     durationSec: savedMedia.durationSec,
     aspectRatio: savedMedia.aspectRatio,
+    rawTitle,
+    channelName,
+    sourceUrl: params.sourceUrl,
     targetLanguage: language,
     targetPlatforms,
+    labelPrefix: 'CI-07 Video Content Analysis',
   });
 
-  try {
-    const selectedFrames =
-      keyframes.length <= 3
-        ? keyframes
-        : [keyframes[0], keyframes[Math.floor(keyframes.length / 2)], keyframes[keyframes.length - 1]];
-    const frameAttachments = selectedFrames.map(
-      (frame) => `data:${frame.mimeType};base64,${frame.base64}`
-    );
-
-    const promptText = [
-      `Bạn là chuyên gia biên tập & tối ưu SEO video đa nền tảng (${language}).`,
-      frameAttachments.length > 0
-        ? `Hãy quan sát kỹ ${frameAttachments.length} khung hình trích xuất từ đầu, giữa và cuối video này kết hợp thông tin nguồn bên dưới để hiểu nội dung thực tế bên trong video.`
-        : 'Hãy phân tích thông tin tệp media và bối cảnh bên dưới để đề xuất bộ tiêu đề, mô tả và hashtag thu hút.',
-      '',
-      `Thông tin video tải xuống:`,
-      `- Tiêu đề gốc / tên tệp: ${rawTitle}`,
-      channelName ? `- Kênh nguồn: ${channelName}` : '',
-      params.sourceUrl ? `- URL gốc: ${params.sourceUrl}` : '',
-      `- Thời lượng: ${savedMedia.durationSec ? `${savedMedia.durationSec} giây` : 'Chưa xác định'} | Khung hình: ${savedMedia.aspectRatio}`,
-      `- Ngôn ngữ đầu ra bắt buộc: ${language}`,
-      projectContext ? `\nNgữ cảnh dự án kênh đích:\n${projectContext}` : '',
-      '',
-      'CHỈ trả về DUY NHẤT 1 đối tượng JSON thuần túy hợp lệ (không markdown, không giải thích ngoài JSON) gồm đúng các trường sau:',
-      '{',
-      '  "title": "Tiêu đề hấp dẫn, tự nhiên, sát nội dung thực tế trong video (tối đa 120 ký tự)",',
-      '  "description": "Mô tả chi tiết nội dung video, tóm tắt diễn biến chính + lời kêu gọi hành động",',
-      '  "hashtags": ["#hashtag1", "#hashtag2", "... (6-10 hashtag chuẩn SEO)"],',
-      '  "hook": "Câu mở đầu 3 giây đầu gây tò mò",',
-      '  "cta": "Lời kêu gọi tương tác cuối video",',
-      '  "youtube": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." },',
-      '  "tiktok": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." },',
-      '  "facebook": { "title": "...", "description": "...", "hashtags": ["#..."], "pinnedComment": "...", "thumbnailConcept": "..." }',
-      '}',
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    console.log(
-      `[CI-07 Video Content Analysis] Điều phối trực tiếp qua AI Muse (muse-spark): ${rawTitle.slice(0, 48)} (frames=${frameAttachments.length})...`
-    );
-
-    const museRes = await chatWithMuse2ApiSparkFailover(
-      [
-        {
-          role: 'system',
-          content: `${SPECIALIST_AGENT_PROMPTS.PUBLISHING_MANAGER}\n\nBẮT BUỘC: Chỉ trả về 1 đối tượng JSON thuần túy hợp lệ, không kèm văn bản giải thích bên ngoài JSON.`,
-        },
-        {
-          role: 'user',
-          content: promptText,
-        },
-      ],
-      {
-        timeoutSec: 120,
-        label: `CI-07 Video Content Analysis: ${rawTitle.slice(0, 32)}`,
-        attachments: frameAttachments.length > 0 ? frameAttachments : undefined,
-      }
-    );
-
-    const parsed = parseLooseJsonObject<{
-      title: string;
-      description: string;
-      hashtags: string[];
-      hook: string;
-      cta: string;
-      youtube: CiPlatformCopyVariant;
-      tiktok: CiPlatformCopyVariant;
-      facebook: CiPlatformCopyVariant;
-    }>(museRes.text);
-
-    const normTags = (arr: unknown): string[] =>
-      Array.isArray(arr)
-        ? arr
-            .map((t) => String(t).trim())
-            .filter(Boolean)
-            .map((t) => (t.startsWith('#') ? t : `#${t.replace(/\s+/g, '')}`))
-            .slice(0, 12)
-        : [];
-    const mainTitle = String(parsed.title || generated.title).trim().slice(0, 200);
-    const mainDesc = String(parsed.description || generated.description).trim().slice(0, 3000);
-    const mainTags = normTags(parsed.hashtags);
-    const cleanVar = (v?: CiPlatformCopyVariant): CiPlatformCopyVariant => ({
-      title: String(v?.title || mainTitle).trim().slice(0, 200),
-      description: String(v?.description || mainDesc).trim().slice(0, 5000),
-      hashtags: normTags(v?.hashtags).length > 0 ? normTags(v?.hashtags) : mainTags,
-      pinnedComment: String(v?.pinnedComment || parsed.cta || '').trim().slice(0, 800),
-      thumbnailConcept: String(v?.thumbnailConcept || '').trim().slice(0, 600),
-    });
-
-    generated = {
-      title: mainTitle,
-      description: mainDesc,
-      hashtags: mainTags.length > 0 ? mainTags : generated.hashtags,
-      hook: String(parsed.hook || '').trim().slice(0, 400),
-      cta: String(parsed.cta || '').trim().slice(0, 400),
-      platformCopy: {
-        youtube: cleanVar(parsed.youtube),
-        tiktok: cleanVar(parsed.tiktok),
-        facebook: cleanVar(parsed.facebook),
-      },
-    };
-    aiAnalyzed = true;
-    aiModelLabel = `muse-spark (AI Muse${museRes.accountLabel ? ` · ${museRes.accountLabel}` : ''})`;
-  } catch (err: any) {
-    console.warn('[CI-07 Video Ingest] AI Muse analysis fallback used:', String(err?.message || err));
-  }
+  const generated = analysis.metadata;
 
   const created = createContentItemValidated({
     ownerId: params.ownerId,
     projectId: validProjectId,
     sourceModule: 'batch_download',
     title: generated.title,
-    workingIdea: params.sourceUrl
-      ? `Tải xuống hàng loạt từ ${channelName || 'kênh tham khảo'}: ${params.sourceUrl}`
-      : `Tải xuống hàng loạt (${savedMedia.localFileName})`,
-    contentPillar: channelName || 'Tải xuống Hàng loạt',
+    workingIdea: [
+      params.sourceUrl
+        ? `Tải xuống từ ${channelName || 'kênh tham khảo'}: ${params.sourceUrl}`
+        : `Tải xuống hàng loạt (${savedMedia.localFileName})`,
+      analysis.transcriptExcerpt ? `Lời thoại gốc: ${analysis.transcriptExcerpt.slice(0, 400)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    contentPillar: project?.niche || channelName || 'Tải xuống Hàng loạt',
     targetPlatforms,
     aspectRatio: savedMedia.aspectRatio,
     durationSec: savedMedia.durationSec,
@@ -1458,7 +1797,7 @@ export async function analyzeDownloadedVideoAndIngest(params: {
     mediaUrl: savedMedia.mediaUrl,
     localFileName: savedMedia.localFileName,
     scriptHook: generated.hook,
-    scriptOutline: generated.description,
+    scriptOutline: generated.scriptOutline || generated.description,
     ctaText: generated.cta,
     workflowStatus: 'approved',
     platformCopy: generated.platformCopy,
@@ -1466,29 +1805,133 @@ export async function analyzeDownloadedVideoAndIngest(params: {
     notes: generated.description,
   });
 
-  if (!aiAnalyzed) {
+  if (!analysis.aiAnalyzed) {
     updateCiContentItemRecord(params.ownerId, created.id, {
       trustMeta: {
         ...created.trustMeta,
         dataSource: 'user_input',
-        confidenceScore: 70,
+        confidenceScore: 45,
+        analysisPeriod: 'Chưa phân tích sâu bằng AI (dùng thông tin thô)',
         limitations: [
-          'Chưa phân tích sâu nội dung khung hình bằng AI Muse (đã dùng tiêu đề và thông tin gốc từ video tải về). Bạn có thể chỉnh sửa trực tiếp hoặc bấm "AI Đóng gói Metadata".',
+          `Chưa phân tích được bằng AI Muse (${analysis.errorDetail || 'Muse2API chưa phản hồi'}). Hãy bấm "AI Phân tích Video & Viết Tiêu đề/Mô tả" trong CI-07 hoặc CI-09.`,
         ],
       },
     });
   } else {
+    updateCiContentItemRecord(params.ownerId, created.id, {
+      trustMeta: {
+        ...created.trustMeta,
+        dataSource: 'public_metadata',
+        confidenceScore: analysis.hasTranscript ? 93 : analysis.framesCount > 0 ? 87 : 78,
+        analysisPeriod: 'Phân tích AI Muse trực tiếp từ video tải xuống',
+        limitations: [
+          `Phân tích bởi ${analysis.modelLabel} (${analysis.framesCount} khung hình${analysis.hasTranscript ? ' + lời thoại Whisper' : ''}). Nên rà soát lại trước khi bấm Đăng tải.`,
+        ],
+      },
+    });
     appendCiAuditLog({
       ownerId: params.ownerId,
       action: 'BATCH_DOWNLOAD_AI_ANALYZED',
       targetType: 'content_item',
       targetId: created.id,
-      summary: `Tự động phân tích ${keyframes.length} khung hình video bằng ${aiModelLabel} và lưu vào CI-07 (${validProjectId || 'Chưa gán dự án'}).`,
+      summary: `Tự động phân tích ${analysis.framesCount} khung hình video bằng ${analysis.modelLabel} và lưu vào CI-07 (${validProjectId || 'Chưa gán dự án'}).`,
     });
   }
 
   const finalItem = getCiContentItemById(params.ownerId, created.id) || created;
   ingestedDownloadJobMap.set(dedupeKey, finalItem.id);
   return finalItem;
+}
+
+export async function reanalyzeContentItemFromVideoWithAi(params: {
+  ownerId: string;
+  contentId: string;
+  targetLanguage?: string;
+  customDirection?: string;
+}): Promise<CiContentItem> {
+  const item = getCiContentItemById(params.ownerId, params.contentId);
+  if (!item) {
+    throw new Error('Không tìm thấy mục nội dung trong Thư viện CI-07.');
+  }
+  if (item.workflowStatus === 'published') {
+    throw new Error('Video đã xuất bản, không thể ghi đè nội dung đã phát hành.');
+  }
+
+  const project = item.projectId ? getCiProjectById(params.ownerId, item.projectId) : null;
+  const memories = project ? listCiMemories(params.ownerId, project.id) : [];
+  const language = String(
+    params.targetLanguage || item.language || project?.primaryLanguage || 'Tiếng Việt'
+  ).trim();
+  const localFilePath = resolveContentLocalVideoFile(item.mediaUrl);
+
+  let durationSec = item.durationSec;
+  let aspectRatio = item.aspectRatio;
+  if (localFilePath && (!durationSec || durationSec <= 0)) {
+    const probed = await probeCiVideoMetadata(localFilePath);
+    if (probed.durationSec) durationSec = probed.durationSec;
+    aspectRatio = probed.aspectRatio;
+  }
+
+  const analysis = await generateVideoMetadataWithAiMuse({
+    ownerId: params.ownerId,
+    project,
+    memories,
+    filePath: localFilePath,
+    durationSec,
+    aspectRatio,
+    rawTitle: item.title,
+    existingIdea: [item.workingIdea, item.scriptOutline, item.notes].filter(Boolean).join('\n'),
+    targetLanguage: language,
+    targetPlatforms:
+      item.targetPlatforms.length > 0 ? item.targetPlatforms : ['youtube', 'tiktok', 'facebook'],
+    customDirection: params.customDirection,
+    labelPrefix: 'CI-07 Re-Analyze Video',
+  });
+
+  if (!analysis.aiAnalyzed) {
+    throw new Error(
+      analysis.errorDetail ||
+        'Không kết nối được AI Muse để phân tích video. Hãy kiểm tra tài khoản Muse2API trong Cài đặt.'
+    );
+  }
+
+  const updated = updateCiContentItemRecord(params.ownerId, item.id, {
+    title: analysis.metadata.title,
+    notes: analysis.metadata.description,
+    tags: analysis.metadata.hashtags,
+    scriptHook: analysis.metadata.hook,
+    scriptOutline: analysis.metadata.scriptOutline || analysis.metadata.description,
+    ctaText: analysis.metadata.cta,
+    language,
+    durationSec,
+    aspectRatio,
+    platformCopy: {
+      ...item.platformCopy,
+      ...analysis.metadata.platformCopy,
+    },
+    trustMeta: {
+      ...item.trustMeta,
+      dataSource: localFilePath ? 'public_metadata' : 'estimated',
+      confidenceScore: analysis.hasTranscript ? 93 : analysis.framesCount > 0 ? 87 : 78,
+      analysisPeriod: 'Tái phân tích trực tiếp bằng AI Muse',
+      limitations: [
+        `Tái phân tích bởi ${analysis.modelLabel} (${analysis.framesCount} khung hình${analysis.hasTranscript ? ' + lời thoại Whisper' : ''}).`,
+      ],
+    },
+  });
+
+  if (!updated) {
+    throw new Error('Không thể lưu kết quả phân tích video.');
+  }
+
+  appendCiAuditLog({
+    ownerId: params.ownerId,
+    action: 'CONTENT_VIDEO_AI_REANALYZED',
+    targetType: 'content_item',
+    targetId: updated.id,
+    summary: `AI Muse tái phân tích video & viết lại tiêu đề/mô tả "${updated.title.slice(0, 80)}".`,
+  });
+
+  return updated;
 }
 

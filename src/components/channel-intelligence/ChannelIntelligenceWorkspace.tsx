@@ -565,6 +565,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
             initialContentId={pendingContentTarget?.contentId || null}
             onClearInitialTarget={clearPendingContentTarget}
             onOpenStudioWithIdea={onOpenStudioWithIdea}
+            onOpenPublishingCenter={handleOpenPublishingCenter}
             onDataChanged={loadDashboard}
           />
         </div>
@@ -583,6 +584,7 @@ export const ChannelIntelligenceWorkspace: React.FC<ChannelIntelligenceWorkspace
         <div className={activeScreen === 'CI-09' ? 'block' : 'hidden'}>
           <PublishingCenterView
             onNavigateScreen={setActiveScreen}
+            onOpenContentLibrary={handleOpenContentLibrary}
             onDataChanged={loadDashboard}
           />
         </div>

@@ -13,6 +13,13 @@ import type {
 } from '../../src/types/channelIntelligence';
 import { callGeminiStructuredJson } from './aiOrchestratorService';
 import { buildProjectContextBlock, SPECIALIST_AGENT_PROMPTS } from './prompts';
+import {
+  generateVideoMetadataWithAiMuse,
+  isMetadataRawOrFallback,
+  resolveContentLocalVideoFile,
+  sanitizePublicDescription,
+  sanitizePublicHashtags,
+} from './productionService';
 import { getDecryptedSocialToken } from './socialOAuthService';
 import {
   addCiMemory,
@@ -256,6 +263,14 @@ export function evaluatePublishPreflight(params: {
   // 4. Platform metadata compliance check
   const maxTitleLen = PLATFORM_TITLE_LIMITS[job.platform];
   const titleLen = job.publishTitle.trim().length;
+  const project = job.projectId ? getCiProjectById(ownerId, job.projectId) : null;
+  const targetLang = content?.language || project?.primaryLanguage || 'Tiếng Việt';
+  const rawOrFallbackMeta = isMetadataRawOrFallback(
+    job.publishTitle,
+    job.publishDescription,
+    job.publishHashtags,
+    targetLang
+  );
   if (titleLen === 0) {
     checks.push({
       code: 'METADATA_TITLE',
@@ -277,12 +292,19 @@ export function evaluatePublishPreflight(params: {
       status: 'warn',
       detail: `Tiêu đề đạt chuẩn (${titleLen}/${maxTitleLen} ký tự), nhưng mô tả đang trống.`,
     });
+  } else if (rawOrFallbackMeta) {
+    checks.push({
+      code: 'METADATA_TITLE',
+      label: 'Tiêu đề & Metadata nền tảng',
+      status: 'warn',
+      detail: `Metadata còn thô / chưa bản địa hóa (${titleLen}/${maxTitleLen}). Nên bấm "AI Phân tích Video & Viết lại" trước khi đăng.`,
+    });
   } else {
     checks.push({
       code: 'METADATA_TITLE',
       label: 'Tiêu đề & Metadata nền tảng',
       status: 'pass',
-      detail: `Tiêu đề (${titleLen}/${maxTitleLen}), mô tả và ${job.publishHashtags.length} hashtag hợp lệ.`,
+      detail: `Tiêu đề (${titleLen}/${maxTitleLen}), mô tả và ${job.publishHashtags.length} hashtag đạt chuẩn xuất bản.`,
     });
   }
 
@@ -351,16 +373,20 @@ export function createPublishJobValidated(params: {
   const rawDescription =
     typeof params.publishDescription === 'string'
       ? params.publishDescription.trim()
-      : (variant?.description || content.scriptHook || '').trim();
-  const hashtags = Array.isArray(params.publishHashtags)
-    ? params.publishHashtags.map((h) => String(h).trim()).filter(Boolean).slice(0, 20)
-    : Array.isArray(variant?.hashtags)
-      ? variant.hashtags.slice(0, 20)
-      : [];
+      : sanitizePublicDescription(
+          variant?.description || content.notes || content.scriptOutline || ''
+        );
+  const hashtags = sanitizePublicHashtags(
+    Array.isArray(params.publishHashtags)
+      ? params.publishHashtags
+      : Array.isArray(variant?.hashtags) && variant.hashtags.length > 0
+        ? variant.hashtags
+        : content.tags || []
+  );
   const pinnedComment =
     typeof params.pinnedComment === 'string'
       ? params.pinnedComment.trim().slice(0, 500)
-      : (variant?.pinnedComment || '').trim().slice(0, 500);
+      : (variant?.pinnedComment || content.ctaText || '').trim().slice(0, 500);
 
   const visibility: CiPublishVisibility =
     params.visibility && VALID_VISIBILITIES.has(params.visibility)
@@ -644,6 +670,155 @@ Hãy tư vấn bằng tiếng Việt:
     updatedAt: new Date().toISOString(),
   };
   saveCiPublishJob(updated);
+  return updated;
+}
+
+export async function rewritePublishJobMetadataWithAi(params: {
+  ownerId: string;
+  jobId: string;
+  targetLanguage?: string;
+  customDirection?: string;
+}): Promise<CiPublishJob> {
+  const existing = getCiPublishJobById(params.ownerId, params.jobId);
+  if (!existing) {
+    throw new Error('Không tìm thấy lệnh đăng tải.');
+  }
+  if (existing.status === 'published' || existing.status === 'publishing') {
+    throw new Error('Không thể chỉnh sửa lệnh đăng đang chạy hoặc đã xuất bản.');
+  }
+
+  const content = getCiContentItemById(params.ownerId, existing.contentItemId);
+  const project = existing.projectId
+    ? getCiProjectById(params.ownerId, existing.projectId)
+    : content?.projectId
+      ? getCiProjectById(params.ownerId, content.projectId)
+      : null;
+  const memories = project ? listCiMemories(params.ownerId, project.id) : [];
+  const language = String(
+    params.targetLanguage || content?.language || project?.primaryLanguage || 'Tiếng Việt'
+  ).trim();
+  const localVideoPath = content ? resolveContentLocalVideoFile(content.mediaUrl) : null;
+
+  const analysis = await generateVideoMetadataWithAiMuse({
+    ownerId: params.ownerId,
+    project,
+    memories,
+    filePath: localVideoPath,
+    durationSec: content?.durationSec ?? null,
+    aspectRatio: content?.aspectRatio || '9:16',
+    rawTitle: existing.publishTitle || content?.title || 'Video mới',
+    existingIdea: [
+      content?.workingIdea,
+      content?.scriptOutline,
+      content?.notes,
+      existing.publishDescription,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    targetLanguage: language,
+    targetPlatforms: Array.from(
+      new Set<CiPlatformId>([
+        existing.platform,
+        ...(content?.targetPlatforms || ['youtube', 'tiktok', 'facebook']),
+      ])
+    ),
+    customDirection: params.customDirection,
+    labelPrefix: `CI-09 Rewrite (${existing.platform.toUpperCase()})`,
+  });
+
+  if (!analysis.aiAnalyzed) {
+    throw new Error(
+      analysis.errorDetail ||
+        'Không kết nối được AI Muse để viết lại tiêu đề/mô tả. Hãy kiểm tra kết nối Muse2API trong Cài đặt.'
+    );
+  }
+
+  const variant = analysis.metadata.platformCopy[existing.platform];
+  const maxTitle = PLATFORM_TITLE_LIMITS[existing.platform] || 100;
+  const nextTitle = String(variant?.title || analysis.metadata.title || existing.publishTitle)
+    .trim()
+    .slice(0, maxTitle);
+  const nextDesc =
+    sanitizePublicDescription(variant?.description || analysis.metadata.description) ||
+    existing.publishDescription;
+  const nextTags = sanitizePublicHashtags(
+    variant?.hashtags?.length ? variant.hashtags : analysis.metadata.hashtags
+  );
+  const nextPinned = String(
+    variant?.pinnedComment || analysis.metadata.cta || existing.pinnedComment || ''
+  )
+    .trim()
+    .slice(0, 500);
+
+  const account = getCiSocialAccountById(params.ownerId, existing.socialAccountId);
+  const updated: CiPublishJob = {
+    ...existing,
+    publishTitle: nextTitle,
+    publishDescription: nextDesc,
+    publishHashtags: nextTags,
+    pinnedComment: nextPinned,
+    confirmedByUser: false,
+    confirmedAt: null,
+    status: existing.status === 'cancelled' ? 'cancelled' : 'awaiting_confirmation',
+    publishLogs: [
+      makePublishLog(
+        'success',
+        'AI_METADATA_REWRITTEN',
+        `AI Muse (${analysis.modelLabel}) đã phân tích video${analysis.framesCount > 0 ? ` (${analysis.framesCount} khung hình)` : ''} và tối ưu lại tiêu đề, mô tả & hashtag.`
+      ),
+      ...existing.publishLogs,
+    ].slice(0, 40),
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (content && content.workflowStatus !== 'published') {
+    const contentLooksRaw = isMetadataRawOrFallback(
+      content.title,
+      content.notes,
+      content.tags,
+      language
+    );
+    updateCiContentItemRecord(params.ownerId, content.id, {
+      language,
+      ...(contentLooksRaw
+        ? {
+            title: analysis.metadata.title,
+            notes: analysis.metadata.description,
+            tags: analysis.metadata.hashtags,
+            scriptHook: analysis.metadata.hook,
+            scriptOutline: analysis.metadata.scriptOutline || analysis.metadata.description,
+            ctaText: analysis.metadata.cta,
+          }
+        : {}),
+      platformCopy: {
+        ...content.platformCopy,
+        ...analysis.metadata.platformCopy,
+      },
+      trustMeta: {
+        ...content.trustMeta,
+        dataSource: localVideoPath ? 'public_metadata' : 'estimated',
+        confidenceScore: Math.max(content.trustMeta.confidenceScore || 75, analysis.hasTranscript ? 93 : 87),
+        analysisPeriod: 'Tối ưu trực tiếp bằng AI Muse tại CI-09',
+        limitations: [
+          `Cập nhật bởi ${analysis.modelLabel} (${analysis.framesCount} khung hình${analysis.hasTranscript ? ' + lời thoại Whisper' : ''}).`,
+        ],
+      },
+    });
+  }
+
+  const preflight = evaluatePublishPreflight({ ownerId: params.ownerId, job: updated, content, account });
+  updated.preflightPassed = preflight.passed;
+  updated.preflightChecks = preflight.checks;
+  saveCiPublishJob(updated);
+
+  appendCiAuditLog({
+    ownerId: params.ownerId,
+    action: 'PUBLISH_JOB_AI_REWRITTEN',
+    targetType: 'publish_job',
+    targetId: updated.id,
+    summary: `AI Muse tối ưu tiêu đề/mô tả lệnh đăng "${updated.publishTitle.slice(0, 80)}" (${updated.platform.toUpperCase()}).`,
+  });
+
   return updated;
 }
 

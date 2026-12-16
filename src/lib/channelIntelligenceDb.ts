@@ -791,6 +791,21 @@ export async function packageCiContentMetadataApi(
   return res.data!;
 }
 
+export async function reanalyzeCiContentVideoApi(
+  contentId: string,
+  payload?: { targetLanguage?: string; customDirection?: string }
+): Promise<CiContentItem> {
+  const res = await ciApiFetch<CiContentItem>(
+    `/content/${encodeURIComponent(contentId)}/analyze-video`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }
+  );
+  if (res.data) void syncCiContentItemToFirestore(res.data).catch(() => {});
+  return res.data!;
+}
+
 export async function runCiContentQaCheckApi(contentId: string): Promise<CiContentItem> {
   const res = await ciApiFetch<CiContentItem>(
     `/content/${encodeURIComponent(contentId)}/qa-check`,
@@ -1120,6 +1135,18 @@ export async function getCiPublishAiAdviceApi(jobId: string): Promise<CiPublishJ
   const res = await ciApiFetch<CiPublishJob>(
     `/publishing/jobs/${encodeURIComponent(jobId)}/ai-schedule-advice`,
     { method: 'POST', body: JSON.stringify({}) }
+  );
+  if (res.data) void syncCiPublishJobToFirestore(res.data).catch(() => {});
+  return res.data!;
+}
+
+export async function rewriteCiPublishJobMetadataApi(
+  jobId: string,
+  payload?: { targetLanguage?: string; customDirection?: string }
+): Promise<CiPublishJob> {
+  const res = await ciApiFetch<CiPublishJob>(
+    `/publishing/jobs/${encodeURIComponent(jobId)}/ai-rewrite`,
+    { method: 'POST', body: JSON.stringify(payload || {}) }
   );
   if (res.data) void syncCiPublishJobToFirestore(res.data).catch(() => {});
   return res.data!;

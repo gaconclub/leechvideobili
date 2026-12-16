@@ -61,13 +61,13 @@ interface ProjectsViewProps {
 }
 
 const PROJECT_TABS: { id: CiProjectDetailTab; label: string }[] = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'strategy', label: 'Strategy' },
-  { id: 'channels', label: 'Channels' },
-  { id: 'content_plan', label: 'Content Plan' },
-  { id: 'production', label: 'Production' },
-  { id: 'publishing', label: 'Publishing' },
-  { id: 'analytics', label: 'Analytics' },
+  { id: 'overview', label: '1. Tổng quan & Trí nhớ' },
+  { id: 'strategy', label: '2. Chiến lược AI' },
+  { id: 'channels', label: '3. Kênh kết nối' },
+  { id: 'content_plan', label: '4. Nội dung (CI-07)' },
+  { id: 'production', label: '5. Studio Phái sinh' },
+  { id: 'publishing', label: '6. Đăng tải (CI-09)' },
+  { id: 'analytics', label: '7. Hiệu suất (CI-10)' },
 ];
 
 const MEMORY_TYPE_LABELS: Record<CiMemoryType, string> = {
@@ -533,14 +533,14 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
           </div>
         )}
 
-        {/* 7 Project Tabs (Section 2.5) */}
+        {/* 7 Project Tabs */}
         <div className="flex flex-wrap items-center gap-1.5 bg-slate-100/90 dark:bg-[#0c1021]/90 p-1.5 rounded-2xl border border-slate-200/80 dark:border-white/10">
           {PROJECT_TABS.map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setActiveTab(t.id)}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+              className={`px-3 py-2 rounded-xl text-xs font-bold border transition cursor-pointer whitespace-nowrap ${
                 activeTab === t.id
                   ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white border-slate-200 dark:border-violet-400/35 shadow-sm'
                   : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -550,6 +550,81 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
             </button>
           ))}
         </div>
+
+        {detail && (
+          <div className="glass-card rounded-2xl border border-slate-200/80 dark:border-white/10 grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200/80 dark:divide-white/10 overflow-hidden">
+            {(() => {
+              const verifiedMem = detail.memories.filter((m) => m.verifiedStatus === 'verified').length;
+              const approvedStrat = detail.strategies.find((s) => s.approvalStatus === 'approved');
+              const readyVideos = projectContentItems.filter((c) => Boolean(c.mediaUrl)).length;
+              const publishedCount = projectPublishJobs.filter((j) => j.status === 'published').length;
+              return (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('overview')}
+                    className="p-3 text-left hover:bg-slate-50/80 dark:hover:bg-white/[0.03] transition cursor-pointer"
+                  >
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Trí nhớ AI
+                    </div>
+                    <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                      {verifiedMem}/{detail.memories.length} đã duyệt
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('strategy')}
+                    className="p-3 text-left hover:bg-slate-50/80 dark:hover:bg-white/[0.03] transition cursor-pointer"
+                  >
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Chiến lược
+                    </div>
+                    <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                      {approvedStrat ? `v${approvedStrat.version} hiệu lực` : `${detail.strategies.length} bản nháp`}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('channels')}
+                    className="p-3 text-left hover:bg-slate-50/80 dark:hover:bg-white/[0.03] transition cursor-pointer"
+                  >
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Kênh kết nối
+                    </div>
+                    <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                      {projectAccounts.length} tài khoản
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('content_plan')}
+                    className="p-3 text-left hover:bg-slate-50/80 dark:hover:bg-white/[0.03] transition cursor-pointer"
+                  >
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Kho nội dung
+                    </div>
+                    <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                      {projectContentItems.length} tập · {readyVideos} có tệp
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('publishing')}
+                    className="p-3 text-left hover:bg-slate-50/80 dark:hover:bg-white/[0.03] transition cursor-pointer"
+                  >
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Đăng tải CI-09
+                    </div>
+                    <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                      {publishedCount}/{projectPublishJobs.length} đã đăng
+                    </div>
+                  </button>
+                </>
+              );
+            })()}
+          </div>
+        )}
 
         {detailLoading || !detail ? (
           <div className="glass-card rounded-2xl p-10 text-center">
@@ -670,7 +745,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                         <span>Trí nhớ AI 4 tầng của dự án ({detail.memories.length})</span>
                       </h3>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Gemini Chủ tịch luôn đọc lại trí nhớ đã xác nhận trước khi phân tích hoặc lập chiến lược.
+                        Hệ thống AI luôn đọc lại trí nhớ đã xác nhận trước khi phân tích video, viết tiêu đề/mô tả hoặc lập chiến lược.
                       </p>
                     </div>
                   </div>
