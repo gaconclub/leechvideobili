@@ -247,9 +247,16 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
   const [packagingAi, setPackagingAi] = useState(false);
   const [reanalyzingVideo, setReanalyzingVideo] = useState(false);
   const [aiVideoDirection, setAiVideoDirection] = useState('');
-  const [batchOptimizing, setBatchOptimizing] = useState<{ done: number; total: number } | null>(
-    null
-  );
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+  const batchOptimizeCancelRef = useRef(false);
+  const [batchOptimizing, setBatchOptimizing] = useState<{
+    done: number;
+    total: number;
+    okCount: number;
+    failCount: number;
+    currentId?: string;
+    currentTitle?: string;
+  } | null>(null);
   const [runningQa, setRunningQa] = useState(false);
   const [decidingApproval, setDecidingApproval] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
@@ -348,20 +355,105 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
     }
   }, [initialProjectId, initialContentId, loadAll, onClearInitialTarget]);
 
+  const hasOptimizableVideo = useCallback(
+    (item: CiContentItem) =>
+      Boolean(item.mediaUrl || item.localDiskPath) && item.workflowStatus !== 'published',
+    []
+  );
+
   const filteredItems = useMemo(() => {
     if (filterReadiness === 'needs_ai') {
       return items.filter((item) => needsAiMetadataOptimize(item));
     }
     if (filterReadiness === 'ready') {
-      return items.filter((item) => !needsAiMetadataOptimize(item) && Boolean(item.mediaUrl));
+      return items.filter(
+        (item) => !needsAiMetadataOptimize(item) && Boolean(item.mediaUrl || item.localDiskPath)
+      );
     }
     return items;
   }, [items, filterReadiness]);
 
   const rawNeedingAiCount = useMemo(
-    () => items.filter((item) => needsAiMetadataOptimize(item) && Boolean(item.mediaUrl)).length,
-    [items]
+    () =>
+      items.filter((item) => needsAiMetadataOptimize(item) && hasOptimizableVideo(item)).length,
+    [items, hasOptimizableVideo]
   );
+
+  // Keep checkedIds synchronized with currently loaded items
+  useEffect(() => {
+    setCheckedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(items.map((item) => item.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [items]);
+
+  const checkedVisibleCount = useMemo(
+    () => filteredItems.reduce((acc, item) => acc + (checkedIds.has(item.id) ? 1 : 0), 0),
+    [filteredItems, checkedIds]
+  );
+
+  const allVisibleChecked = filteredItems.length > 0 && checkedVisibleCount === filteredItems.length;
+
+  const selectedOptimizableItems = useMemo(
+    () => items.filter((item) => checkedIds.has(item.id) && hasOptimizableVideo(item)),
+    [items, checkedIds, hasOptimizableVideo]
+  );
+
+  const visibleNeedsAiItems = useMemo(
+    () =>
+      filteredItems.filter((item) => needsAiMetadataOptimize(item) && hasOptimizableVideo(item)),
+    [filteredItems, hasOptimizableVideo]
+  );
+
+  const toggleCheckItem = useCallback((id: string) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleCheckAllVisible = useCallback(() => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleChecked) {
+        for (const item of filteredItems) {
+          next.delete(item.id);
+        }
+      } else {
+        for (const item of filteredItems) {
+          next.add(item.id);
+        }
+      }
+      return next;
+    });
+  }, [allVisibleChecked, filteredItems]);
+
+  const selectAllNeedsAi = useCallback(() => {
+    const pool =
+      visibleNeedsAiItems.length > 0
+        ? visibleNeedsAiItems
+        : items.filter((item) => needsAiMetadataOptimize(item) && hasOptimizableVideo(item));
+    setCheckedIds(new Set(pool.map((item) => item.id)));
+  }, [visibleNeedsAiItems, items, hasOptimizableVideo]);
+
+  const clearCheckedItems = useCallback(() => {
+    setCheckedIds(new Set());
+  }, []);
 
   const selectedItem = useMemo(
     () => filteredItems.find((i) => i.id === selectedId) || items.find((i) => i.id === selectedId) || null,
@@ -910,23 +1002,48 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
     }
   };
 
-  const handleBatchOptimizeRaw = async () => {
-    const targets = items
-      .filter((i) => needsAiMetadataOptimize(i) && Boolean(i.mediaUrl) && i.workflowStatus !== 'published')
-      .slice(0, 6);
-    if (targets.length === 0) return;
-    setBatchOptimizing({ done: 0, total: targets.length });
+  const runBatchAiOptimize = async (
+    targets: CiContentItem[],
+    skippedCount = 0
+  ) => {
+    if (targets.length === 0 || batchOptimizing) return;
+    batchOptimizeCancelRef.current = false;
+    setBatchOptimizing({
+      done: 0,
+      total: targets.length,
+      okCount: 0,
+      failCount: 0,
+      currentId: targets[0]?.id,
+      currentTitle: targets[0]?.title,
+    });
     setErrorMsg('');
     setNoticeMsg('');
     let okCount = 0;
+    let failCount = 0;
+    let cancelled = false;
     let lastError = '';
+    const succeededIds = new Set<string>();
+
     for (let idx = 0; idx < targets.length; idx++) {
+      if (batchOptimizeCancelRef.current) {
+        cancelled = true;
+        break;
+      }
       const item = targets[idx];
+      setBatchOptimizing({
+        done: idx,
+        total: targets.length,
+        okCount,
+        failCount,
+        currentId: item.id,
+        currentTitle: item.title,
+      });
       try {
         const updated = await reanalyzeCiContentVideoApi(item.id, {
           targetLanguage: item.language || 'Tiếng Việt',
         });
         okCount += 1;
+        succeededIds.add(updated.id);
         setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
         if (selectedId === updated.id) {
           setEditTitle(updated.title);
@@ -939,17 +1056,70 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
           setEditPlatformCopy(updated.platformCopy || {});
         }
       } catch (err: any) {
+        failCount += 1;
         lastError = err?.message || 'Lỗi phân tích AI Muse';
       }
-      setBatchOptimizing({ done: idx + 1, total: targets.length });
+      setBatchOptimizing({
+        done: idx + 1,
+        total: targets.length,
+        okCount,
+        failCount,
+        currentId: targets[idx + 1]?.id,
+        currentTitle: targets[idx + 1]?.title,
+      });
     }
+
     setBatchOptimizing(null);
+
+    if (succeededIds.size > 0) {
+      setCheckedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const id of succeededIds) next.delete(id);
+        return next;
+      });
+    }
+
+    const skippedNote =
+      skippedCount > 0 ? ` (bỏ qua ${skippedCount} mục chưa có tệp video hoặc đã xuất bản)` : '';
     if (okCount > 0) {
-      setNoticeMsg(`AI Muse đã phân tích & tối ưu xong ${okCount}/${targets.length} video.`);
+      const failNote = failCount > 0 ? ` · ${failCount} video gặp lỗi (vẫn giữ tick để thử lại)` : '';
+      const stopNote = cancelled ? ' · Đã dừng theo yêu cầu' : '';
+      setNoticeMsg(
+        `AI đã phân tích & tối ưu xong ${okCount}/${targets.length} video${failNote}${skippedNote}${stopNote}.`
+      );
+      if (failCount > 0 && lastError) {
+        setErrorMsg(`Lỗi gần nhất: ${lastError}`);
+      }
       onDataChanged();
+    } else if (cancelled) {
+      setNoticeMsg('Đã dừng tiến trình AI tối ưu hàng loạt.');
     } else if (lastError) {
       setErrorMsg(lastError);
     }
+  };
+
+  const handleBatchOptimizeSelected = async () => {
+    const totalSelected = checkedIds.size;
+    if (totalSelected === 0) return;
+    if (selectedOptimizableItems.length === 0) {
+      setErrorMsg(
+        'Các mục bạn đang chọn chưa có tệp video hoặc đã xuất bản nên không thể chạy AI tối ưu.'
+      );
+      return;
+    }
+    const skipped = Math.max(0, totalSelected - selectedOptimizableItems.length);
+    await runBatchAiOptimize(selectedOptimizableItems, skipped);
+  };
+
+  const handleBatchOptimizeRaw = async () => {
+    if (selectedOptimizableItems.length > 0) {
+      await handleBatchOptimizeSelected();
+      return;
+    }
+    const targets = items.filter((i) => needsAiMetadataOptimize(i) && hasOptimizableVideo(i));
+    if (targets.length === 0) return;
+    await runBatchAiOptimize(targets, 0);
   };
 
   const handlePackageMetadata = async () => {
@@ -1134,12 +1304,12 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {rawNeedingAiCount > 0 && (
+            {(rawNeedingAiCount > 0 || selectedOptimizableItems.length > 0) && (
               <button
                 type="button"
                 onClick={handleBatchOptimizeRaw}
                 disabled={Boolean(batchOptimizing)}
-                className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:brightness-110 text-white shadow-sm shadow-indigo-500/20 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 {batchOptimizing ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1149,7 +1319,9 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 <span>
                   {batchOptimizing
                     ? `Đang tối ưu (${batchOptimizing.done}/${batchOptimizing.total})...`
-                    : `AI Tối ưu mục thô (${rawNeedingAiCount})`}
+                    : selectedOptimizableItems.length > 0
+                    ? `AI tối ưu đã chọn (${selectedOptimizableItems.length})`
+                    : `AI tối ưu tất cả cần xử lý (${rawNeedingAiCount})`}
                 </span>
               </button>
             )}
@@ -1675,7 +1847,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                   onClick={() => setFilterReadiness(seg.id)}
                   className={`flex-1 px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer whitespace-nowrap truncate ${
                     filterReadiness === seg.id
-                      ? 'bg-white dark:bg-[#192244] text-slate-900 dark:text-white shadow-sm'
+                      ? 'bg-gradient-to-r from-violet-600/90 to-blue-600/90 text-white shadow-sm'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                   }`}
                 >
@@ -1683,7 +1855,130 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                 </button>
               ))}
             </div>
+
+            {filteredItems.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  disabled={Boolean(batchOptimizing)}
+                  onClick={toggleCheckAllVisible}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-violet-600 dark:hover:text-violet-300 transition cursor-pointer disabled:opacity-50"
+                >
+                  <span
+                    className={`w-4 h-4 rounded flex items-center justify-center border transition ${
+                      allVisibleChecked
+                        ? 'bg-gradient-to-br from-violet-600 to-blue-600 border-violet-500 text-white'
+                        : checkedVisibleCount > 0
+                        ? 'bg-violet-500/20 border-violet-500 text-violet-600 dark:text-violet-300'
+                        : 'border-slate-300 dark:border-white/25 bg-white/70 dark:bg-white/[0.04]'
+                    }`}
+                  >
+                    {allVisibleChecked ? (
+                      <Check className="w-3 h-3" />
+                    ) : checkedVisibleCount > 0 ? (
+                      <span className="w-2 h-0.5 rounded-full bg-current" />
+                    ) : null}
+                  </span>
+                  <span>
+                    {allVisibleChecked
+                      ? `Bỏ chọn tất cả (${filteredItems.length})`
+                      : `Chọn tất cả (${filteredItems.length})`}
+                  </span>
+                </button>
+
+                <div className="flex items-center gap-1.5">
+                  {rawNeedingAiCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(batchOptimizing)}
+                      onClick={selectAllNeedsAi}
+                      className="px-2 py-0.5 rounded-md bg-violet-500/12 hover:bg-violet-500/22 border border-violet-400/30 text-violet-700 dark:text-violet-200 text-[10px] font-bold transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      Chọn Cần AI ({visibleNeedsAiItems.length > 0 ? visibleNeedsAiItems.length : rawNeedingAiCount})
+                    </button>
+                  )}
+                  {checkedIds.size > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(batchOptimizing)}
+                      onClick={clearCheckedItems}
+                      className="px-2 py-0.5 rounded-md bg-slate-200/70 dark:bg-white/[0.06] hover:bg-slate-200 dark:hover:bg-white/12 text-slate-600 dark:text-slate-300 text-[10px] font-semibold transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      Bỏ chọn ({checkedIds.size})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
+
+          {(checkedIds.size > 0 || batchOptimizing) && (
+            <div className="px-3.5 py-2.5 border-b border-violet-400/25 bg-gradient-to-r from-violet-500/10 via-indigo-500/10 to-blue-500/10 dark:from-violet-500/15 dark:via-indigo-500/15 dark:to-blue-500/15 space-y-2">
+              {batchOptimizing ? (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-1.5 text-[11px] font-bold text-violet-800 dark:text-violet-200">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-violet-500" />
+                      <span className="truncate tabular-nums">
+                        Đang AI tối ưu {batchOptimizing.done}/{batchOptimizing.total}
+                        {batchOptimizing.okCount > 0 ? ` · OK ${batchOptimizing.okCount}` : ''}
+                        {batchOptimizing.failCount > 0 ? ` · Lỗi ${batchOptimizing.failCount}` : ''}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        batchOptimizeCancelRef.current = true;
+                      }}
+                      className="px-2 py-0.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-rose-700 dark:text-rose-200 text-[10px] font-bold transition cursor-pointer shrink-0"
+                    >
+                      Dừng
+                    </button>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-violet-600 via-indigo-500 to-blue-500 transition-all duration-300"
+                      style={{
+                        width: `${Math.max(
+                          6,
+                          Math.round((batchOptimizing.done / Math.max(1, batchOptimizing.total)) * 100)
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  {batchOptimizing.currentTitle && (
+                    <div className="text-[10px] text-slate-600 dark:text-slate-300 truncate">
+                      Đang xử lý: <span className="font-semibold">{batchOptimizing.currentTitle}</span>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-slate-700 dark:text-slate-200">
+                    Đã chọn{' '}
+                    <span className="font-extrabold text-violet-700 dark:text-violet-300 tabular-nums">
+                      {checkedIds.size}
+                    </span>{' '}
+                    video
+                    {selectedOptimizableItems.length < checkedIds.size && (
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 ml-1">
+                        ({selectedOptimizableItems.length} khả dụng)
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={selectedOptimizableItems.length === 0}
+                    onClick={handleBatchOptimizeSelected}
+                    className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-blue-600 hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1.5 shadow-sm shadow-indigo-500/25 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>AI tối ưu ({selectedOptimizableItems.length})</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {filteredItems.length === 0 ? (
             <div className="p-8 text-center space-y-3">
@@ -1756,71 +2051,100 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
             <div className="divide-y divide-slate-200/80 dark:divide-white/10 max-h-[680px] overflow-y-auto">
               {filteredItems.map((item) => {
                 const active = item.id === selectedId;
+                const isChecked = checkedIds.has(item.id);
+                const isCurrentlyOptimizing = batchOptimizing?.currentId === item.id;
                 const projLabel = item.projectId ? projectNameMap.get(item.projectId) : null;
                 const rawFlag = needsAiMetadataOptimize(item);
                 return (
-                  <button
+                  <div
                     key={item.id}
-                    type="button"
-                    onClick={() => setSelectedId(item.id)}
-                    className={`w-full text-left px-3.5 py-3 transition cursor-pointer ${
+                    className={`flex items-start gap-2.5 px-3 py-3 transition ${
                       active
                         ? 'bg-indigo-500/12 dark:bg-indigo-500/20'
+                        : isChecked
+                        ? 'bg-violet-500/[0.06] dark:bg-violet-500/[0.11]'
                         : 'hover:bg-slate-50 dark:hover:bg-white/[0.03]'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="font-bold text-xs text-slate-950 dark:text-white line-clamp-2">
-                        {item.title}
+                    <button
+                      type="button"
+                      aria-label={isChecked ? `Bỏ chọn ${item.title}` : `Chọn ${item.title}`}
+                      aria-pressed={isChecked}
+                      disabled={Boolean(batchOptimizing)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleCheckItem(item.id);
+                      }}
+                      className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 transition cursor-pointer disabled:opacity-50 ${
+                        isChecked
+                          ? 'bg-gradient-to-br from-violet-600 to-blue-600 border-violet-500 text-white shadow-xs'
+                          : 'border-slate-300 dark:border-white/25 bg-white/70 dark:bg-white/[0.04] hover:border-violet-400'
+                      }`}
+                    >
+                      {isChecked && <Check className="w-3 h-3" />}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(item.id)}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="font-bold text-xs text-slate-950 dark:text-white line-clamp-2 flex items-center gap-1.5">
+                          {isCurrentlyOptimizing && (
+                            <Loader2 className="w-3 h-3 animate-spin text-violet-500 shrink-0" />
+                          )}
+                          <span>{item.title}</span>
+                        </div>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded border shrink-0 whitespace-nowrap ${statusTone(
+                            item.workflowStatus
+                          )}`}
+                        >
+                          {WORKFLOW_LABELS[item.workflowStatus]}
+                        </span>
                       </div>
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded border shrink-0 whitespace-nowrap ${statusTone(
-                          item.workflowStatus
-                        )}`}
-                      >
-                        {WORKFLOW_LABELS[item.workflowStatus]}
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      <span>{SOURCE_LABELS[item.sourceModule]}</span>
-                      <span>·</span>
-                      <span className="font-mono">{item.aspectRatio}</span>
-                      {item.durationSec && (
-                        <>
-                          <span>·</span>
-                          <span className="tabular-nums">{item.durationSec}s</span>
-                        </>
-                      )}
-                      {rawFlag && (
-                        <>
-                          <span>·</span>
-                          <span className="text-amber-600 dark:text-amber-400 font-semibold">
-                            Cần AI tối ưu
-                          </span>
-                        </>
-                      )}
-                      {item.qaReport && (
-                        <>
-                          <span>·</span>
-                          <span
-                            className={`font-bold tabular-nums ${
-                              item.qaReport.overallReady
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-violet-600 dark:text-violet-400'
-                            }`}
-                          >
-                            QA {item.qaReport.readinessScore}/100
-                          </span>
-                        </>
-                      )}
-                    </div>
-                    <div className="flex items-center justify-between mt-1.5 text-[10px] text-slate-400">
-                      <span className="truncate">{projLabel || 'Chưa gán dự án'}</span>
-                      <span className="uppercase font-mono shrink-0">
-                        {item.targetPlatforms.join(' / ')}
-                      </span>
-                    </div>
-                  </button>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span>{SOURCE_LABELS[item.sourceModule]}</span>
+                        <span>·</span>
+                        <span className="font-mono">{item.aspectRatio}</span>
+                        {item.durationSec && (
+                          <>
+                            <span>·</span>
+                            <span className="tabular-nums">{item.durationSec}s</span>
+                          </>
+                        )}
+                        {rawFlag && (
+                          <>
+                            <span>·</span>
+                            <span className="text-violet-600 dark:text-violet-300 font-semibold">
+                              Cần AI tối ưu
+                            </span>
+                          </>
+                        )}
+                        {item.qaReport && (
+                          <>
+                            <span>·</span>
+                            <span
+                              className={`font-bold tabular-nums ${
+                                item.qaReport.overallReady
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-violet-600 dark:text-violet-400'
+                              }`}
+                            >
+                              QA {item.qaReport.readinessScore}/100
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-between mt-1.5 text-[10px] text-slate-400">
+                        <span className="truncate">{projLabel || 'Chưa gán dự án'}</span>
+                        <span className="uppercase font-mono shrink-0">
+                          {item.targetPlatforms.join(' / ')}
+                        </span>
+                      </div>
+                    </button>
+                  </div>
                 );
               })}
             </div>

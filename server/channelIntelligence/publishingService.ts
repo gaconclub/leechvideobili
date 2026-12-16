@@ -1038,12 +1038,58 @@ export function cancelPublishJob(ownerId: string, jobId: string): CiPublishJob {
   return updated;
 }
 
+function detectVideoMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.mov') return 'video/quicktime';
+  if (ext === '.webm') return 'video/webm';
+  if (ext === '.mkv') return 'video/x-matroska';
+  if (ext === '.avi') return 'video/x-msvideo';
+  if (ext === '.m4v') return 'video/x-m4v';
+  return 'video/mp4';
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableUploadFailure(err: unknown): boolean {
+  const name = String((err as any)?.name || '');
+  const msg = String((err as any)?.message || '').toLowerCase();
+  return (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    msg.includes('timeout') ||
+    msg.includes('aborted') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('eai_again') ||
+    msg.includes('socket') ||
+    msg.includes('fetch failed') ||
+    msg.includes('network')
+  );
+}
+
+function parseResumableRangeNextOffset(rangeHeader: string | null): number | null {
+  if (!rangeHeader) return null;
+  const match = /bytes=\d+-(\d+)/i.exec(rangeHeader);
+  if (!match) return null;
+  const lastByte = Number(match[1]);
+  return Number.isFinite(lastByte) && lastByte >= 0 ? lastByte + 1 : null;
+}
+
 async function uploadToYouTubeReal(params: {
   accessToken: string;
   localFilePath: string;
   job: CiPublishJob;
+  onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }): Promise<{ externalPostId: string; externalPostUrl: string; scheduledOnPlatform?: boolean }> {
   const stat = fs.statSync(params.localFilePath);
+  const totalSize = stat.size;
+  if (!Number.isFinite(totalSize) || totalSize <= 0) {
+    throw new Error('Tệp video cục bộ rỗng (0 byte), không thể tải lên YouTube.');
+  }
+
+  const mimeType = detectVideoMimeType(params.localFilePath);
   const fullDesc = [
     params.job.publishDescription,
     params.job.publishHashtags.length > 0 ? params.job.publishHashtags.join(' ') : '',
@@ -1069,61 +1115,210 @@ async function uploadToYouTubeReal(params: {
         selfDeclaredMadeForKids: false,
       };
 
-  const initRes = await fetch(
-    'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${params.accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Length': String(stat.size),
-        'X-Upload-Content-Type': 'video/mp4',
-      },
-      body: JSON.stringify({
-        snippet: {
-          title: params.job.publishTitle.slice(0, 100),
-          description: fullDesc.slice(0, 5000),
-          tags: params.job.publishHashtags.map((t) => t.replace(/^#/, '')).slice(0, 15),
-        },
-        status: statusPayload,
-      }),
-      signal: AbortSignal.timeout(25_000),
-    }
-  );
-
-  if (!initRes.ok) {
-    const errText = await initRes.text().catch(() => '');
-    throw new Error(`YouTube API từ chối khởi tạo upload (${initRes.status}): ${errText.slice(0, 300)}`);
-  }
-
-  const uploadUrl = initRes.headers.get('location');
-  if (!uploadUrl) {
-    throw new Error('YouTube API không trả về resumable upload Location header.');
-  }
-
-  const fileBuffer = fs.readFileSync(params.localFilePath);
-  const uploadRes = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${params.accessToken}`,
-      'Content-Type': 'video/mp4',
-      'Content-Length': String(fileBuffer.length),
+  const initBody = JSON.stringify({
+    snippet: {
+      title: params.job.publishTitle.slice(0, 100),
+      description: fullDesc.slice(0, 5000),
+      tags: params.job.publishHashtags.map((t) => t.replace(/^#/, '')).slice(0, 15),
     },
-    body: fileBuffer,
-    signal: AbortSignal.timeout(180_000),
+    status: statusPayload,
   });
-  const uploadJson: any = await uploadRes.json().catch(() => ({}));
-  if (!uploadRes.ok || !uploadJson.id) {
-    throw new Error(
-      `YouTube upload video thất bại (${uploadRes.status}): ${uploadJson?.error?.message || 'Unknown error'}`
-    );
+
+  // Step 1: Initialize YouTube Resumable Upload session (with retry on transient network/timeout)
+  let uploadUrl: string | null = null;
+  let lastInitError = '';
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const initRes = await fetch(
+        'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${params.accessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Length': String(totalSize),
+            'X-Upload-Content-Type': mimeType,
+          },
+          body: initBody,
+          signal: AbortSignal.timeout(45_000),
+        }
+      );
+
+      if (initRes.ok) {
+        uploadUrl = initRes.headers.get('location');
+        if (!uploadUrl) {
+          throw new Error('YouTube API không trả về resumable upload Location header.');
+        }
+        break;
+      }
+
+      const errText = await initRes.text().catch(() => '');
+      lastInitError = `YouTube API từ chối khởi tạo upload (${initRes.status}): ${errText.slice(0, 300)}`;
+      if ((initRes.status >= 500 || initRes.status === 429 || initRes.status === 408) && attempt < 3) {
+        await sleepMs(attempt * 2000);
+        continue;
+      }
+      throw new Error(lastInitError);
+    } catch (err: any) {
+      lastInitError = String(err?.message || 'Lỗi kết nối khi khởi tạo phiên tải lên YouTube.');
+      if (isRetryableUploadFailure(err) && attempt < 3) {
+        await sleepMs(attempt * 2000);
+        continue;
+      }
+      throw new Error(lastInitError);
+    }
   }
 
-  return {
-    externalPostId: String(uploadJson.id),
-    externalPostUrl: `https://www.youtube.com/watch?v=${uploadJson.id}`,
-    scheduledOnPlatform: useNativeSchedule,
-  };
+  if (!uploadUrl) {
+    throw new Error(lastInitError || 'Không khởi tạo được phiên tải lên YouTube.');
+  }
+
+  // Step 2: Stream file in 8 MiB chunks (multiple of 256 KiB per Google Resumable Upload protocol)
+  const CHUNK_SIZE = 8 * 1024 * 1024;
+  const PER_CHUNK_TIMEOUT_MS = 120_000;
+  const MAX_CHUNK_RETRIES = 4;
+  const chunkBuffer = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, totalSize));
+  const fd = fs.openSync(params.localFilePath, 'r');
+
+  try {
+    let offset = 0;
+    let consecutiveChunkErrors = 0;
+    const totalMb = (totalSize / (1024 * 1024)).toFixed(1);
+
+    while (offset < totalSize) {
+      const remaining = totalSize - offset;
+      const chunkLen = Math.min(CHUNK_SIZE, remaining);
+      let bytesReadTotal = 0;
+      while (bytesReadTotal < chunkLen) {
+        const n = fs.readSync(
+          fd,
+          chunkBuffer,
+          bytesReadTotal,
+          chunkLen - bytesReadTotal,
+          offset + bytesReadTotal
+        );
+        if (n <= 0) {
+          throw new Error('Không thể đọc đủ dữ liệu tệp video cục bộ trong quá trình tải lên YouTube.');
+        }
+        bytesReadTotal += n;
+      }
+
+      const payload = bytesReadTotal === chunkBuffer.length ? chunkBuffer : chunkBuffer.subarray(0, bytesReadTotal);
+      const endByte = offset + bytesReadTotal - 1;
+
+      try {
+        const uploadRes = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${params.accessToken}`,
+            'Content-Type': mimeType,
+            'Content-Length': String(bytesReadTotal),
+            'Content-Range': `bytes ${offset}-${endByte}/${totalSize}`,
+          },
+          body: payload,
+          signal: AbortSignal.timeout(PER_CHUNK_TIMEOUT_MS),
+        });
+
+        // 200 / 201: Upload finished completely
+        if (uploadRes.status === 200 || uploadRes.status === 201) {
+          const uploadJson: any = await uploadRes.json().catch(() => ({}));
+          if (!uploadJson?.id) {
+            throw new Error(
+              `YouTube trả về mã ${uploadRes.status} nhưng thiếu ID video: ${uploadJson?.error?.message || 'Unknown response'}`
+            );
+          }
+          params.onProgress?.(totalSize, totalSize);
+          return {
+            externalPostId: String(uploadJson.id),
+            externalPostUrl: `https://www.youtube.com/watch?v=${uploadJson.id}`,
+            scheduledOnPlatform: useNativeSchedule,
+          };
+        }
+
+        // 308 Resume Incomplete: chunk accepted, advance to next byte offset
+        if (uploadRes.status === 308) {
+          consecutiveChunkErrors = 0;
+          const nextOffset = parseResumableRangeNextOffset(uploadRes.headers.get('range'));
+          offset = nextOffset !== null ? nextOffset : endByte + 1;
+          params.onProgress?.(Math.min(offset, totalSize), totalSize);
+          continue;
+        }
+
+        // Transient HTTP errors (408 / 429 / 5xx): query committed offset & retry
+        if (uploadRes.status >= 500 || uploadRes.status === 429 || uploadRes.status === 408) {
+          const errText = await uploadRes.text().catch(() => '');
+          throw new Error(`HTTP ${uploadRes.status} từ máy chủ YouTube: ${errText.slice(0, 200)}`);
+        }
+
+        // Non-retryable 4xx (e.g., 400 quota/metadata, 401 token, 403 forbidden, 404/410 expired session)
+        const errJson: any = await uploadRes.json().catch(() => ({}));
+        throw new Error(
+          `YouTube upload video thất bại (${uploadRes.status}): ${errJson?.error?.message || 'Unknown error'}`
+        );
+      } catch (err: any) {
+        const retryable =
+          isRetryableUploadFailure(err) || /^HTTP (408|429|5\d\d)\b/.test(String(err?.message || ''));
+        if (!retryable || consecutiveChunkErrors >= MAX_CHUNK_RETRIES) {
+          const uploadedMb = (offset / (1024 * 1024)).toFixed(1);
+          const rawReason = String(err?.message || 'Timeout / lỗi kết nối');
+          if (isRetryableUploadFailure(err)) {
+            throw new Error(
+              `Quá thời gian chờ / mất kết nối khi tải lên YouTube tại ${uploadedMb}/${totalMb} MB sau ${consecutiveChunkErrors + 1} lần thử (${rawReason}). Vui lòng kiểm tra tốc độ mạng tải lên rồi bấm thử lại.`
+            );
+          }
+          throw err;
+        }
+
+        consecutiveChunkErrors += 1;
+        await sleepMs(Math.min(10_000, 1500 * Math.pow(2, consecutiveChunkErrors - 1)));
+
+        // Query YouTube for exact committed byte offset before retrying
+        try {
+          const probeRes = await fetch(uploadUrl, {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${params.accessToken}`,
+              'Content-Length': '0',
+              'Content-Range': `bytes */${totalSize}`,
+            },
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (probeRes.status === 200 || probeRes.status === 201) {
+            const doneJson: any = await probeRes.json().catch(() => ({}));
+            if (doneJson?.id) {
+              params.onProgress?.(totalSize, totalSize);
+              return {
+                externalPostId: String(doneJson.id),
+                externalPostUrl: `https://www.youtube.com/watch?v=${doneJson.id}`,
+                scheduledOnPlatform: useNativeSchedule,
+              };
+            }
+          } else if (probeRes.status === 308) {
+            const committedOffset = parseResumableRangeNextOffset(probeRes.headers.get('range'));
+            offset = committedOffset !== null ? committedOffset : 0;
+            params.onProgress?.(Math.min(offset, totalSize), totalSize);
+          } else if (probeRes.status === 404 || probeRes.status === 410) {
+            throw new Error(
+              'Phiên tải lên YouTube (resumable session) đã hết hạn giữa chừng. Vui lòng bấm thực thi lại.'
+            );
+          }
+        } catch (probeErr: any) {
+          if (String(probeErr?.message || '').includes('hết hạn giữa chừng')) {
+            throw probeErr;
+          }
+          // Ignore probe network hiccup and retry current offset
+        }
+      }
+    }
+
+    throw new Error('Đã gửi hết dữ liệu video nhưng YouTube chưa trả về mã xác nhận video.');
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore close errors
+    }
+  }
 }
 
 async function uploadToTikTokReal(params: {
@@ -1177,12 +1372,12 @@ async function uploadToTikTokReal(params: {
     const putRes = await fetch(String(initJson.data.upload_url), {
       method: 'PUT',
       headers: {
-        'Content-Type': 'video/mp4',
+        'Content-Type': detectVideoMimeType(params.localFilePath),
         'Content-Length': String(fileBuffer.length),
         'Content-Range': `bytes 0-${fileBuffer.length - 1}/${fileBuffer.length}`,
       },
       body: fileBuffer,
-      signal: AbortSignal.timeout(180_000),
+      signal: AbortSignal.timeout(600_000),
     });
     if (!putRes.ok) {
       throw new Error(`TikTok upload binary video thất bại (HTTP ${putRes.status}).`);
@@ -1302,7 +1497,7 @@ async function uploadToFacebookReal(params: {
       {
         method: 'POST',
         body: form,
-        signal: AbortSignal.timeout(180_000),
+        signal: AbortSignal.timeout(600_000),
       }
     );
     const json: any = await res.json().catch(() => ({}));
@@ -1427,10 +1622,35 @@ export async function executePublishJobNow(
           'YouTube Data API v3 yêu cầu tệp video MP4 cục bộ đã render từ Studio/Video Phái Sinh để tải lên.'
         );
       }
+      let lastHeartbeatAt = Date.now();
+      let lastLoggedQuarter = 0;
       result = await uploadToYouTubeReal({
         accessToken: token.accessToken,
         localFilePath,
         job: publishingState,
+        onProgress: (uploadedBytes, totalBytes) => {
+          const nowMs = Date.now();
+          const pct = totalBytes > 0 ? Math.min(100, Math.round((uploadedBytes / totalBytes) * 100)) : 0;
+          const quarter = Math.floor(pct / 25);
+          if (nowMs - lastHeartbeatAt >= 15_000 || (quarter > lastLoggedQuarter && pct < 100)) {
+            lastHeartbeatAt = nowMs;
+            publishingState.updatedAt = new Date(nowMs).toISOString();
+            if (quarter > lastLoggedQuarter && pct < 100) {
+              lastLoggedQuarter = quarter;
+              const upMb = (uploadedBytes / (1024 * 1024)).toFixed(1);
+              const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
+              publishingState.publishLogs = [
+                makePublishLog(
+                  'info',
+                  'UPLOAD_PROGRESS',
+                  `Đang tải video lên YouTube: ${pct}% (${upMb}/${totMb} MB)...`
+                ),
+                ...publishingState.publishLogs,
+              ].slice(0, 40);
+            }
+            saveCiPublishJob(publishingState);
+          }
+        },
       });
     } else if (existing.platform === 'tiktok') {
       result = await uploadToTikTokReal({

@@ -1380,6 +1380,8 @@ export function createChannelIntelligenceRouter(
 
   // Direct publish directly from CI-07 (skips script/QA/approval gates for downloaded/ready videos)
   router.post('/content/:id/direct-publish', async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     try {
       const ownerId = resolveOwnerId(req);
       const body = req.body || {};
@@ -1534,6 +1536,8 @@ export function createChannelIntelligenceRouter(
   });
 
   router.post('/publishing/jobs', async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     try {
       const ownerId = resolveOwnerId(req);
       const body = req.body || {};
@@ -1649,6 +1653,8 @@ export function createChannelIntelligenceRouter(
   });
 
   router.post('/publishing/jobs/:id/execute', async (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
     try {
       const ownerId = resolveOwnerId(req);
       const updated = await executePublishJobNow(ownerId, req.params.id);

@@ -12281,7 +12281,7 @@ async function startServer() {
   // Prevent intermittent browser NetworkError / ECONNRESET behind reverse proxies (Cloud Run LB keeps idle sockets 60s)
   httpServer.keepAliveTimeout = 65_000;
   httpServer.headersTimeout = 66_000;
-  httpServer.requestTimeout = 600_000;
+  httpServer.requestTimeout = 1_800_000;
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
