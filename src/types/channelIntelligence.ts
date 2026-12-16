@@ -693,7 +693,18 @@ export interface CiPublishUploadProgress {
   uploadedBytes: number;
   totalBytes: number;
   stage: string;
+  speedBytesPerSec?: number;
+  etaSeconds?: number | null;
+  resumedFromBytes?: number;
   updatedAt: string;
+}
+
+export interface CiPublishResumableSession {
+  uploadUrl: string;
+  filePath: string;
+  fileSize: number;
+  fileMtimeMs: number;
+  createdAt: string;
 }
 
 export interface CiPublishJob {
@@ -726,6 +737,7 @@ export interface CiPublishJob {
   lastError: string;
   retryCount: number;
   uploadProgress?: CiPublishUploadProgress | null;
+  resumableSession?: CiPublishResumableSession | null;
   publishLogs: CiPublishLogEntry[];
   createdAt: string;
   updatedAt: string;

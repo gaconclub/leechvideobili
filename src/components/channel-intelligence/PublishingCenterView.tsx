@@ -159,6 +159,17 @@ function getQueuePriority(status: CiPublishStatus): number {
   }
 }
 
+function formatEtaVietnamese(etaSeconds?: number | null): string {
+  if (!etaSeconds || !Number.isFinite(etaSeconds) || etaSeconds <= 0) return '';
+  if (etaSeconds < 60) return `Còn ~${Math.round(etaSeconds)} giây`;
+  const mins = Math.floor(etaSeconds / 60);
+  const secs = Math.round(etaSeconds % 60);
+  if (mins < 60) return secs > 0 ? `Còn ~${mins}p ${secs}s` : `Còn ~${mins} phút`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `Còn ~${hrs}g ${remMins}p` : `Còn ~${hrs} giờ`;
+}
+
 function getJobProgressDisplay(
   job: CiPublishJob,
   isExecutingLocally: boolean,
@@ -167,7 +178,9 @@ function getJobProgressDisplay(
   if (job.status === 'publishing' || isExecutingLocally) {
     const up = job.uploadProgress;
     const pct = up ? Math.max(4, Math.min(100, Math.round(up.percent))) : 8;
-    const stage = up?.stage || 'Đang tải video lên API nền tảng...';
+    const eta = formatEtaVietnamese(up?.etaSeconds);
+    const baseStage = up?.stage || 'Đang tải video lên API nền tảng...';
+    const stage = eta && pct < 100 ? `${baseStage} · ${eta}` : baseStage;
     return {
       percent: pct,
       label: stage,
@@ -361,7 +374,7 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
 
   useEffect(() => {
     if (!hasPublishingJobs && !hasScheduledJobs) return;
-    const intervalMs = hasPublishingJobs ? 2_000 : 15_000;
+    const intervalMs = hasPublishingJobs ? 1_500 : 15_000;
     const timer = setInterval(() => {
       void loadAll({ silent: true });
     }, intervalMs);
@@ -550,7 +563,11 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
       setCreateScheduleLocal('');
       setCreateScheduleMode('server_queue');
       setSelectedJobId(created.id);
-      if (created.status === 'published' && created.scheduledOnPlatform) {
+      if (created.status === 'publishing') {
+        setNoticeMsg(
+          `Đã bắt đầu tải video tốc độ cao lên lịch chính thức của ${PLATFORM_LABELS[created.platform]} trong nền — theo dõi trực tiếp tại thanh tiến trình bên dưới.`
+        );
+      } else if (created.status === 'published' && created.scheduledOnPlatform) {
         setNoticeMsg(
           `Đã đẩy video lên lịch chính thức của ${PLATFORM_LABELS[created.platform]} — tắt máy/app vẫn tự công khai đúng giờ.`
         );
@@ -723,7 +740,11 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
       ) {
         const executed = await executeCiPublishJobApi(updated.id);
         replaceJob(executed);
-        if (executed.status === 'published') {
+        if (executed.status === 'publishing') {
+          setNoticeMsg(
+            `Đã bắt đầu đẩy video tốc độ cao lên lịch ${PLATFORM_LABELS[executed.platform]} trong nền — thanh tiến trình sẽ tự động cập nhật đến khi hoàn tất.`
+          );
+        } else if (executed.status === 'published') {
           setNoticeMsg(
             `Đã đẩy video lên lịch chính thức của ${PLATFORM_LABELS[executed.platform]}! Kể cả khi tắt app/máy tính, nền tảng vẫn tự công khai đúng giờ.`
           );
@@ -756,7 +777,11 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
     try {
       const updated = await executeCiPublishJobApi(selectedJob.id);
       replaceJob(updated);
-      if (updated.status === 'published') {
+      if (updated.status === 'publishing') {
+        setNoticeMsg(
+          `Đã khởi chạy tải video tốc độ cao lên ${PLATFORM_LABELS[updated.platform]} trong nền (luồng 32–64 MB thích ứng, tự nối tiếp nếu đứt mạng). Bạn có thể chuyển tab hoặc theo dõi tiến độ trực tiếp ngay tại đây.`
+        );
+      } else if (updated.status === 'published') {
         setNoticeMsg(`Xuất bản thành công lên ${PLATFORM_LABELS[updated.platform]}!`);
       } else if (updated.status === 'failed') {
         setErrorMsg(`Đăng tải thất bại: ${updated.lastError || 'Vui lòng xem nhật ký chi tiết.'}`);
@@ -1665,12 +1690,14 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                 {(selectedJob.status === 'publishing' || executingJobId === selectedJob.id) && (
                   <div className="rounded-xl border border-indigo-400/35 bg-gradient-to-r from-violet-500/10 via-indigo-500/10 to-blue-500/10 px-4 py-3 space-y-2">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="inline-flex items-center gap-1.5 font-bold text-indigo-800 dark:text-indigo-200">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-500" />
-                        {selectedJob.uploadProgress?.stage ||
-                          `Đang tải video lên ${PLATFORM_LABELS[selectedJob.platform]}...`}
+                      <span className="inline-flex items-center gap-1.5 font-bold text-indigo-800 dark:text-indigo-200 min-w-0">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-500 shrink-0" />
+                        <span className="truncate">
+                          {selectedJob.uploadProgress?.stage ||
+                            `Đang tải video tốc độ cao lên ${PLATFORM_LABELS[selectedJob.platform]}...`}
+                        </span>
                       </span>
-                      <span className="font-mono font-extrabold tabular-nums text-violet-700 dark:text-violet-300">
+                      <span className="font-mono font-extrabold tabular-nums text-violet-700 dark:text-violet-300 shrink-0">
                         {Math.max(4, Math.min(100, selectedJob.uploadProgress?.percent ?? 8))}%
                       </span>
                     </div>
@@ -1686,15 +1713,34 @@ export const PublishingCenterView: React.FC<PublishingCenterViewProps> = ({
                       />
                     </div>
                     {selectedJob.uploadProgress && selectedJob.uploadProgress.totalBytes > 0 && (
-                      <p className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                        Đã tải lên:{' '}
-                        <strong>
-                          {(selectedJob.uploadProgress.uploadedBytes / (1024 * 1024)).toFixed(1)} MB
-                        </strong>{' '}
-                        /{' '}
-                        {(selectedJob.uploadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB
-                        {' · '}Tự động cập nhật mỗi 2 giây
-                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                        <span>
+                          Đã tải:{' '}
+                          <strong>
+                            {(selectedJob.uploadProgress.uploadedBytes / (1024 * 1024)).toFixed(1)} MB
+                          </strong>{' '}
+                          /{' '}
+                          {(selectedJob.uploadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB
+                          {selectedJob.uploadProgress.speedBytesPerSec &&
+                          selectedJob.uploadProgress.speedBytesPerSec > 0
+                            ? ` · Tốc độ ${(
+                                selectedJob.uploadProgress.speedBytesPerSec /
+                                (1024 * 1024)
+                              ).toFixed(1)} MB/s`
+                            : ''}
+                        </span>
+                        <span className="font-semibold text-indigo-700 dark:text-indigo-300">
+                          {formatEtaVietnamese(selectedJob.uploadProgress.etaSeconds) ||
+                            'Đang chạy nền ổn định'}
+                          {selectedJob.uploadProgress.resumedFromBytes &&
+                          selectedJob.uploadProgress.resumedFromBytes > 0
+                            ? ` · Nối tiếp từ ${(
+                                selectedJob.uploadProgress.resumedFromBytes /
+                                (1024 * 1024)
+                              ).toFixed(0)} MB`
+                            : ''}
+                        </span>
+                      </div>
                     )}
                   </div>
                 )}

@@ -1,4 +1,6 @@
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import path from 'path';
 import { Type } from '@google/genai';
 import type {
@@ -8,7 +10,9 @@ import type {
   CiPublishJob,
   CiPublishLogEntry,
   CiPublishPreflightCheck,
+  CiPublishResumableSession,
   CiPublishScheduleMode,
+  CiPublishUploadProgress,
   CiPublishVisibility,
   CiSocialAccount,
 } from '../../src/types/channelIntelligence';
@@ -1038,6 +1042,41 @@ export function cancelPublishJob(ownerId: string, jobId: string): CiPublishJob {
   return updated;
 }
 
+// Persistent Keep-Alive HTTPS agent for high-throughput multi-gigabyte YouTube uploads
+// Reuses the same warm TLS socket & TCP congestion window across all chunks
+const youtubeUploadHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 4,
+  maxFreeSockets: 2,
+});
+
+const youtubeUploadHttpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 4,
+  maxFreeSockets: 2,
+});
+
+// In-memory live progress overlay so 1-2s UI polling gets smooth byte-level speed/ETA without disk thrashing
+const liveUploadProgressMap = new Map<string, CiPublishUploadProgress>();
+const activePublishExecutionMap = new Map<string, Promise<CiPublishJob>>();
+
+export function attachLivePublishProgress(job: CiPublishJob): CiPublishJob {
+  if (job.status !== 'publishing') return job;
+  const live = liveUploadProgressMap.get(job.id);
+  if (!live) return job;
+  return {
+    ...job,
+    uploadProgress: live,
+  };
+}
+
+export function attachLivePublishProgressList(jobs: CiPublishJob[]): CiPublishJob[] {
+  if (liveUploadProgressMap.size === 0) return jobs;
+  return jobs.map((job) => attachLivePublishProgress(job));
+}
+
 function detectVideoMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === '.mov') return 'video/quicktime';
@@ -1054,22 +1093,32 @@ function sleepMs(ms: number): Promise<void> {
 
 function isRetryableUploadFailure(err: unknown): boolean {
   const name = String((err as any)?.name || '');
+  const code = String((err as any)?.code || '').toUpperCase();
   const msg = String((err as any)?.message || '').toLowerCase();
   return (
     name === 'TimeoutError' ||
     name === 'AbortError' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === 'EAI_AGAIN' ||
+    code === 'ENOTFOUND' ||
+    code === 'ECONNABORTED' ||
+    code === 'ERR_SOCKET_TIMEOUT' ||
     msg.includes('timeout') ||
     msg.includes('aborted') ||
     msg.includes('econnreset') ||
     msg.includes('etimedout') ||
+    msg.includes('epipe') ||
     msg.includes('eai_again') ||
     msg.includes('socket') ||
+    msg.includes('hang up') ||
     msg.includes('fetch failed') ||
     msg.includes('network')
   );
 }
 
-function parseResumableRangeNextOffset(rangeHeader: string | null): number | null {
+function parseResumableRangeNextOffset(rangeHeader: string | null | undefined): number | null {
   if (!rangeHeader) return null;
   const match = /bytes=\d+-(\d+)/i.exec(rangeHeader);
   if (!match) return null;
@@ -1077,14 +1126,235 @@ function parseResumableRangeNextOffset(rangeHeader: string | null): number | nul
   return Number.isFinite(lastByte) && lastByte >= 0 ? lastByte + 1 : null;
 }
 
+interface StreamPutResult {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  bodyText: string;
+}
+
+function streamChunkPutHttps(params: {
+  uploadUrl: string;
+  accessToken: string;
+  localFilePath: string;
+  mimeType: string;
+  offset: number;
+  chunkLength: number;
+  totalSize: number;
+  inactivityTimeoutMs?: number;
+  onBytesSent?: (bytesSentInChunk: number) => void;
+}): Promise<StreamPutResult> {
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(params.uploadUrl);
+    const isHttps = parsedUrl.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const endByte = params.offset + params.chunkLength - 1;
+    const inactivityMs = params.inactivityTimeoutMs ?? 60_000;
+
+    let settled = false;
+    let bytesSentInChunk = 0;
+    let lastEmitAt = 0;
+    let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+    let readStream: fs.ReadStream | null = null;
+    let req: http.ClientRequest | null = null;
+
+    const cleanup = () => {
+      if (inactivityTimer) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = null;
+      }
+      if (readStream && !readStream.destroyed) {
+        readStream.destroy();
+      }
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (req && !req.destroyed) {
+        req.destroy(err);
+      }
+      reject(err);
+    };
+
+    const bumpInactivityTimer = () => {
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => {
+        const timeoutErr = new Error(
+          `Không có dữ liệu truyền trong ${Math.round(inactivityMs / 1000)} giây (socket timeout).`
+        );
+        (timeoutErr as any).code = 'ETIMEDOUT';
+        fail(timeoutErr);
+      }, inactivityMs);
+    };
+
+    bumpInactivityTimer();
+
+    req = transport.request(
+      {
+        protocol: parsedUrl.protocol,
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: 'PUT',
+        agent: isHttps ? youtubeUploadHttpsAgent : youtubeUploadHttpAgent,
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          'Content-Type': params.mimeType,
+          'Content-Length': String(params.chunkLength),
+          'Content-Range': `bytes ${params.offset}-${endByte}/${params.totalSize}`,
+          Connection: 'keep-alive',
+        },
+      },
+      (res) => {
+        bumpInactivityTimer();
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => {
+          bumpInactivityTimer();
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            bodyText: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', (err) => fail(err));
+      }
+    );
+
+    req.on('socket', (socket) => {
+      // Allow TCP packet coalescing (full MSS frames) for maximum bulk upload speed
+      try {
+        socket.setNoDelay(false);
+        socket.setKeepAlive(true, 15_000);
+      } catch {
+        // non-fatal
+      }
+    });
+
+    req.on('error', (err) => fail(err));
+
+    readStream = fs.createReadStream(params.localFilePath, {
+      start: params.offset,
+      end: endByte,
+      highWaterMark: 1024 * 1024, // 1 MiB kernel stream buffer for high-speed disk-to-socket pipe
+    });
+
+    readStream.on('data', (chunk: Buffer | string) => {
+      const len = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      bytesSentInChunk += len;
+      bumpInactivityTimer();
+      const now = Date.now();
+      if (params.onBytesSent && (now - lastEmitAt >= 400 || bytesSentInChunk >= params.chunkLength)) {
+        lastEmitAt = now;
+        params.onBytesSent(Math.min(bytesSentInChunk, params.chunkLength));
+      }
+    });
+
+    readStream.on('error', (err) => fail(err));
+    readStream.pipe(req);
+  });
+}
+
+async function probeYouTubeUploadOffset(params: {
+  uploadUrl: string;
+  accessToken: string;
+  totalSize: number;
+}): Promise<{ status: number; nextOffset: number | null; bodyJson: any }> {
+  const probeRes = await fetch(params.uploadUrl, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${params.accessToken}`,
+      'Content-Length': '0',
+      'Content-Range': `bytes */${params.totalSize}`,
+    },
+    signal: AbortSignal.timeout(30_000),
+  });
+  const bodyJson: any =
+    probeRes.status === 200 || probeRes.status === 201
+      ? await probeRes.json().catch(() => ({}))
+      : {};
+  const nextOffset =
+    probeRes.status === 308
+      ? parseResumableRangeNextOffset(probeRes.headers.get('range')) ?? 0
+      : null;
+  return { status: probeRes.status, nextOffset, bodyJson };
+}
+
+async function initYouTubeResumableSession(params: {
+  accessToken: string;
+  totalSize: number;
+  mimeType: string;
+  initBody: string;
+}): Promise<string> {
+  let lastInitError = '';
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      const initRes = await fetch(
+        'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${params.accessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Length': String(params.totalSize),
+            'X-Upload-Content-Type': params.mimeType,
+          },
+          body: params.initBody,
+          signal: AbortSignal.timeout(45_000),
+        }
+      );
+
+      if (initRes.ok) {
+        const uploadUrl = initRes.headers.get('location');
+        if (!uploadUrl) {
+          throw new Error('YouTube API không trả về resumable upload Location header.');
+        }
+        return uploadUrl;
+      }
+
+      const errText = await initRes.text().catch(() => '');
+      lastInitError = `YouTube API từ chối khởi tạo upload (${initRes.status}): ${errText.slice(0, 300)}`;
+      if ((initRes.status >= 500 || initRes.status === 429 || initRes.status === 408) && attempt < 4) {
+        await sleepMs(attempt * 2000);
+        continue;
+      }
+      throw new Error(lastInitError);
+    } catch (err: any) {
+      lastInitError = String(err?.message || 'Lỗi kết nối khi khởi tạo phiên tải lên YouTube.');
+      if (isRetryableUploadFailure(err) && attempt < 4) {
+        await sleepMs(attempt * 2000);
+        continue;
+      }
+      throw new Error(lastInitError);
+    }
+  }
+  throw new Error(lastInitError || 'Không khởi tạo được phiên tải lên YouTube.');
+}
+
 async function uploadToYouTubeReal(params: {
   accessToken: string;
   localFilePath: string;
   job: CiPublishJob;
-  onProgress?: (uploadedBytes: number, totalBytes: number) => void;
+  refreshAccessToken?: () => Promise<string | null>;
+  onSessionCreated?: (session: CiPublishResumableSession) => void;
+  onSessionResumed?: (resumedOffsetBytes: number, totalSize: number) => void;
+  onProgress?: (info: {
+    uploadedBytes: number;
+    totalBytes: number;
+    speedBytesPerSec: number;
+    etaSeconds: number | null;
+    resumedFromBytes?: number;
+  }) => void;
 }): Promise<{ externalPostId: string; externalPostUrl: string; scheduledOnPlatform?: boolean }> {
   const stat = fs.statSync(params.localFilePath);
   const totalSize = stat.size;
+  const fileMtimeMs = Math.trunc(stat.mtimeMs);
   if (!Number.isFinite(totalSize) || totalSize <= 0) {
     throw new Error('Tệp video cục bộ rỗng (0 byte), không thể tải lên YouTube.');
   }
@@ -1124,201 +1394,308 @@ async function uploadToYouTubeReal(params: {
     status: statusPayload,
   });
 
-  // Step 1: Initialize YouTube Resumable Upload session (with retry on transient network/timeout)
+  let currentAccessToken = params.accessToken;
   let uploadUrl: string | null = null;
-  let lastInitError = '';
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  let offset = 0;
+  let resumedFromBytes = 0;
+
+  // Step 0: Attempt to resume an existing Google Resumable Upload session if file is unchanged (< 20h old)
+  const prevSession = params.job.resumableSession;
+  if (
+    prevSession &&
+    prevSession.uploadUrl &&
+    prevSession.filePath === params.localFilePath &&
+    prevSession.fileSize === totalSize &&
+    prevSession.fileMtimeMs === fileMtimeMs &&
+    Date.now() - Date.parse(prevSession.createdAt) < 20 * 60 * 60 * 1000
+  ) {
     try {
-      const initRes = await fetch(
-        'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${params.accessToken}`,
-            'Content-Type': 'application/json; charset=UTF-8',
-            'X-Upload-Content-Length': String(totalSize),
-            'X-Upload-Content-Type': mimeType,
-          },
-          body: initBody,
-          signal: AbortSignal.timeout(45_000),
+      const probe = await probeYouTubeUploadOffset({
+        uploadUrl: prevSession.uploadUrl,
+        accessToken: currentAccessToken,
+        totalSize,
+      });
+      if ((probe.status === 200 || probe.status === 201) && probe.bodyJson?.id) {
+        params.onProgress?.({
+          uploadedBytes: totalSize,
+          totalBytes: totalSize,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+        });
+        return {
+          externalPostId: String(probe.bodyJson.id),
+          externalPostUrl: `https://www.youtube.com/watch?v=${probe.bodyJson.id}`,
+          scheduledOnPlatform: useNativeSchedule,
+        };
+      }
+      if (probe.status === 308 && probe.nextOffset !== null && probe.nextOffset < totalSize) {
+        uploadUrl = prevSession.uploadUrl;
+        offset = probe.nextOffset;
+        resumedFromBytes = probe.nextOffset;
+        if (offset > 0) {
+          params.onSessionResumed?.(offset, totalSize);
         }
-      );
-
-      if (initRes.ok) {
-        uploadUrl = initRes.headers.get('location');
-        if (!uploadUrl) {
-          throw new Error('YouTube API không trả về resumable upload Location header.');
-        }
-        break;
       }
-
-      const errText = await initRes.text().catch(() => '');
-      lastInitError = `YouTube API từ chối khởi tạo upload (${initRes.status}): ${errText.slice(0, 300)}`;
-      if ((initRes.status >= 500 || initRes.status === 429 || initRes.status === 408) && attempt < 3) {
-        await sleepMs(attempt * 2000);
-        continue;
-      }
-      throw new Error(lastInitError);
-    } catch (err: any) {
-      lastInitError = String(err?.message || 'Lỗi kết nối khi khởi tạo phiên tải lên YouTube.');
-      if (isRetryableUploadFailure(err) && attempt < 3) {
-        await sleepMs(attempt * 2000);
-        continue;
-      }
-      throw new Error(lastInitError);
+    } catch {
+      // Ignore stale session probe errors and create a fresh session below
     }
   }
 
+  // Step 1: Create a new resumable upload session if not resuming
+  const createFreshSession = async () => {
+    const newUrl = await initYouTubeResumableSession({
+      accessToken: currentAccessToken,
+      totalSize,
+      mimeType,
+      initBody,
+    });
+    params.onSessionCreated?.({
+      uploadUrl: newUrl,
+      filePath: params.localFilePath,
+      fileSize: totalSize,
+      fileMtimeMs,
+      createdAt: new Date().toISOString(),
+    });
+    return newUrl;
+  };
+
   if (!uploadUrl) {
-    throw new Error(lastInitError || 'Không khởi tạo được phiên tải lên YouTube.');
+    uploadUrl = await createFreshSession();
   }
 
-  // Step 2: Stream file in 8 MiB chunks (multiple of 256 KiB per Google Resumable Upload protocol)
-  const CHUNK_SIZE = 8 * 1024 * 1024;
-  const PER_CHUNK_TIMEOUT_MS = 120_000;
-  const MAX_CHUNK_RETRIES = 4;
-  const chunkBuffer = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, totalSize));
-  const fd = fs.openSync(params.localFilePath, 'r');
+  // Step 2: Adaptive high-throughput streaming upload (32 MiB -> 64 MiB on fast links, stepping down on retries)
+  const MB = 1024 * 1024;
+  let chunkSize = 32 * MB; // Exact multiple of 256 KiB; ramps up to 64 MiB when fast
+  const MAX_CHUNK_SIZE = 64 * MB;
+  const MIN_CHUNK_SIZE = 8 * MB;
+  const MAX_CONSECUTIVE_ERRORS = 8;
+  const MAX_SESSION_RECREATIONS = 1;
 
-  try {
-    let offset = 0;
-    let consecutiveChunkErrors = 0;
-    const totalMb = (totalSize / (1024 * 1024)).toFixed(1);
+  let consecutiveErrors = 0;
+  let sessionRecreations = 0;
+  let tokenRefreshedDuringUpload = false;
+  let smoothedSpeedBps = 0;
+  let lastSpeedSampleAt = Date.now();
+  let lastSpeedSampleBytes = offset;
+  const totalMb = (totalSize / MB).toFixed(1);
 
-    while (offset < totalSize) {
-      const remaining = totalSize - offset;
-      const chunkLen = Math.min(CHUNK_SIZE, remaining);
-      let bytesReadTotal = 0;
-      while (bytesReadTotal < chunkLen) {
-        const n = fs.readSync(
-          fd,
-          chunkBuffer,
-          bytesReadTotal,
-          chunkLen - bytesReadTotal,
-          offset + bytesReadTotal
-        );
-        if (n <= 0) {
-          throw new Error('Không thể đọc đủ dữ liệu tệp video cục bộ trong quá trình tải lên YouTube.');
+  const emitProgress = (currentBytes: number) => {
+    const now = Date.now();
+    const dtSec = (now - lastSpeedSampleAt) / 1000;
+    if (dtSec >= 0.8 && currentBytes > lastSpeedSampleBytes) {
+      const instantBps = (currentBytes - lastSpeedSampleBytes) / dtSec;
+      smoothedSpeedBps =
+        smoothedSpeedBps > 0 ? smoothedSpeedBps * 0.7 + instantBps * 0.3 : instantBps;
+      lastSpeedSampleAt = now;
+      lastSpeedSampleBytes = currentBytes;
+    }
+    const remainingBytes = Math.max(0, totalSize - currentBytes);
+    const etaSeconds =
+      smoothedSpeedBps > 10_000 ? Math.max(1, Math.round(remainingBytes / smoothedSpeedBps)) : null;
+    params.onProgress?.({
+      uploadedBytes: Math.min(currentBytes, totalSize),
+      totalBytes: totalSize,
+      speedBytesPerSec: smoothedSpeedBps,
+      etaSeconds,
+      resumedFromBytes: resumedFromBytes > 0 ? resumedFromBytes : undefined,
+    });
+  };
+
+  emitProgress(offset);
+
+  while (offset < totalSize) {
+    const remaining = totalSize - offset;
+    const chunkLen = Math.min(chunkSize, remaining);
+    const chunkStartedAt = Date.now();
+
+    try {
+      const uploadRes = await streamChunkPutHttps({
+        uploadUrl,
+        accessToken: currentAccessToken,
+        localFilePath: params.localFilePath,
+        mimeType,
+        offset,
+        chunkLength: chunkLen,
+        totalSize,
+        inactivityTimeoutMs: 60_000,
+        onBytesSent: (bytesSentInChunk) => {
+          // Cap optimistic display at 99% until Google confirms the final byte
+          const optimistic = Math.min(offset + bytesSentInChunk, totalSize - 1);
+          emitProgress(optimistic);
+        },
+      });
+
+      // 200 / 201: Upload finished completely
+      if (uploadRes.status === 200 || uploadRes.status === 201) {
+        let uploadJson: any = {};
+        try {
+          uploadJson = JSON.parse(uploadRes.bodyText || '{}');
+        } catch {
+          uploadJson = {};
         }
-        bytesReadTotal += n;
+        if (!uploadJson?.id) {
+          throw new Error(
+            `YouTube trả về mã ${uploadRes.status} nhưng thiếu ID video: ${uploadJson?.error?.message || 'Unknown response'}`
+          );
+        }
+        params.onProgress?.({
+          uploadedBytes: totalSize,
+          totalBytes: totalSize,
+          speedBytesPerSec: smoothedSpeedBps,
+          etaSeconds: 0,
+          resumedFromBytes: resumedFromBytes > 0 ? resumedFromBytes : undefined,
+        });
+        return {
+          externalPostId: String(uploadJson.id),
+          externalPostUrl: `https://www.youtube.com/watch?v=${uploadJson.id}`,
+          scheduledOnPlatform: useNativeSchedule,
+        };
       }
 
-      const payload = bytesReadTotal === chunkBuffer.length ? chunkBuffer : chunkBuffer.subarray(0, bytesReadTotal);
-      const endByte = offset + bytesReadTotal - 1;
+      // 308 Resume Incomplete: chunk committed cleanly
+      if (uploadRes.status === 308) {
+        consecutiveErrors = 0;
+        const rangeHeader = Array.isArray(uploadRes.headers.range)
+          ? uploadRes.headers.range[0]
+          : uploadRes.headers.range;
+        const nextOffset = parseResumableRangeNextOffset(rangeHeader);
+        offset = nextOffset !== null ? nextOffset : offset + chunkLen;
+        emitProgress(offset);
 
-      try {
-        const uploadRes = await fetch(uploadUrl, {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${params.accessToken}`,
-            'Content-Type': mimeType,
-            'Content-Length': String(bytesReadTotal),
-            'Content-Range': `bytes ${offset}-${endByte}/${totalSize}`,
-          },
-          body: payload,
-          signal: AbortSignal.timeout(PER_CHUNK_TIMEOUT_MS),
-        });
+        // Adaptive ramp-up: if this chunk finished rapidly (> 7 MB/s), jump to 64 MiB chunks!
+        const elapsedSec = Math.max(0.1, (Date.now() - chunkStartedAt) / 1000);
+        const chunkSpeedBps = chunkLen / elapsedSec;
+        if (chunkSpeedBps > 7 * MB && chunkSize < MAX_CHUNK_SIZE) {
+          chunkSize = MAX_CHUNK_SIZE;
+        }
+        continue;
+      }
 
-        // 200 / 201: Upload finished completely
-        if (uploadRes.status === 200 || uploadRes.status === 201) {
-          const uploadJson: any = await uploadRes.json().catch(() => ({}));
-          if (!uploadJson?.id) {
-            throw new Error(
-              `YouTube trả về mã ${uploadRes.status} nhưng thiếu ID video: ${uploadJson?.error?.message || 'Unknown response'}`
-            );
+      // 401 Unauthorized mid-upload (e.g., 60-min Google access token expired during a large >1 GB upload)
+      if (uploadRes.status === 401 && params.refreshAccessToken && !tokenRefreshedDuringUpload) {
+        tokenRefreshedDuringUpload = true;
+        const freshToken = await params.refreshAccessToken();
+        if (freshToken) {
+          currentAccessToken = freshToken;
+          // Query exact committed offset with fresh token and keep uploading!
+          const probe = await probeYouTubeUploadOffset({
+            uploadUrl,
+            accessToken: currentAccessToken,
+            totalSize,
+          });
+          if ((probe.status === 200 || probe.status === 201) && probe.bodyJson?.id) {
+            return {
+              externalPostId: String(probe.bodyJson.id),
+              externalPostUrl: `https://www.youtube.com/watch?v=${probe.bodyJson.id}`,
+              scheduledOnPlatform: useNativeSchedule,
+            };
           }
-          params.onProgress?.(totalSize, totalSize);
+          if (probe.status === 308 && probe.nextOffset !== null) {
+            offset = probe.nextOffset;
+            lastSpeedSampleAt = Date.now();
+            lastSpeedSampleBytes = offset;
+            emitProgress(offset);
+          }
+          continue;
+        }
+      }
+
+      // 404 / 410: Resumable session expired on Google side — recreate once automatically
+      if ((uploadRes.status === 404 || uploadRes.status === 410) && sessionRecreations < MAX_SESSION_RECREATIONS) {
+        sessionRecreations += 1;
+        consecutiveErrors = 0;
+        offset = 0;
+        resumedFromBytes = 0;
+        lastSpeedSampleAt = Date.now();
+        lastSpeedSampleBytes = 0;
+        uploadUrl = await createFreshSession();
+        continue;
+      }
+
+      // Transient HTTP errors (408 / 429 / 5xx)
+      if (uploadRes.status >= 500 || uploadRes.status === 429 || uploadRes.status === 408) {
+        throw new Error(`HTTP ${uploadRes.status} từ máy chủ YouTube: ${uploadRes.bodyText.slice(0, 200)}`);
+      }
+
+      // Non-retryable 4xx (400 quota/metadata, 403 forbidden, etc.)
+      let errJson: any = {};
+      try {
+        errJson = JSON.parse(uploadRes.bodyText || '{}');
+      } catch {
+        errJson = {};
+      }
+      throw new Error(
+        `YouTube upload video thất bại (${uploadRes.status}): ${errJson?.error?.message || uploadRes.bodyText.slice(0, 220) || 'Unknown error'}`
+      );
+    } catch (err: any) {
+      const retryable =
+        isRetryableUploadFailure(err) || /^HTTP (408|429|5\d\d)\b/.test(String(err?.message || ''));
+      if (!retryable || consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+        const uploadedMb = (offset / MB).toFixed(1);
+        const rawReason = String(err?.message || 'Mất kết nối mạng');
+        if (isRetryableUploadFailure(err)) {
+          throw new Error(
+            `Mất kết nối khi tải lên YouTube tại ${uploadedMb}/${totalMb} MB sau ${consecutiveErrors + 1} lần tự thử lại (${rawReason}). Phiên đã được lưu — bấm "Thử đăng tải lại ngay" sẽ tự tải tiếp từ ${uploadedMb} MB mà không cần tải lại từ đầu.`
+          );
+        }
+        throw err;
+      }
+
+      consecutiveErrors += 1;
+      // Step down chunk size on choppy networks to improve completion reliability
+      if (chunkSize > MIN_CHUNK_SIZE) {
+        chunkSize = Math.max(MIN_CHUNK_SIZE, Math.floor(chunkSize / 2));
+      }
+      await sleepMs(Math.min(15_000, 1500 * Math.pow(2, Math.min(consecutiveErrors - 1, 4))));
+
+      // Query YouTube for exact committed byte offset before retrying
+      try {
+        const probe = await probeYouTubeUploadOffset({
+          uploadUrl,
+          accessToken: currentAccessToken,
+          totalSize,
+        });
+        if ((probe.status === 200 || probe.status === 201) && probe.bodyJson?.id) {
+          params.onProgress?.({
+            uploadedBytes: totalSize,
+            totalBytes: totalSize,
+            speedBytesPerSec: smoothedSpeedBps,
+            etaSeconds: 0,
+          });
           return {
-            externalPostId: String(uploadJson.id),
-            externalPostUrl: `https://www.youtube.com/watch?v=${uploadJson.id}`,
+            externalPostId: String(probe.bodyJson.id),
+            externalPostUrl: `https://www.youtube.com/watch?v=${probe.bodyJson.id}`,
             scheduledOnPlatform: useNativeSchedule,
           };
         }
-
-        // 308 Resume Incomplete: chunk accepted, advance to next byte offset
-        if (uploadRes.status === 308) {
-          consecutiveChunkErrors = 0;
-          const nextOffset = parseResumableRangeNextOffset(uploadRes.headers.get('range'));
-          offset = nextOffset !== null ? nextOffset : endByte + 1;
-          params.onProgress?.(Math.min(offset, totalSize), totalSize);
-          continue;
+        if (probe.status === 308 && probe.nextOffset !== null) {
+          offset = probe.nextOffset;
+          lastSpeedSampleAt = Date.now();
+          lastSpeedSampleBytes = offset;
+          emitProgress(offset);
+        } else if (probe.status === 401 && params.refreshAccessToken && !tokenRefreshedDuringUpload) {
+          tokenRefreshedDuringUpload = true;
+          const freshToken = await params.refreshAccessToken();
+          if (freshToken) currentAccessToken = freshToken;
+        } else if (
+          (probe.status === 404 || probe.status === 410) &&
+          sessionRecreations < MAX_SESSION_RECREATIONS
+        ) {
+          sessionRecreations += 1;
+          consecutiveErrors = 0;
+          offset = 0;
+          resumedFromBytes = 0;
+          lastSpeedSampleAt = Date.now();
+          lastSpeedSampleBytes = 0;
+          uploadUrl = await createFreshSession();
         }
-
-        // Transient HTTP errors (408 / 429 / 5xx): query committed offset & retry
-        if (uploadRes.status >= 500 || uploadRes.status === 429 || uploadRes.status === 408) {
-          const errText = await uploadRes.text().catch(() => '');
-          throw new Error(`HTTP ${uploadRes.status} từ máy chủ YouTube: ${errText.slice(0, 200)}`);
-        }
-
-        // Non-retryable 4xx (e.g., 400 quota/metadata, 401 token, 403 forbidden, 404/410 expired session)
-        const errJson: any = await uploadRes.json().catch(() => ({}));
-        throw new Error(
-          `YouTube upload video thất bại (${uploadRes.status}): ${errJson?.error?.message || 'Unknown error'}`
-        );
-      } catch (err: any) {
-        const retryable =
-          isRetryableUploadFailure(err) || /^HTTP (408|429|5\d\d)\b/.test(String(err?.message || ''));
-        if (!retryable || consecutiveChunkErrors >= MAX_CHUNK_RETRIES) {
-          const uploadedMb = (offset / (1024 * 1024)).toFixed(1);
-          const rawReason = String(err?.message || 'Timeout / lỗi kết nối');
-          if (isRetryableUploadFailure(err)) {
-            throw new Error(
-              `Quá thời gian chờ / mất kết nối khi tải lên YouTube tại ${uploadedMb}/${totalMb} MB sau ${consecutiveChunkErrors + 1} lần thử (${rawReason}). Vui lòng kiểm tra tốc độ mạng tải lên rồi bấm thử lại.`
-            );
-          }
-          throw err;
-        }
-
-        consecutiveChunkErrors += 1;
-        await sleepMs(Math.min(10_000, 1500 * Math.pow(2, consecutiveChunkErrors - 1)));
-
-        // Query YouTube for exact committed byte offset before retrying
-        try {
-          const probeRes = await fetch(uploadUrl, {
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${params.accessToken}`,
-              'Content-Length': '0',
-              'Content-Range': `bytes */${totalSize}`,
-            },
-            signal: AbortSignal.timeout(30_000),
-          });
-          if (probeRes.status === 200 || probeRes.status === 201) {
-            const doneJson: any = await probeRes.json().catch(() => ({}));
-            if (doneJson?.id) {
-              params.onProgress?.(totalSize, totalSize);
-              return {
-                externalPostId: String(doneJson.id),
-                externalPostUrl: `https://www.youtube.com/watch?v=${doneJson.id}`,
-                scheduledOnPlatform: useNativeSchedule,
-              };
-            }
-          } else if (probeRes.status === 308) {
-            const committedOffset = parseResumableRangeNextOffset(probeRes.headers.get('range'));
-            offset = committedOffset !== null ? committedOffset : 0;
-            params.onProgress?.(Math.min(offset, totalSize), totalSize);
-          } else if (probeRes.status === 404 || probeRes.status === 410) {
-            throw new Error(
-              'Phiên tải lên YouTube (resumable session) đã hết hạn giữa chừng. Vui lòng bấm thực thi lại.'
-            );
-          }
-        } catch (probeErr: any) {
-          if (String(probeErr?.message || '').includes('hết hạn giữa chừng')) {
-            throw probeErr;
-          }
-          // Ignore probe network hiccup and retry current offset
-        }
+      } catch {
+        // Ignore transient probe hiccup and retry from current offset
       }
     }
-
-    throw new Error('Đã gửi hết dữ liệu video nhưng YouTube chưa trả về mã xác nhận video.');
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore close errors
-    }
   }
+
+  throw new Error('Đã gửi hết dữ liệu video nhưng YouTube chưa trả về mã xác nhận video.');
 }
 
 async function uploadToTikTokReal(params: {
@@ -1536,10 +1913,15 @@ async function ensureFreshSocialAccountForPublish(
   return account;
 }
 
-export async function executePublishJobNow(
+function prepareJobForPublishingExecution(
   ownerId: string,
   jobId: string
-): Promise<CiPublishJob> {
+): {
+  existing: CiPublishJob;
+  publishingState: CiPublishJob;
+  content: CiContentItem | null;
+  account: CiSocialAccount | null;
+} {
   const existing = getCiPublishJobById(ownerId, jobId);
   if (!existing) {
     throw new Error('Không tìm thấy lệnh đăng tải.');
@@ -1557,26 +1939,26 @@ export async function executePublishJobNow(
   }
 
   const content = getCiContentItemById(ownerId, existing.contentItemId);
-  let account = getCiSocialAccountById(ownerId, existing.socialAccountId);
-  if (account) {
-    account = await ensureFreshSocialAccountForPublish(ownerId, account);
-  }
+  const account = getCiSocialAccountById(ownerId, existing.socialAccountId);
   const preflight = evaluatePublishPreflight({ ownerId, job: existing, content, account });
 
   const startIso = new Date().toISOString();
+  const initialProgress: CiPublishUploadProgress = {
+    percent: 2,
+    uploadedBytes: 0,
+    totalBytes: 0,
+    stage: `Đang kết nối API ${existing.platform.toUpperCase()}...`,
+    speedBytesPerSec: 0,
+    etaSeconds: null,
+    updatedAt: startIso,
+  };
   const publishingState: CiPublishJob = {
     ...existing,
     status: 'publishing',
     preflightPassed: preflight.passed,
     preflightChecks: preflight.checks,
     retryCount: existing.status === 'failed' ? existing.retryCount + 1 : existing.retryCount,
-    uploadProgress: {
-      percent: 2,
-      uploadedBytes: 0,
-      totalBytes: 0,
-      stage: `Đang kết nối API ${existing.platform.toUpperCase()}...`,
-      updatedAt: startIso,
-    },
+    uploadProgress: initialProgress,
     publishLogs: [
       makePublishLog(
         'info',
@@ -1587,9 +1969,27 @@ export async function executePublishJobNow(
     ].slice(0, 40),
     updatedAt: startIso,
   };
+  liveUploadProgressMap.set(publishingState.id, initialProgress);
   saveCiPublishJob(publishingState);
 
+  return { existing, publishingState, content, account };
+}
+
+async function runPreparedPublishJobExecution(params: {
+  ownerId: string;
+  existing: CiPublishJob;
+  publishingState: CiPublishJob;
+  content: CiContentItem | null;
+  account: CiSocialAccount | null;
+}): Promise<CiPublishJob> {
+  const { ownerId, existing, publishingState, content } = params;
+  let account = params.account;
+
   try {
+    if (account) {
+      account = await ensureFreshSocialAccountForPublish(ownerId, account);
+    }
+
     if (!content || content.approvalStatus !== 'approved') {
       throw new Error('Video gốc trong CI-07 chưa ở trạng thái đã phê duyệt (approved).');
     }
@@ -1620,14 +2020,18 @@ export async function executePublishJobNow(
 
     const localFileSize =
       localFilePath && fs.existsSync(localFilePath) ? fs.statSync(localFilePath).size : 0;
-    publishingState.uploadProgress = {
-      percent: 5,
+    const initProg: CiPublishUploadProgress = {
+      percent: 4,
       uploadedBytes: 0,
       totalBytes: localFileSize,
       stage: `Đang khởi tạo phiên tải lên ${existing.platform.toUpperCase()}...`,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
       updatedAt: new Date().toISOString(),
     };
-    publishingState.updatedAt = publishingState.uploadProgress.updatedAt;
+    publishingState.uploadProgress = initProg;
+    publishingState.updatedAt = initProg.updatedAt;
+    liveUploadProgressMap.set(publishingState.id, initProg);
     saveCiPublishJob(publishingState);
 
     let result: {
@@ -1641,53 +2045,101 @@ export async function executePublishJobNow(
           'YouTube Data API v3 yêu cầu tệp video MP4 cục bộ đã render từ Studio/Video Phái Sinh để tải lên.'
         );
       }
+      let lastDiskSaveAt = Date.now();
       let lastLoggedQuarter = 0;
+      const accountIdForRefresh = account.id;
       result = await uploadToYouTubeReal({
         accessToken: token.accessToken,
         localFilePath,
         job: publishingState,
-        onProgress: (uploadedBytes, totalBytes) => {
+        refreshAccessToken: async () => {
+          try {
+            await refreshSocialAccountHealthOrToken(ownerId, accountIdForRefresh);
+            const refreshedToken = getDecryptedSocialToken(ownerId, accountIdForRefresh);
+            return refreshedToken?.accessToken || null;
+          } catch {
+            return null;
+          }
+        },
+        onSessionCreated: (session) => {
+          publishingState.resumableSession = session;
+          publishingState.updatedAt = new Date().toISOString();
+          saveCiPublishJob(publishingState);
+        },
+        onSessionResumed: (resumedOffsetBytes, totalBytes) => {
+          const resumedMb = (resumedOffsetBytes / (1024 * 1024)).toFixed(1);
+          const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+          publishingState.publishLogs = [
+            makePublishLog(
+              'info',
+              'UPLOAD_RESUMED',
+              `Khôi phục phiên tải lên YouTube thành công — tiếp tục từ ${resumedMb}/${totalMb} MB (không phải tải lại từ đầu).`
+            ),
+            ...publishingState.publishLogs,
+          ].slice(0, 40);
+          publishingState.updatedAt = new Date().toISOString();
+          saveCiPublishJob(publishingState);
+        },
+        onProgress: ({ uploadedBytes, totalBytes, speedBytesPerSec, etaSeconds, resumedFromBytes }) => {
           const nowMs = Date.now();
           const nowIso = new Date(nowMs).toISOString();
           const rawPct =
-            totalBytes > 0 ? Math.min(99, Math.max(5, Math.round((uploadedBytes / totalBytes) * 100))) : 10;
+            totalBytes > 0 ? Math.min(99, Math.max(4, Math.round((uploadedBytes / totalBytes) * 100))) : 8;
           const pct = uploadedBytes >= totalBytes && totalBytes > 0 ? 100 : rawPct;
           const upMb = (uploadedBytes / (1024 * 1024)).toFixed(1);
           const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
-          publishingState.uploadProgress = {
+          const speedMbps = speedBytesPerSec > 0 ? (speedBytesPerSec / (1024 * 1024)).toFixed(1) : '';
+          const prog: CiPublishUploadProgress = {
             percent: pct,
             uploadedBytes,
             totalBytes,
+            speedBytesPerSec,
+            etaSeconds,
+            resumedFromBytes,
             stage:
               pct >= 100
                 ? 'Đang hoàn tất xác nhận video trên YouTube...'
+                : speedMbps
+                ? `Đang tải lên YouTube (${upMb}/${totMb} MB · ${speedMbps} MB/s)`
                 : `Đang tải lên YouTube (${upMb}/${totMb} MB)`,
             updatedAt: nowIso,
           };
+          // Always update in-memory map immediately (0 disk I/O cost!)
+          liveUploadProgressMap.set(publishingState.id, prog);
+          publishingState.uploadProgress = prog;
           publishingState.updatedAt = nowIso;
+
           const quarter = Math.floor(pct / 25);
-          if (quarter > lastLoggedQuarter && pct < 100) {
+          const reachedMilestone = quarter > lastLoggedQuarter && pct < 100;
+          if (reachedMilestone) {
             lastLoggedQuarter = quarter;
             publishingState.publishLogs = [
               makePublishLog(
                 'info',
                 'UPLOAD_PROGRESS',
-                `Đang tải video lên YouTube: ${pct}% (${upMb}/${totMb} MB)...`
+                `Đang tải video lên YouTube: ${pct}% (${upMb}/${totMb} MB${speedMbps ? ` · ${speedMbps} MB/s` : ''})...`
               ),
               ...publishingState.publishLogs,
             ].slice(0, 40);
           }
-          saveCiPublishJob(publishingState);
+
+          // Persist to disk only every 15s or at 25% milestones so disk I/O never throttles upload speed
+          if (reachedMilestone || nowMs - lastDiskSaveAt >= 15_000) {
+            lastDiskSaveAt = nowMs;
+            saveCiPublishJob(publishingState);
+          }
         },
       });
     } else if (existing.platform === 'tiktok') {
-      publishingState.uploadProgress = {
+      const tkProg: CiPublishUploadProgress = {
         percent: 25,
         uploadedBytes: 0,
         totalBytes: localFileSize,
         stage: 'Đang đẩy video lên máy chủ TikTok...',
         updatedAt: new Date().toISOString(),
       };
+      publishingState.uploadProgress = tkProg;
+      liveUploadProgressMap.set(publishingState.id, tkProg);
       saveCiPublishJob(publishingState);
       result = await uploadToTikTokReal({
         accessToken: token.accessToken,
@@ -1701,13 +2153,15 @@ export async function executePublishJobNow(
           'Facebook Graph API yêu cầu kết nối một Facebook Page (pages_manage_posts) có Page Access Token hợp lệ.'
         );
       }
-      publishingState.uploadProgress = {
+      const fbProg: CiPublishUploadProgress = {
         percent: 25,
         uploadedBytes: 0,
         totalBytes: localFileSize,
         stage: 'Đang đẩy video lên Facebook Graph API...',
         updatedAt: new Date().toISOString(),
       };
+      publishingState.uploadProgress = fbProg;
+      liveUploadProgressMap.set(publishingState.id, fbProg);
       saveCiPublishJob(publishingState);
       result = await uploadToFacebookReal({
         pageId: token.pageId,
@@ -1728,10 +2182,13 @@ export async function executePublishJobNow(
       externalPostUrl: result.externalPostUrl,
       publishedAt: doneIso,
       lastError: '',
+      resumableSession: null,
       uploadProgress: {
         percent: 100,
         uploadedBytes: localFileSize,
         totalBytes: localFileSize,
+        speedBytesPerSec: publishingState.uploadProgress?.speedBytesPerSec || 0,
+        etaSeconds: 0,
         stage: isNativeScheduled ? 'Đã đẩy lên lịch nền tảng' : 'Hoàn tất xuất bản',
         updatedAt: doneIso,
       },
@@ -1747,6 +2204,7 @@ export async function executePublishJobNow(
       ].slice(0, 40),
       updatedAt: doneIso,
     };
+    liveUploadProgressMap.delete(publishingState.id);
     saveCiPublishJob(publishedJob);
 
     updateCiContentItemRecord(ownerId, content.id, {
@@ -1767,7 +2225,7 @@ export async function executePublishJobNow(
   } catch (err: any) {
     const errMsg = String(err?.message || 'Lỗi không xác định khi gọi API đăng tải nền tảng.');
     const failIso = new Date().toISOString();
-    const prevProg = publishingState.uploadProgress;
+    const prevProg = liveUploadProgressMap.get(publishingState.id) || publishingState.uploadProgress;
     const failedJob: CiPublishJob = {
       ...publishingState,
       status: 'failed',
@@ -1775,6 +2233,8 @@ export async function executePublishJobNow(
       uploadProgress: prevProg
         ? {
             ...prevProg,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
             stage: 'Đăng tải thất bại',
             updatedAt: failIso,
           }
@@ -1785,6 +2245,7 @@ export async function executePublishJobNow(
       ].slice(0, 40),
       updatedAt: failIso,
     };
+    liveUploadProgressMap.delete(publishingState.id);
     saveCiPublishJob(failedJob);
 
     appendCiAuditLog({
@@ -1797,6 +2258,50 @@ export async function executePublishJobNow(
 
     return failedJob;
   }
+}
+
+export function startPublishJobInBackground(ownerId: string, jobId: string): CiPublishJob {
+  const existing = getCiPublishJobById(ownerId, jobId);
+  if (!existing) {
+    throw new Error('Không tìm thấy lệnh đăng tải.');
+  }
+  if (activePublishExecutionMap.has(jobId)) {
+    return attachLivePublishProgress(existing);
+  }
+  const prepared = prepareJobForPublishingExecution(ownerId, jobId);
+  const promise = runPreparedPublishJobExecution({
+    ownerId,
+    existing: prepared.existing,
+    publishingState: prepared.publishingState,
+    content: prepared.content,
+    account: prepared.account,
+  }).finally(() => {
+    activePublishExecutionMap.delete(jobId);
+  });
+  activePublishExecutionMap.set(jobId, promise);
+  return prepared.publishingState;
+}
+
+export async function executePublishJobNow(
+  ownerId: string,
+  jobId: string
+): Promise<CiPublishJob> {
+  const running = activePublishExecutionMap.get(jobId);
+  if (running) {
+    return await running;
+  }
+  const prepared = prepareJobForPublishingExecution(ownerId, jobId);
+  const promise = runPreparedPublishJobExecution({
+    ownerId,
+    existing: prepared.existing,
+    publishingState: prepared.publishingState,
+    content: prepared.content,
+    account: prepared.account,
+  }).finally(() => {
+    activePublishExecutionMap.delete(jobId);
+  });
+  activePublishExecutionMap.set(jobId, promise);
+  return await promise;
 }
 
 const activeScheduledJobIds = new Set<string>();
@@ -1966,8 +2471,8 @@ export async function directPublishContentToAccounts(params: {
       (Boolean(params.scheduledAt) && confirmed.scheduleMode === 'platform_native');
 
     if (shouldUploadImmediately) {
-      const executed = await executePublishJobNow(params.ownerId, confirmed.id);
-      jobs.push(executed);
+      const started = startPublishJobInBackground(params.ownerId, confirmed.id);
+      jobs.push(started);
     } else {
       jobs.push(confirmed);
     }

@@ -58,15 +58,17 @@ import {
   refreshSocialAccountHealthOrToken,
 } from './socialOAuthService';
 import {
+  attachLivePublishProgress,
+  attachLivePublishProgressList,
   cancelPublishJob,
   confirmPublishJob,
   createPublishJobValidated,
   directPublishContentToAccounts,
-  executePublishJobNow,
   generatePublishScheduleAdviceWithAi,
   rewritePublishJobMetadataWithAi,
   runDueScheduledPublishJobs,
   runPublishJobPreflight,
+  startPublishJobInBackground,
   updatePublishJobValidated,
 } from './publishingService';
 import {
@@ -1512,7 +1514,7 @@ export function createChannelIntelligenceRouter(
   router.get('/publishing/jobs', (req, res) => {
     const ownerId = resolveOwnerId(req);
     const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : undefined;
-    const items = listCiPublishJobs({
+    const rawItems = listCiPublishJobs({
       ownerId,
       projectId,
       platform: typeof req.query.platform === 'string' ? req.query.platform : undefined,
@@ -1522,6 +1524,7 @@ export function createChannelIntelligenceRouter(
       contentItemId:
         typeof req.query.contentItemId === 'string' ? req.query.contentItemId : undefined,
     });
+    const items = attachLivePublishProgressList(rawItems);
     const stats = getCiPublishingStats(
       ownerId,
       projectId && projectId !== 'all' ? projectId : undefined
@@ -1533,7 +1536,7 @@ export function createChannelIntelligenceRouter(
     const ownerId = resolveOwnerId(req);
     const job = getCiPublishJobById(ownerId, req.params.id);
     if (!job) return sendErr(res, 404, 'PUBLISH_JOB_NOT_FOUND', 'Không tìm thấy lệnh đăng tải.');
-    return sendOk(res, job);
+    return sendOk(res, attachLivePublishProgress(job));
   });
 
   router.post('/publishing/jobs', async (req, res) => {
@@ -1570,7 +1573,7 @@ export function createChannelIntelligenceRouter(
                 : 'Xác nhận sẵn sàng đăng tải ngay khi khởi tạo lệnh.',
         });
         if (job.scheduledAt && job.scheduleMode === 'platform_native') {
-          job = await executePublishJobNow(ownerId, job.id);
+          job = startPublishJobInBackground(ownerId, job.id);
         }
       }
       return res.status(201).json({ ok: true, data: job });
@@ -1653,13 +1656,11 @@ export function createChannelIntelligenceRouter(
     }
   });
 
-  router.post('/publishing/jobs/:id/execute', async (req, res) => {
-    req.setTimeout(0);
-    res.setTimeout(0);
+  router.post('/publishing/jobs/:id/execute', (req, res) => {
     try {
       const ownerId = resolveOwnerId(req);
-      const updated = await executePublishJobNow(ownerId, req.params.id);
-      return sendOk(res, updated);
+      const started = startPublishJobInBackground(ownerId, req.params.id);
+      return sendOk(res, started);
     } catch (err: any) {
       const msg = String(err?.message || 'Không thể thực thi đăng tải.');
       const status = msg.includes('Không tìm thấy') ? 404 : 400;

@@ -932,6 +932,7 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
       setItems((prev) => prev.map((x) => (x.id === res.content.id ? res.content : x)));
       setDirectPublishResults(res.jobs);
       window.dispatchEvent(new CustomEvent('ci:publish-jobs-changed'));
+      const publishingCount = res.jobs.filter((j) => j.status === 'publishing').length;
       const nativeScheduledCount = res.jobs.filter(
         (j) => j.status === 'published' && j.scheduledOnPlatform
       ).length;
@@ -940,9 +941,12 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
       ).length;
       const scheduledCount = res.jobs.filter((j) => j.status === 'scheduled').length;
       const failedCount = res.jobs.filter((j) => j.status === 'failed').length;
-      if (publishedCount > 0 || scheduledCount > 0 || nativeScheduledCount > 0) {
+      if (publishingCount > 0 || publishedCount > 0 || scheduledCount > 0 || nativeScheduledCount > 0) {
         setNoticeMsg(
           [
+            publishingCount > 0
+              ? `Đã bắt đầu tải video tốc độ cao trong nền lên ${publishingCount} tài khoản (mở Trung tâm đăng tải CI-09 để xem thanh tiến trình trực tiếp)`
+              : '',
             publishedCount > 0 ? `Đã đăng ngay lên ${publishedCount} tài khoản` : '',
             nativeScheduledCount > 0
               ? `Đã đẩy lịch lên nền tảng cho ${nativeScheduledCount} tài khoản (tắt máy vẫn tự đăng)`
@@ -2811,6 +2815,11 @@ export const ContentLibraryView: React.FC<ContentLibraryViewProps> = ({
                                         <span>Đã đăng thành công</span>
                                         <ExternalLink className="w-3 h-3" />
                                       </a>
+                                    ) : job.status === 'publishing' ? (
+                                      <span className="inline-flex items-center gap-1.5 text-indigo-600 dark:text-indigo-300 font-bold">
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        <span>Đang tải lên trong nền (xem tiến độ tại CI-09)</span>
+                                      </span>
                                     ) : job.status === 'scheduled' ? (
                                       <span className="text-cyan-600 dark:text-cyan-300 font-semibold">
                                         Đã vào Hàng đợi CI-09 · Tự đăng lúc{' '}
