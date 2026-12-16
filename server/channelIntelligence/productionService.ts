@@ -1116,6 +1116,139 @@ export async function saveCiLocalMediaBuffer(
   };
 }
 
+interface CiLocalChunkUploadSession {
+  uploadId: string;
+  ownerId: string;
+  storedFileName: string;
+  localFileName: string;
+  destPath: string;
+  receivedBytes: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const ciChunkUploadSessions = new Map<string, CiLocalChunkUploadSession>();
+const CI_CHUNK_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB max per local video
+
+function cleanupExpiredCiChunkUploads() {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, sess] of ciChunkUploadSessions.entries()) {
+    if (sess.updatedAt < cutoff) {
+      ciChunkUploadSessions.delete(id);
+      try {
+        if (fs.existsSync(sess.destPath)) fs.unlinkSync(sess.destPath);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
+export function initCiLocalVideoChunkedUpload(
+  ownerId: string,
+  originalName: string,
+  declaredFileSize?: number
+): { uploadId: string; storedFileName: string; localFileName: string } {
+  cleanupExpiredCiChunkUploads();
+  if (
+    typeof declaredFileSize === 'number' &&
+    Number.isFinite(declaredFileSize) &&
+    declaredFileSize > CI_CHUNK_MAX_FILE_BYTES
+  ) {
+    throw new Error('Dung lượng video vượt quá giới hạn tối đa 2 GB mỗi tệp.');
+  }
+  ensureCiMediaDir();
+  const { storedFileName, localFileName } = buildSafeStoredMediaName(originalName);
+  const destPath = path.resolve(CI_MEDIA_DIR, storedFileName);
+  fs.writeFileSync(destPath, Buffer.alloc(0));
+  const uploadId = generateCiId('ciup');
+  const now = Date.now();
+  ciChunkUploadSessions.set(uploadId, {
+    uploadId,
+    ownerId,
+    storedFileName,
+    localFileName,
+    destPath,
+    receivedBytes: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  return { uploadId, storedFileName, localFileName };
+}
+
+export function appendCiLocalVideoUploadChunk(
+  ownerId: string,
+  uploadId: string,
+  chunk: Buffer
+): { receivedBytes: number } {
+  const sess = ciChunkUploadSessions.get(uploadId);
+  if (!sess || sess.ownerId !== ownerId) {
+    throw new Error('Phiên tải lên không tồn tại hoặc đã hết hạn. Vui lòng thử tải lại.');
+  }
+  if (!chunk || chunk.byteLength === 0) {
+    throw new Error('Đoạn dữ liệu tải lên bị rỗng.');
+  }
+  if (sess.receivedBytes + chunk.byteLength > CI_CHUNK_MAX_FILE_BYTES) {
+    ciChunkUploadSessions.delete(uploadId);
+    try {
+      if (fs.existsSync(sess.destPath)) fs.unlinkSync(sess.destPath);
+    } catch {
+      // ignore
+    }
+    throw new Error('Dung lượng video vượt quá giới hạn tối đa 2 GB mỗi tệp.');
+  }
+  fs.appendFileSync(sess.destPath, chunk);
+  sess.receivedBytes += chunk.byteLength;
+  sess.updatedAt = Date.now();
+  return { receivedBytes: sess.receivedBytes };
+}
+
+export async function completeCiLocalVideoChunkedUpload(
+  ownerId: string,
+  uploadId: string
+): Promise<{
+  storedFileName: string;
+  mediaUrl: string;
+  localFileName: string;
+  durationSec: number | null;
+  aspectRatio: CiAspectRatio;
+  fileSize: number;
+}> {
+  const sess = ciChunkUploadSessions.get(uploadId);
+  if (!sess || sess.ownerId !== ownerId) {
+    throw new Error('Phiên tải lên không tồn tại hoặc đã hết hạn.');
+  }
+  ciChunkUploadSessions.delete(uploadId);
+  if (!fs.existsSync(sess.destPath) || sess.receivedBytes <= 0) {
+    try {
+      if (fs.existsSync(sess.destPath)) fs.unlinkSync(sess.destPath);
+    } catch {
+      // ignore
+    }
+    throw new Error('Tệp video tải lên bị rỗng hoặc chưa hoàn chỉnh.');
+  }
+  const meta = await probeCiVideoMetadata(sess.destPath);
+  return {
+    storedFileName: sess.storedFileName,
+    mediaUrl: `/api/v1/channel-intelligence/media/${encodeURIComponent(sess.storedFileName)}`,
+    localFileName: sess.localFileName,
+    durationSec: meta.durationSec,
+    aspectRatio: meta.aspectRatio,
+    fileSize: sess.receivedBytes,
+  };
+}
+
+export function abortCiLocalVideoChunkedUpload(ownerId: string, uploadId: string): void {
+  const sess = ciChunkUploadSessions.get(uploadId);
+  if (!sess || sess.ownerId !== ownerId) return;
+  ciChunkUploadSessions.delete(uploadId);
+  try {
+    if (fs.existsSync(sess.destPath)) fs.unlinkSync(sess.destPath);
+  } catch {
+    // ignore
+  }
+}
+
 export async function copyLocalFileToCiMedia(
   sourceFilePath: string,
   originalName: string

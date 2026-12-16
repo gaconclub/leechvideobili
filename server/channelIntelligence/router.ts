@@ -31,10 +31,14 @@ import {
   validateSafeSocialUrl,
 } from './researchService';
 import {
+  abortCiLocalVideoChunkedUpload,
   analyzeDownloadedVideoAndIngest,
+  appendCiLocalVideoUploadChunk,
+  completeCiLocalVideoChunkedUpload,
   createContentItemValidated,
   generatePlatformMetadataPackageWithAi,
   generateProjectContentPlanWithAi,
+  initCiLocalVideoChunkedUpload,
   reanalyzeContentItemFromVideoWithAi,
   resolveCiMediaFilePath,
   runContentPrePublishQaCheck,
@@ -1033,7 +1037,7 @@ export function createChannelIntelligenceRouter(
   // Upload a local video file from user's computer into data/ci_media for preview & direct publishing
   router.post(
     '/content/upload-local-video',
-    express.raw({ type: '*/*', limit: '250mb' }),
+    express.raw({ type: '*/*', limit: '30mb' }),
     async (req, res) => {
       try {
         resolveOwnerId(req);
@@ -1055,6 +1059,72 @@ export function createChannelIntelligenceRouter(
       }
     }
   );
+
+  router.post('/content/upload-local-video/init', (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const body = req.body || {};
+      const fileName = String(body.fileName || 'local_video.mp4');
+      const fileSize = typeof body.fileSize === 'number' ? body.fileSize : undefined;
+      const session = initCiLocalVideoChunkedUpload(ownerId, fileName, fileSize);
+      return res.status(201).json({ ok: true, data: session });
+    } catch (err: any) {
+      return sendErr(
+        res,
+        400,
+        'UPLOAD_INIT_ERROR',
+        err?.message || 'Không thể khởi tạo phiên tải lên video.'
+      );
+    }
+  });
+
+  router.post(
+    '/content/upload-local-video/:uploadId/chunk',
+    express.raw({ type: '*/*', limit: '16mb' }),
+    (req, res) => {
+      try {
+        const ownerId = resolveOwnerId(req);
+        const uploadId = String(req.params.uploadId || '').trim();
+        const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
+        const status = appendCiLocalVideoUploadChunk(ownerId, uploadId, chunk);
+        return res.json({ ok: true, data: status });
+      } catch (err: any) {
+        return sendErr(
+          res,
+          400,
+          'UPLOAD_CHUNK_ERROR',
+          err?.message || 'Không thể nhận đoạn dữ liệu video.'
+        );
+      }
+    }
+  );
+
+  router.post('/content/upload-local-video/:uploadId/complete', async (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const uploadId = String(req.params.uploadId || '').trim();
+      const saved = await completeCiLocalVideoChunkedUpload(ownerId, uploadId);
+      return res.status(201).json({ ok: true, data: saved });
+    } catch (err: any) {
+      return sendErr(
+        res,
+        400,
+        'UPLOAD_COMPLETE_ERROR',
+        err?.message || 'Không thể hoàn tất lưu tệp video cục bộ.'
+      );
+    }
+  });
+
+  router.delete('/content/upload-local-video/:uploadId', (req, res) => {
+    try {
+      const ownerId = resolveOwnerId(req);
+      const uploadId = String(req.params.uploadId || '').trim();
+      abortCiLocalVideoChunkedUpload(ownerId, uploadId);
+      return res.json({ ok: true });
+    } catch {
+      return res.json({ ok: true });
+    }
+  });
 
   // Automatically ingest a completed batch-download job, analyze keyframes with Gemini, and add to CI-07
   router.post('/content/ingest-download-job', async (req, res) => {
