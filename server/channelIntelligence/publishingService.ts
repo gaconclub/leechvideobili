@@ -1042,21 +1042,44 @@ export function cancelPublishJob(ownerId: string, jobId: string): CiPublishJob {
   return updated;
 }
 
-// Persistent Keep-Alive HTTPS agent for high-throughput multi-gigabyte YouTube uploads
-// Reuses the same warm TLS socket & TCP congestion window across all chunks
+// Persistent Keep-Alive HTTPS agent for stable multi-gigabyte YouTube uploads.
+// Idle sockets are flushed on stalls/errors so degraded TCP connections are never reused.
 const youtubeUploadHttpsAgent = new https.Agent({
   keepAlive: true,
-  keepAliveMsecs: 30_000,
-  maxSockets: 4,
-  maxFreeSockets: 2,
+  keepAliveMsecs: 20_000,
+  maxSockets: 2,
+  maxFreeSockets: 1,
 });
 
 const youtubeUploadHttpAgent = new http.Agent({
   keepAlive: true,
-  keepAliveMsecs: 30_000,
-  maxSockets: 4,
-  maxFreeSockets: 2,
+  keepAliveMsecs: 20_000,
+  maxSockets: 2,
+  maxFreeSockets: 1,
 });
+
+// Prefer IPv4 on dual-stack home Wi-Fi / ISP routers where IPv6 upload peering often stalls;
+// automatically falls back to dual-stack if the environment does not support IPv4.
+let preferIpv4ForYouTubeUpload = true;
+
+function destroyIdleUploadSockets(): void {
+  const destroyFree = (agent: http.Agent) => {
+    const freeSockets = (agent as any).freeSockets as Record<string, any[]> | undefined;
+    if (!freeSockets) return;
+    for (const sockets of Object.values(freeSockets)) {
+      if (!Array.isArray(sockets)) continue;
+      for (const sock of sockets) {
+        try {
+          sock?.destroy?.();
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+  };
+  destroyFree(youtubeUploadHttpsAgent);
+  destroyFree(youtubeUploadHttpAgent);
+}
 
 // In-memory live progress overlay so 1-2s UI polling gets smooth byte-level speed/ETA without disk thrashing
 const liveUploadProgressMap = new Map<string, CiPublishUploadProgress>();
@@ -1098,6 +1121,7 @@ function isRetryableUploadFailure(err: unknown): boolean {
   return (
     name === 'TimeoutError' ||
     name === 'AbortError' ||
+    code === 'ESTALLED' ||
     code === 'ECONNRESET' ||
     code === 'ETIMEDOUT' ||
     code === 'EPIPE' ||
@@ -1105,8 +1129,13 @@ function isRetryableUploadFailure(err: unknown): boolean {
     code === 'ENOTFOUND' ||
     code === 'ECONNABORTED' ||
     code === 'ERR_SOCKET_TIMEOUT' ||
+    code === 'EADDRNOTAVAIL' ||
+    code === 'ENETUNREACH' ||
+    code === 'EAFNOSUPPORT' ||
     msg.includes('timeout') ||
     msg.includes('aborted') ||
+    msg.includes('stalled') ||
+    msg.includes('nghẽn') ||
     msg.includes('econnreset') ||
     msg.includes('etimedout') ||
     msg.includes('epipe') ||
@@ -1141,6 +1170,10 @@ function streamChunkPutHttps(params: {
   chunkLength: number;
   totalSize: number;
   inactivityTimeoutMs?: number;
+  responseTimeoutMs?: number;
+  stallMinBytesPerSec?: number;
+  stallGraceMs?: number;
+  stallTriggerMs?: number;
   onBytesSent?: (bytesSentInChunk: number) => void;
 }): Promise<StreamPutResult> {
   return new Promise((resolve, reject) => {
@@ -1148,19 +1181,35 @@ function streamChunkPutHttps(params: {
     const isHttps = parsedUrl.protocol === 'https:';
     const transport = isHttps ? https : http;
     const endByte = params.offset + params.chunkLength - 1;
-    const inactivityMs = params.inactivityTimeoutMs ?? 60_000;
+    const inactivityMs = params.inactivityTimeoutMs ?? 30_000;
+    const responseTimeoutMs = params.responseTimeoutMs ?? 45_000;
+    const stallMinBytesPerSec = params.stallMinBytesPerSec ?? 35 * 1024; // 35 KB/s
+    const stallGraceMs = params.stallGraceMs ?? 10_000;
+    const stallTriggerMs = params.stallTriggerMs ?? 15_000;
 
     let settled = false;
-    let bytesSentInChunk = 0;
-    let lastEmitAt = 0;
-    let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+    let responseStarted = false;
+    let waitingForDrain = false;
+    let streamEnded = false;
+    let bytesSubmittedToReq = 0;
+
+    let activeSocket: import('net').Socket | null = null;
+    let initialSocketBytesWritten = 0;
+    let lastWireDelta = 0;
+    let lastWireActivityAt = Date.now();
+    let requestBodyFinishedAt: number | null = null;
+    let lowSpeedSinceAt: number | null = null;
+    const chunkStartedAt = Date.now();
+    const wireSamples: Array<{ at: number; bytes: number }> = [{ at: chunkStartedAt, bytes: 0 }];
+
+    let monitorInterval: ReturnType<typeof setInterval> | null = null;
     let readStream: fs.ReadStream | null = null;
     let req: http.ClientRequest | null = null;
 
     const cleanup = () => {
-      if (inactivityTimer) {
-        clearTimeout(inactivityTimer);
-        inactivityTimer = null;
+      if (monitorInterval) {
+        clearInterval(monitorInterval);
+        monitorInterval = null;
       }
       if (readStream && !readStream.destroyed) {
         readStream.destroy();
@@ -1171,24 +1220,37 @@ function streamChunkPutHttps(params: {
       if (settled) return;
       settled = true;
       cleanup();
+      const errCode = String((err as any)?.code || '').toUpperCase();
+      if (
+        preferIpv4ForYouTubeUpload &&
+        (errCode === 'EADDRNOTAVAIL' ||
+          errCode === 'ENETUNREACH' ||
+          errCode === 'EAFNOSUPPORT' ||
+          errCode === 'ENOTFOUND')
+      ) {
+        preferIpv4ForYouTubeUpload = false;
+      }
+      // Always destroy the underlying socket on error/stall so a poisoned TCP connection
+      // is never returned to the Keep-Alive agent pool.
+      try {
+        activeSocket?.destroy();
+      } catch {
+        // non-fatal
+      }
       if (req && !req.destroyed) {
         req.destroy(err);
       }
       reject(err);
     };
 
-    const bumpInactivityTimer = () => {
-      if (inactivityTimer) clearTimeout(inactivityTimer);
-      inactivityTimer = setTimeout(() => {
-        const timeoutErr = new Error(
-          `Không có dữ liệu truyền trong ${Math.round(inactivityMs / 1000)} giây (socket timeout).`
-        );
-        (timeoutErr as any).code = 'ETIMEDOUT';
-        fail(timeoutErr);
-      }, inactivityMs);
+    const getRealWireBodyBytes = (): { wireDelta: number; bodyBytes: number } => {
+      if (!activeSocket) return { wireDelta: 0, bodyBytes: 0 };
+      const wireDelta = Math.max(0, activeSocket.bytesWritten - initialSocketBytesWritten);
+      // Subtract ~512B HTTP header/TLS framing overhead and cap by submitted disk bytes & chunkLength
+      const estimated = Math.max(0, wireDelta - 512);
+      const bodyBytes = Math.min(params.chunkLength, bytesSubmittedToReq, estimated);
+      return { wireDelta, bodyBytes };
     };
-
-    bumpInactivityTimer();
 
     req = transport.request(
       {
@@ -1198,6 +1260,7 @@ function streamChunkPutHttps(params: {
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method: 'PUT',
         agent: isHttps ? youtubeUploadHttpsAgent : youtubeUploadHttpAgent,
+        family: preferIpv4ForYouTubeUpload ? 4 : undefined,
         headers: {
           Authorization: `Bearer ${params.accessToken}`,
           'Content-Type': params.mimeType,
@@ -1207,10 +1270,11 @@ function streamChunkPutHttps(params: {
         },
       },
       (res) => {
-        bumpInactivityTimer();
+        responseStarted = true;
+        lastWireActivityAt = Date.now();
         const chunks: Buffer[] = [];
         res.on('data', (chunk: Buffer) => {
-          bumpInactivityTimer();
+          lastWireActivityAt = Date.now();
           chunks.push(chunk);
         });
         res.on('end', () => {
@@ -1228,9 +1292,14 @@ function streamChunkPutHttps(params: {
     );
 
     req.on('socket', (socket) => {
-      // Allow TCP packet coalescing (full MSS frames) for maximum bulk upload speed
+      activeSocket = socket;
+      initialSocketBytesWritten = socket.bytesWritten;
+      lastWireDelta = 0;
+      lastWireActivityAt = Date.now();
       try {
-        socket.setNoDelay(false);
+        // Disable Nagle to avoid 40-200ms Delayed ACK stalls with TLS records on Wi-Fi;
+        // our 64 KiB writes already fill full 1460-byte TCP MSS packets.
+        socket.setNoDelay(true);
         socket.setKeepAlive(true, 15_000);
       } catch {
         // non-fatal
@@ -1239,25 +1308,122 @@ function streamChunkPutHttps(params: {
 
     req.on('error', (err) => fail(err));
 
+    // Monitor actual wire progress every 500 ms so UI progress reflects real network transmission
+    // (never local NVMe-to-RAM buffering) and stalled TCP sockets are recycled automatically.
+    monitorInterval = setInterval(() => {
+      if (settled) return;
+      const now = Date.now();
+
+      if (responseStarted) {
+        if (now - lastWireActivityAt >= responseTimeoutMs) {
+          const timeoutErr = new Error(
+            `YouTube phản hồi chậm quá ${Math.round(responseTimeoutMs / 1000)} giây sau khi nhận gói dữ liệu.`
+          );
+          (timeoutErr as any).code = 'ETIMEDOUT';
+          fail(timeoutErr);
+        }
+        return;
+      }
+
+      const { wireDelta, bodyBytes } = getRealWireBodyBytes();
+      if (wireDelta > lastWireDelta) {
+        lastWireDelta = wireDelta;
+        lastWireActivityAt = now;
+        if (params.onBytesSent && bodyBytes > 0) {
+          params.onBytesSent(bodyBytes);
+        }
+      }
+
+      // 1. Complete idle timeout (zero wire bytes moved)
+      const idleLimitMs = requestBodyFinishedAt !== null ? responseTimeoutMs : inactivityMs;
+      const idleBaseAt =
+        requestBodyFinishedAt !== null
+          ? Math.max(lastWireActivityAt, requestBodyFinishedAt)
+          : lastWireActivityAt;
+      if (now - idleBaseAt >= idleLimitMs) {
+        const timeoutErr = new Error(
+          `Không có dữ liệu truyền qua mạng trong ${Math.round(idleLimitMs / 1000)} giây (socket timeout).`
+        );
+        (timeoutErr as any).code = 'ETIMEDOUT';
+        fail(timeoutErr);
+        return;
+      }
+
+      // 2. Proactive TCP stall detector: recycle poisoned sockets stuck at a few KB/s on Wi-Fi
+      wireSamples.push({ at: now, bytes: wireDelta });
+      while (wireSamples.length > 2 && now - wireSamples[0].at > 10_000) {
+        wireSamples.shift();
+      }
+
+      const stillTransmittingBody =
+        requestBodyFinishedAt === null &&
+        req !== null &&
+        !req.writableEnded &&
+        bodyBytes < params.chunkLength;
+
+      if (stillTransmittingBody && now - chunkStartedAt >= stallGraceMs && wireSamples.length >= 2) {
+        const oldest = wireSamples[0];
+        const windowSec = (now - oldest.at) / 1000;
+        if (windowSec >= 7.5) {
+          const rollingBps = Math.max(0, wireDelta - oldest.bytes) / windowSec;
+          if (rollingBps < stallMinBytesPerSec) {
+            if (lowSpeedSinceAt === null) {
+              lowSpeedSinceAt = now;
+            } else if (now - lowSpeedSinceAt >= stallTriggerMs) {
+              const stallErr = new Error(
+                `Tốc độ kết nối TCP bị nghẽn xuống còn ${(rollingBps / 1024).toFixed(0)} KB/s, đang tự động mở kết nối mới.`
+              );
+              (stallErr as any).code = 'ESTALLED';
+              fail(stallErr);
+              return;
+            }
+          } else {
+            lowSpeedSinceAt = null;
+          }
+        }
+      }
+    }, 500);
+
+    // Strict manual backpressure pump (64 KiB read chunks + req.write/drain pacing).
+    // Never combines .on('data') with .pipe(), keeping Node's user-space write buffer tiny
+    // so NVMe reads cannot flood the Wi-Fi driver queue and trigger TCP bufferbloat.
     readStream = fs.createReadStream(params.localFilePath, {
       start: params.offset,
       end: endByte,
-      highWaterMark: 1024 * 1024, // 1 MiB kernel stream buffer for high-speed disk-to-socket pipe
+      highWaterMark: 64 * 1024,
     });
 
-    readStream.on('data', (chunk: Buffer | string) => {
-      const len = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
-      bytesSentInChunk += len;
-      bumpInactivityTimer();
-      const now = Date.now();
-      if (params.onBytesSent && (now - lastEmitAt >= 400 || bytesSentInChunk >= params.chunkLength)) {
-        lastEmitAt = now;
-        params.onBytesSent(Math.min(bytesSentInChunk, params.chunkLength));
+    const pump = () => {
+      if (settled || waitingForDrain || !readStream || !req || req.destroyed) return;
+      while (!settled && !waitingForDrain) {
+        const chunk = readStream.read() as Buffer | null;
+        if (chunk === null) break;
+        bytesSubmittedToReq += chunk.length;
+        const canContinue = req.write(chunk);
+        if (!canContinue) {
+          waitingForDrain = true;
+          req.once('drain', () => {
+            waitingForDrain = false;
+            pump();
+          });
+          return;
+        }
+      }
+      if (streamEnded && !waitingForDrain && !req.writableEnded && !req.destroyed) {
+        requestBodyFinishedAt = Date.now();
+        req.end();
+      }
+    };
+
+    readStream.on('readable', pump);
+    readStream.on('end', () => {
+      streamEnded = true;
+      if (!waitingForDrain && req && !req.writableEnded && !req.destroyed) {
+        requestBodyFinishedAt = Date.now();
+        req.end();
       }
     });
-
     readStream.on('error', (err) => fail(err));
-    readStream.pipe(req);
   });
 }
 
@@ -1463,12 +1629,19 @@ async function uploadToYouTubeReal(params: {
     uploadUrl = await createFreshSession();
   }
 
-  // Step 2: Adaptive high-throughput streaming upload (32 MiB -> 64 MiB on fast links, stepping down on retries)
+  // Step 2: Bandwidth-matched adaptive streaming upload (4 MiB .. 32 MiB, targeting ~8s/chunk).
+  // Starting at 8 MiB calibrates quickly on Wi-Fi without bufferbloat and ramps smoothly on Fiber.
   const MB = 1024 * 1024;
-  let chunkSize = 32 * MB; // Exact multiple of 256 KiB; ramps up to 64 MiB when fast
-  const MAX_CHUNK_SIZE = 64 * MB;
-  const MIN_CHUNK_SIZE = 8 * MB;
-  const MAX_CONSECUTIVE_ERRORS = 8;
+  const MIN_CHUNK_SIZE = 4 * MB; // Exact multiple of 256 KiB
+  const MAX_CHUNK_SIZE = 32 * MB; // Exact multiple of 256 KiB
+  const quantizeChunkSize = (rawBytes: number): number => {
+    const clamped = Math.max(MIN_CHUNK_SIZE, Math.min(MAX_CHUNK_SIZE, rawBytes));
+    // Round to 1 MiB increments (guaranteed multiple of 256 KiB required by YouTube Resumable API)
+    return Math.max(MIN_CHUNK_SIZE, Math.min(MAX_CHUNK_SIZE, Math.round(clamped / MB) * MB));
+  };
+
+  let chunkSize = 8 * MB;
+  const MAX_CONSECUTIVE_ERRORS = 12;
   const MAX_SESSION_RECREATIONS = 1;
 
   let consecutiveErrors = 0;
@@ -1481,13 +1654,18 @@ async function uploadToYouTubeReal(params: {
 
   const emitProgress = (currentBytes: number) => {
     const now = Date.now();
-    const dtSec = (now - lastSpeedSampleAt) / 1000;
-    if (dtSec >= 0.8 && currentBytes > lastSpeedSampleBytes) {
-      const instantBps = (currentBytes - lastSpeedSampleBytes) / dtSec;
-      smoothedSpeedBps =
-        smoothedSpeedBps > 0 ? smoothedSpeedBps * 0.7 + instantBps * 0.3 : instantBps;
+    if (currentBytes < lastSpeedSampleBytes) {
       lastSpeedSampleAt = now;
       lastSpeedSampleBytes = currentBytes;
+    } else {
+      const dtSec = (now - lastSpeedSampleAt) / 1000;
+      if (dtSec >= 0.8 && currentBytes > lastSpeedSampleBytes) {
+        const instantBps = (currentBytes - lastSpeedSampleBytes) / dtSec;
+        smoothedSpeedBps =
+          smoothedSpeedBps > 0 ? smoothedSpeedBps * 0.65 + instantBps * 0.35 : instantBps;
+        lastSpeedSampleAt = now;
+        lastSpeedSampleBytes = currentBytes;
+      }
     }
     const remainingBytes = Math.max(0, totalSize - currentBytes);
     const etaSeconds =
@@ -1517,7 +1695,11 @@ async function uploadToYouTubeReal(params: {
         offset,
         chunkLength: chunkLen,
         totalSize,
-        inactivityTimeoutMs: 60_000,
+        inactivityTimeoutMs: 30_000,
+        responseTimeoutMs: 45_000,
+        stallMinBytesPerSec: 35 * 1024,
+        stallGraceMs: 10_000,
+        stallTriggerMs: 15_000,
         onBytesSent: (bytesSentInChunk) => {
           // Cap optimistic display at 99% until Google confirms the final byte
           const optimistic = Math.min(offset + bytesSentInChunk, totalSize - 1);
@@ -1562,11 +1744,15 @@ async function uploadToYouTubeReal(params: {
         offset = nextOffset !== null ? nextOffset : offset + chunkLen;
         emitProgress(offset);
 
-        // Adaptive ramp-up: if this chunk finished rapidly (> 7 MB/s), jump to 64 MiB chunks!
-        const elapsedSec = Math.max(0.1, (Date.now() - chunkStartedAt) / 1000);
+        // Adapt next chunk size to actual committed wire speed, targeting ~8 seconds per chunk.
+        const elapsedSec = Math.max(0.25, (Date.now() - chunkStartedAt) / 1000);
         const chunkSpeedBps = chunkLen / elapsedSec;
-        if (chunkSpeedBps > 7 * MB && chunkSize < MAX_CHUNK_SIZE) {
-          chunkSize = MAX_CHUNK_SIZE;
+        const targetChunkSize = quantizeChunkSize(chunkSpeedBps * 8);
+        if (targetChunkSize > chunkSize) {
+          // Ramp up conservatively (at most 2x per chunk) to avoid sudden Wi-Fi buffer spikes
+          chunkSize = quantizeChunkSize(Math.min(targetChunkSize, chunkSize * 2));
+        } else if (targetChunkSize < chunkSize) {
+          chunkSize = targetChunkSize;
         }
         continue;
       }
@@ -1608,6 +1794,7 @@ async function uploadToYouTubeReal(params: {
         resumedFromBytes = 0;
         lastSpeedSampleAt = Date.now();
         lastSpeedSampleBytes = 0;
+        destroyIdleUploadSockets();
         uploadUrl = await createFreshSession();
         continue;
       }
@@ -1628,6 +1815,7 @@ async function uploadToYouTubeReal(params: {
         `YouTube upload video thất bại (${uploadRes.status}): ${errJson?.error?.message || uploadRes.bodyText.slice(0, 220) || 'Unknown error'}`
       );
     } catch (err: any) {
+      const errCode = String(err?.code || '').toUpperCase();
       const retryable =
         isRetryableUploadFailure(err) || /^HTTP (408|429|5\d\d)\b/.test(String(err?.message || ''));
       if (!retryable || consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
@@ -1642,11 +1830,20 @@ async function uploadToYouTubeReal(params: {
       }
 
       consecutiveErrors += 1;
-      // Step down chunk size on choppy networks to improve completion reliability
+      // Flush any idle Keep-Alive sockets so the retry opens a brand-new TCP/TLS connection
+      destroyIdleUploadSockets();
+
+      // Step down chunk size on choppy Wi-Fi to improve completion stability
       if (chunkSize > MIN_CHUNK_SIZE) {
-        chunkSize = Math.max(MIN_CHUNK_SIZE, Math.floor(chunkSize / 2));
+        chunkSize = quantizeChunkSize(chunkSize / 2);
       }
-      await sleepMs(Math.min(15_000, 1500 * Math.pow(2, Math.min(consecutiveErrors - 1, 4))));
+
+      // Fast reconnect on proactive TCP stall reset; exponential backoff on hard network drops
+      const backoffMs =
+        errCode === 'ESTALLED'
+          ? 1500
+          : Math.min(12_000, 1500 * Math.pow(2, Math.min(consecutiveErrors - 1, 3)));
+      await sleepMs(backoffMs);
 
       // Query YouTube for exact committed byte offset before retrying
       try {
