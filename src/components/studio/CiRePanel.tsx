@@ -539,6 +539,7 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
           format: 'mp4',
           // Always download untouched raw video into CI-RE; watermark removal/logo/transform happen in CI-RE final pass
           watermark: 'none',
+          rawOnly: true,
           sessdata,
           ytCookies,
         }),

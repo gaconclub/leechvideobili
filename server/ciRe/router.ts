@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import express, { type Request, type Response } from 'express';
 import { derivativeJobs, getStudioAsset, listStudioLibraryVideos } from '../derivative';
@@ -157,6 +158,73 @@ function safeResolveChildPath(baseDir: string, fileName: string): string | null 
   const rel = path.relative(path.resolve(baseDir), full);
   if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
   return fs.existsSync(full) ? full : null;
+}
+
+function isPathInsideDir(filePath: string, dirPath: string): boolean {
+  if (!filePath || !dirPath) return false;
+  const resolvedFile = path.resolve(filePath);
+  const resolvedDir = path.resolve(dirPath);
+  const rel = path.relative(resolvedDir, resolvedFile);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function isVolatileTempSourcePath(filePath: string): boolean {
+  const resolved = path.resolve(filePath);
+  if (isPathInsideDir(resolved, os.tmpdir())) return true;
+  const normalized = resolved.replace(/\\/g, '/').toLowerCase();
+  return normalized.includes('/bili-downloads/');
+}
+
+async function copySourceIntoProjectDir(
+  projectId: string,
+  sourceFilePath: string,
+  displayName: string
+): Promise<{ filePath: string; fileName: string }> {
+  ensureCiReProjectDirs(projectId);
+  const srcDir = getCiReProjectDir(projectId, 'source');
+  if (isPathInsideDir(sourceFilePath, srcDir)) {
+    return {
+      filePath: path.resolve(sourceFilePath),
+      fileName: displayName || path.basename(sourceFilePath),
+    };
+  }
+  const safeBase = sanitizeCiReFileName(displayName || path.basename(sourceFilePath));
+  let targetName = safeBase;
+  let targetPath = path.join(srcDir, targetName);
+  if (fs.existsSync(targetPath)) {
+    const ext = path.extname(targetName);
+    const stem = path.basename(targetName, ext);
+    targetName = `${stem}_${Date.now().toString(36)}${ext}`;
+    targetPath = path.join(srcDir, targetName);
+  }
+  const partPath = `${targetPath}.part`;
+  try {
+    await fs.promises.copyFile(sourceFilePath, partPath);
+    fs.renameSync(partPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+  return {
+    filePath: targetPath,
+    fileName: displayName || targetName,
+  };
+}
+
+function removeOwnedSourceFileIfExists(projectId: string, filePath?: string | null): void {
+  if (!filePath) return;
+  try {
+    const srcDir = getCiReProjectDir(projectId, 'source');
+    if (isPathInsideDir(filePath, srcDir) && fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // ignore cleanup error
+  }
 }
 
 export function createCiReRouter(deps?: CiReRouterDeps): express.Router {
@@ -446,18 +514,35 @@ export function createCiReRouter(deps?: CiReRouterDeps): express.Router {
     displayName: string,
     refId?: string
   ) {
-    const metadata = await probeSourceVideo(filePath);
+    const existingProject = getCiReProject(projectId);
+    const prevOwnedPath = existingProject?.sourceVideo?.filePath || null;
+
+    let effectivePath = filePath;
+    let effectiveDisplayName = displayName || path.basename(filePath);
+    let copiedToProject = false;
+
+    if (origin === 'download_job' || isVolatileTempSourcePath(filePath)) {
+      const copied = await copySourceIntoProjectDir(projectId, filePath, effectiveDisplayName);
+      effectivePath = copied.filePath;
+      effectiveDisplayName = copied.fileName;
+      copiedToProject = true;
+    }
+
+    const metadata = await probeSourceVideo(effectivePath);
     if (!metadata.readable) {
+      if (copiedToProject && effectivePath !== filePath) {
+        removeOwnedSourceFileIfExists(projectId, effectivePath);
+      }
       throw new Error(metadata.probeError || 'Tệp video nguồn bị lỗi hoặc không đọc được bằng FFprobe.');
     }
-    const stat = fs.statSync(filePath);
+    const stat = fs.statSync(effectivePath);
     const updated = updateCiReProject(projectId, (p) => {
       p.sourceVideo = {
         id: generateCiReId('src'),
         origin,
         refId,
-        fileName: displayName || path.basename(filePath),
-        filePath,
+        fileName: effectiveDisplayName,
+        filePath: effectivePath,
         previewUrl: `/api/ci-re/projects/${projectId}/source/stream`,
         sizeBytes: stat.size,
         metadata,
@@ -475,16 +560,52 @@ export function createCiReRouter(deps?: CiReRouterDeps): express.Router {
       p.qcReport = null;
       p.status = 'waiting_for_analysis';
       p.progressPct = 0;
-      p.progressMessage = `Đã nạp nguồn "${displayName || path.basename(filePath)}" (${metadata.durationSec.toFixed(1)}s, ${metadata.width}x${metadata.height}).`;
+      p.progressMessage = `Đã nạp nguồn "${effectiveDisplayName}" (${metadata.durationSec.toFixed(1)}s, ${metadata.width}x${metadata.height}).`;
       p.lastError = '';
     });
+    if (prevOwnedPath && path.resolve(prevOwnedPath) !== path.resolve(effectivePath)) {
+      removeOwnedSourceFileIfExists(projectId, prevOwnedPath);
+    }
     appendCiReLog(
       projectId,
       'info',
       'source',
-      `Đã gắn video nguồn (${origin}): ${displayName} — ${metadata.durationSec.toFixed(1)}s, ${metadata.width}x${metadata.height}, audio=${metadata.audioMissing ? 'none' : metadata.audioCodec}.`
+      `Đã gắn video nguồn (${origin}${copiedToProject ? ', đã lưu bản sao' : ''}): ${effectiveDisplayName} — ${metadata.durationSec.toFixed(1)}s, ${metadata.width}x${metadata.height}, audio=${metadata.audioMissing ? 'none' : metadata.audioCodec}.`
     );
     return updated;
+  }
+
+  async function tryRecoverMissingSourceFile(projectId: string): Promise<string | null> {
+    const project = getCiReProject(projectId);
+    const src = project?.sourceVideo;
+    if (!src) return null;
+    if (src.filePath && fs.existsSync(src.filePath)) {
+      return src.filePath;
+    }
+    if (src.origin === 'download_job' && src.refId && deps?.resolveDownloadJobFile) {
+      const recovered = deps.resolveDownloadJobFile(String(src.refId));
+      if (recovered?.filePath && fs.existsSync(recovered.filePath)) {
+        const copied = await copySourceIntoProjectDir(
+          projectId,
+          recovered.filePath,
+          src.fileName || recovered.fileName
+        );
+        const stat = fs.statSync(copied.filePath);
+        updateCiReProject(projectId, (p) => {
+          if (!p.sourceVideo) return;
+          p.sourceVideo.filePath = copied.filePath;
+          p.sourceVideo.sizeBytes = stat.size;
+        });
+        appendCiReLog(
+          projectId,
+          'info',
+          'source',
+          `Đã tự động khôi phục và lưu bản sao bền vững cho video nguồn từ Tải hàng loạt: ${copied.fileName}.`
+        );
+        return copied.filePath;
+      }
+    }
+    return null;
   }
 
   router.post('/projects/:projectId/source/assign', async (req, res) => {
@@ -599,6 +720,8 @@ export function createCiReRouter(deps?: CiReRouterDeps): express.Router {
   });
 
   router.delete('/projects/:projectId/source', (req, res) => {
+    const prevProject = getCiReProject(req.params.projectId);
+    const prevOwnedPath = prevProject?.sourceVideo?.filePath || null;
     const project = updateCiReProject(req.params.projectId, (p) => {
       p.sourceVideo = null;
       p.analysisResult = null;
@@ -609,23 +732,48 @@ export function createCiReRouter(deps?: CiReRouterDeps): express.Router {
       p.progressMessage = 'Đã gỡ video nguồn.';
     });
     if (!project) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Không tìm thấy dự án CI-RE.');
+    removeOwnedSourceFileIfExists(project.id, prevOwnedPath);
     return res.json({ project });
   });
 
-  router.get('/projects/:projectId/source/stream', (req, res) => {
+  router.get('/projects/:projectId/source/stream', async (req, res) => {
     const project = getCiReProject(req.params.projectId);
     if (!project?.sourceVideo?.filePath) {
       return sendError(res, 404, 'SOURCE_NOT_FOUND', 'Dự án chưa có video nguồn.');
     }
-    return streamFileWithRange(req, res, project.sourceVideo.filePath);
+    let activePath: string | null = project.sourceVideo.filePath;
+    if (!fs.existsSync(activePath)) {
+      activePath = await tryRecoverMissingSourceFile(project.id).catch(() => null);
+    }
+    if (!activePath || !fs.existsSync(activePath)) {
+      return sendError(
+        res,
+        404,
+        'SOURCE_FILE_EXPIRED',
+        'Tệp video nguồn gốc không còn trên máy chủ. Vui lòng tải lại hoặc chọn lại tệp video.'
+      );
+    }
+    return streamFileWithRange(req, res, activePath);
   });
 
   // ---- Media Analysis & Scene Library ----
   router.post('/projects/:projectId/analyze', async (req, res) => {
     const project = getCiReProject(req.params.projectId);
     if (!project) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Không tìm thấy dự án CI-RE.');
-    if (!project.sourceVideo?.filePath || !fs.existsSync(project.sourceVideo.filePath)) {
+    if (!project.sourceVideo?.filePath) {
       return sendError(res, 400, 'SOURCE_MISSING', 'Hãy chọn hoặc tải lên video nguồn trước khi phân tích.');
+    }
+    let activePath: string | null = project.sourceVideo.filePath;
+    if (!fs.existsSync(activePath)) {
+      activePath = await tryRecoverMissingSourceFile(project.id).catch(() => null);
+    }
+    if (!activePath || !fs.existsSync(activePath)) {
+      return sendError(
+        res,
+        404,
+        'SOURCE_FILE_EXPIRED',
+        'Tệp video nguồn tạm không còn trên máy chủ (đã bị dọn sau khi lưu hoặc hết hạn phiên cũ). Hãy bấm Tải tệp hoặc tải lại video từ Tải hàng loạt.'
+      );
     }
     try {
       const updated = await analyzeProjectWithAi(project.id);
