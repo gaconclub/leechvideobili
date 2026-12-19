@@ -85,7 +85,10 @@ import { CiReTimelineEditor } from './ci-re/CiReTimelineEditor';
 import { CiReAudioSubtitleTab } from './ci-re/CiReAudioSubtitleTab';
 import { CiReRenderExportTab } from './ci-re/CiReRenderExportTab';
 import { parseUrlsFromText } from '../../utils/formatters';
-import { DEFAULT_BATCH_LOCALIZATION } from '../../types/bilibili';
+import {
+  BATCH_DUB_LANGUAGES,
+  DEFAULT_BATCH_LOCALIZATION,
+} from '../../types/bilibili';
 
 type WorkspaceTab = 'scenes' | 'timeline' | 'plan' | 'audio' | 'render' | 'logs';
 
@@ -1560,176 +1563,207 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                     </label>
                   )}
 
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-slate-500">Ngôn ngữ lời bình</span>
-                    <select
-                      value={activeProject.outputConfig.narrationLanguage}
-                      onChange={(e) =>
-                        void patchProject({
-                          outputConfig: {
-                            ...activeProject.outputConfig,
-                            narrationLanguage: e.target.value,
-                            enableNarration: e.target.value !== 'None',
-                          },
-                        })
-                      }
-                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
-                    >
-                      {CI_RE_LANGUAGES.map((l) => (
-                        <option key={l.value} value={l.value}>
-                          {l.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-slate-500">Nguồn giọng AI</span>
-                    <select
-                      value={activeProject.outputConfig.ttsProvider || 'auto'}
-                      onChange={(e) => {
-                        const nextProv = e.target.value as 'auto' | 'gemini' | 'vieneu';
-                        const isGemVoice = CI_RE_GEMINI_VOICES.some(
-                          (v) => v.id === activeProject.outputConfig.voiceId
-                        );
-                        const clearedVoiceId =
-                          (nextProv === 'vieneu' && isGemVoice) ||
-                          (nextProv === 'gemini' && activeProject.outputConfig.voiceId && !isGemVoice)
-                            ? ''
-                            : activeProject.outputConfig.voiceId || '';
-                        void patchProject({
-                          outputConfig: {
-                            ...activeProject.outputConfig,
-                            ttsProvider: nextProv,
-                            voiceId: clearedVoiceId,
-                          },
-                        });
-                      }}
-                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
-                    >
-                      <option value="auto">Tự động (Gemini / VieNeu)</option>
-                      <option value="gemini">Gemini TTS (Cloud)</option>
-                      <option value="vieneu">
-                        VieNeu-TTS Offline {vieneuVoices.length > 0 ? `(${vieneuVoices.length})` : ''}
-                      </option>
-                    </select>
-                  </label>
-
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-slate-500">Giới tính giọng</span>
-                    <select
-                      value={activeProject.outputConfig.voiceGender}
-                      onChange={(e) => {
-                        const nextGender = e.target.value as CiReVoiceGender;
-                        const matchedGem = CI_RE_GEMINI_VOICES.find((v) => v.id === activeProject.outputConfig.voiceId);
-                        const nextVoiceId =
-                          matchedGem && nextGender !== 'auto' && matchedGem.gender !== nextGender
-                            ? ''
-                            : activeProject.outputConfig.voiceId || '';
-                        void patchProject({
-                          outputConfig: {
-                            ...activeProject.outputConfig,
-                            voiceGender: nextGender,
-                            voiceId: nextVoiceId,
-                          },
-                        });
-                      }}
-                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
-                    >
-                      <option value="male">Giọng nam</option>
-                      <option value="female">Giọng nữ</option>
-                      <option value="auto">Tự động (Tất cả giọng)</option>
-                    </select>
-                  </label>
-
-                  <div className="space-y-1 sm:col-span-2">
-                    <span className="text-[11px] text-slate-500">Giọng đọc AI (hệ thống app)</span>
-                    <div className="flex items-center gap-1.5">
-                      <select
-                        value={activeProject.outputConfig.voiceId || ''}
-                        onChange={(e) =>
-                          void patchProject({
-                            outputConfig: {
-                              ...activeProject.outputConfig,
-                              voiceId: e.target.value,
-                            },
-                          })
-                        }
-                        className="flex-1 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
-                      >
-                        <option value="">
-                          Mặc định theo giới tính (
-                          {activeProject.outputConfig.ttsProvider === 'vieneu'
-                            ? 'VieNeu tự động'
-                            : activeProject.outputConfig.voiceGender === 'female'
-                              ? 'Kore · Nữ'
-                              : 'Charon · Nam'}
-                          )
-                        </option>
-                        {activeProject.outputConfig.ttsProvider !== 'vieneu' && (
-                          <optgroup label="Gemini TTS">
-                            {CI_RE_GEMINI_VOICES.filter(
-                              (v) =>
-                                activeProject.outputConfig.voiceGender === 'auto' ||
-                                v.gender === activeProject.outputConfig.voiceGender
-                            ).map((v) => (
-                              <option key={v.id} value={v.id}>
-                                {v.label}
-                              </option>
-                            ))}
-                          </optgroup>
-                        )}
-                        {activeProject.outputConfig.ttsProvider !== 'gemini' &&
-                          vieneuVoices.length > 0 && (
-                            <optgroup label="VieNeu-TTS Offline">
-                              {vieneuVoices.map((v) => (
-                                <option key={v.id} value={v.id}>
-                                  {v.description ? `${v.id} · ${v.description}` : v.id}
-                                </option>
-                              ))}
-                            </optgroup>
-                          )}
-                      </select>
+                  {activeProject.localizationConfig?.enabled ? (
+                    <div className="col-span-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Đang dùng bộ xử lý Xóa Sub · Dịch · Lồng tiếng đầy đủ</span>
+                        </div>
+                        <div className="text-[11px] text-emerald-800/80 dark:text-emerald-200/80 mt-0.5 truncate">
+                          {BATCH_DUB_LANGUAGES.find(
+                            (l) => l.code === activeProject.localizationConfig?.targetLanguage
+                          )?.short ||
+                            activeProject.localizationConfig.targetLanguage.toUpperCase()}{' '}
+                          · {activeProject.localizationConfig.aiBrainMode} ·{' '}
+                          {activeProject.localizationConfig.voiceEngine === 'vieneu'
+                            ? 'VieNeu'
+                            : activeProject.localizationConfig.voiceName}{' '}
+                          · {activeProject.localizationConfig.subtitleStyle}
+                        </div>
+                      </div>
                       <button
                         type="button"
-                        disabled={isPreviewingVoice}
-                        onClick={() => void handlePreviewVoice()}
-                        className="px-2.5 py-1.5 rounded-md border border-orange-500/40 bg-orange-500/10 hover:bg-orange-500/20 text-orange-600 dark:text-orange-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
-                        title="Nghe thử giọng đọc AI đã chọn"
+                        onClick={() => setTab('audio')}
+                        className="px-2 py-1 rounded-md border border-emerald-500/40 bg-white/80 dark:bg-slate-900/70 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 cursor-pointer shrink-0"
                       >
-                        {isPreviewingVoice ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : isPlayingVoice ? (
-                          <Square className="w-3 h-3" />
-                        ) : (
-                          <Volume2 className="w-3.5 h-3.5" />
-                        )}
-                        <span>{isPlayingVoice ? 'Dừng' : 'Thử'}</span>
+                        Chỉnh cấu hình
                       </button>
                     </div>
-                  </div>
+                  ) : (
+                    <>
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500">Ngôn ngữ lời bình</span>
+                        <select
+                          value={activeProject.outputConfig.narrationLanguage}
+                          onChange={(e) =>
+                            void patchProject({
+                              outputConfig: {
+                                ...activeProject.outputConfig,
+                                narrationLanguage: e.target.value,
+                                enableNarration: e.target.value !== 'None',
+                              },
+                            })
+                          }
+                          className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                        >
+                          {CI_RE_LANGUAGES.map((l) => (
+                            <option key={l.value} value={l.value}>
+                              {l.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
 
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-slate-500">Phong cách giọng</span>
-                    <select
-                      value={activeProject.outputConfig.voiceStyle}
-                      onChange={(e) =>
-                        void patchProject({
-                          outputConfig: {
-                            ...activeProject.outputConfig,
-                            voiceStyle: e.target.value as CiReVoiceStyle,
-                          },
-                        })
-                      }
-                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
-                    >
-                      {CI_RE_VOICE_STYLES.map((vs) => (
-                        <option key={vs.value} value={vs.value}>
-                          {vs.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500">Nguồn giọng AI</span>
+                        <select
+                          value={activeProject.outputConfig.ttsProvider || 'auto'}
+                          onChange={(e) => {
+                            const nextProv = e.target.value as 'auto' | 'gemini' | 'vieneu';
+                            const isGemVoice = CI_RE_GEMINI_VOICES.some(
+                              (v) => v.id === activeProject.outputConfig.voiceId
+                            );
+                            const clearedVoiceId =
+                              (nextProv === 'vieneu' && isGemVoice) ||
+                              (nextProv === 'gemini' && activeProject.outputConfig.voiceId && !isGemVoice)
+                                ? ''
+                                : activeProject.outputConfig.voiceId || '';
+                            void patchProject({
+                              outputConfig: {
+                                ...activeProject.outputConfig,
+                                ttsProvider: nextProv,
+                                voiceId: clearedVoiceId,
+                              },
+                            });
+                          }}
+                          className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                        >
+                          <option value="auto">Tự động (Gemini / VieNeu)</option>
+                          <option value="gemini">Gemini TTS (Cloud)</option>
+                          <option value="vieneu">
+                            VieNeu-TTS Offline {vieneuVoices.length > 0 ? `(${vieneuVoices.length})` : ''}
+                          </option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500">Giới tính giọng</span>
+                        <select
+                          value={activeProject.outputConfig.voiceGender}
+                          onChange={(e) => {
+                            const nextGender = e.target.value as CiReVoiceGender;
+                            const matchedGem = CI_RE_GEMINI_VOICES.find((v) => v.id === activeProject.outputConfig.voiceId);
+                            const nextVoiceId =
+                              matchedGem && nextGender !== 'auto' && matchedGem.gender !== nextGender
+                                ? ''
+                                : activeProject.outputConfig.voiceId || '';
+                            void patchProject({
+                              outputConfig: {
+                                ...activeProject.outputConfig,
+                                voiceGender: nextGender,
+                                voiceId: nextVoiceId,
+                              },
+                            });
+                          }}
+                          className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                        >
+                          <option value="male">Giọng nam</option>
+                          <option value="female">Giọng nữ</option>
+                          <option value="auto">Tự động (Tất cả giọng)</option>
+                        </select>
+                      </label>
+
+                      <div className="space-y-1 sm:col-span-2">
+                        <span className="text-[11px] text-slate-500">Giọng đọc AI (hệ thống app)</span>
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={activeProject.outputConfig.voiceId || ''}
+                            onChange={(e) =>
+                              void patchProject({
+                                outputConfig: {
+                                  ...activeProject.outputConfig,
+                                  voiceId: e.target.value,
+                                },
+                              })
+                            }
+                            className="flex-1 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                          >
+                            <option value="">
+                              Mặc định theo giới tính (
+                              {activeProject.outputConfig.ttsProvider === 'vieneu'
+                                ? 'VieNeu tự động'
+                                : activeProject.outputConfig.voiceGender === 'female'
+                                  ? 'Kore · Nữ'
+                                  : 'Charon · Nam'}
+                              )
+                            </option>
+                            {activeProject.outputConfig.ttsProvider !== 'vieneu' && (
+                              <optgroup label="Gemini TTS">
+                                {CI_RE_GEMINI_VOICES.filter(
+                                  (v) =>
+                                    activeProject.outputConfig.voiceGender === 'auto' ||
+                                    v.gender === activeProject.outputConfig.voiceGender
+                                ).map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                            {activeProject.outputConfig.ttsProvider !== 'gemini' &&
+                              vieneuVoices.length > 0 && (
+                                <optgroup label="VieNeu-TTS Offline">
+                                  {vieneuVoices.map((v) => (
+                                    <option key={v.id} value={v.id}>
+                                      {v.description ? `${v.id} · ${v.description}` : v.id}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={isPreviewingVoice}
+                            onClick={() => void handlePreviewVoice()}
+                            className="px-2.5 py-1.5 rounded-md border border-orange-500/40 bg-orange-500/10 hover:bg-orange-500/20 text-orange-600 dark:text-orange-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                            title="Nghe thử giọng đọc AI đã chọn"
+                          >
+                            {isPreviewingVoice ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : isPlayingVoice ? (
+                              <Square className="w-3 h-3" />
+                            ) : (
+                              <Volume2 className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isPlayingVoice ? 'Dừng' : 'Thử'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-slate-500">Phong cách giọng</span>
+                        <select
+                          value={activeProject.outputConfig.voiceStyle}
+                          onChange={(e) =>
+                            void patchProject({
+                              outputConfig: {
+                                ...activeProject.outputConfig,
+                                voiceStyle: e.target.value as CiReVoiceStyle,
+                              },
+                            })
+                          }
+                          className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                        >
+                          {CI_RE_VOICE_STYLES.map((vs) => (
+                            <option key={vs.value} value={vs.value}>
+                              {vs.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
 
                   <label className="space-y-1">
                     <span className="text-[11px] text-slate-500">Chế độ biên tập</span>
@@ -1778,32 +1812,40 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={activeProject.outputConfig.enableSubtitles}
-                    onChange={(e) =>
-                      void patchProject({
-                        outputConfig: { ...activeProject.outputConfig, enableSubtitles: e.target.checked },
-                      })
-                    }
-                    className="accent-orange-500"
-                  />
-                  <span className="text-slate-700 dark:text-slate-200">Bật phụ đề burn-in</span>
-                </label>
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={activeProject.outputConfig.enableNarration}
-                    onChange={(e) =>
-                      void patchProject({
-                        outputConfig: { ...activeProject.outputConfig, enableNarration: e.target.checked },
-                      })
-                    }
-                    className="accent-orange-500"
-                  />
-                  <span className="text-slate-700 dark:text-slate-200">Bật lời bình / lồng tiếng</span>
-                </label>
+                {!activeProject.localizationConfig?.enabled ? (
+                  <>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={activeProject.outputConfig.enableSubtitles}
+                        onChange={(e) =>
+                          void patchProject({
+                            outputConfig: { ...activeProject.outputConfig, enableSubtitles: e.target.checked },
+                          })
+                        }
+                        className="accent-orange-500"
+                      />
+                      <span className="text-slate-700 dark:text-slate-200">Bật phụ đề burn-in</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={activeProject.outputConfig.enableNarration}
+                        onChange={(e) =>
+                          void patchProject({
+                            outputConfig: { ...activeProject.outputConfig, enableNarration: e.target.checked },
+                          })
+                        }
+                        className="accent-orange-500"
+                      />
+                      <span className="text-slate-700 dark:text-slate-200">Bật lời bình / lồng tiếng</span>
+                    </label>
+                  </>
+                ) : (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Đã tự ẩn tùy chọn phụ đề &amp; lời bình thủ công để tránh trùng lặp khi Render cuối.
+                  </span>
+                )}
                 <div className="flex flex-wrap items-center gap-1.5 ml-auto">
                   <button
                     type="button"

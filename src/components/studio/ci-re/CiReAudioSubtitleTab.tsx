@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Download,
   Languages,
@@ -87,6 +87,12 @@ export const CiReAudioSubtitleTab: React.FC<CiReAudioSubtitleTabProps> = ({
     onUpdateLocalization ? 'localization' : 'narration'
   );
 
+  useEffect(() => {
+    if (onUpdateLocalization && effectiveLoc.enabled && subMode === 'narration') {
+      setSubMode('localization');
+    }
+  }, [onUpdateLocalization, effectiveLoc.enabled, subMode]);
+
   const ttsReady =
     Boolean(capabilities?.ttsProviders.gemini.configured) ||
     Boolean(capabilities?.ttsProviders.vieneu.configured);
@@ -124,29 +130,31 @@ export const CiReAudioSubtitleTab: React.FC<CiReAudioSubtitleTabProps> = ({
                 </span>
               )}
             </button>
-            <button
-              type="button"
-              onClick={() => setSubMode('narration')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-                subMode === 'narration'
-                  ? 'bg-orange-500 text-white shadow-sm'
-                  : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-orange-400'
-              }`}
-            >
-              <Mic className="w-3.5 h-3.5" />
-              <span>Lời bình AI & Phụ đề thủ công</span>
-              {(narrationSegments.length > 0 || subtitleCues.length > 0) && (
-                <span
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
-                    subMode === 'narration'
-                      ? 'bg-white/20 text-white'
-                      : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  {narrationSegments.length}/{subtitleCues.length}
-                </span>
-              )}
-            </button>
+            {!effectiveLoc.enabled && (
+              <button
+                type="button"
+                onClick={() => setSubMode('narration')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                  subMode === 'narration'
+                    ? 'bg-orange-500 text-white shadow-sm'
+                    : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-orange-400'
+                }`}
+              >
+                <Mic className="w-3.5 h-3.5" />
+                <span>Lời bình AI & Phụ đề thủ công</span>
+                {(narrationSegments.length > 0 || subtitleCues.length > 0) && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                      subMode === 'narration'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {narrationSegments.length}/{subtitleCues.length}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
 
           <div className="text-[11px] text-slate-600 dark:text-slate-300 px-1 flex flex-wrap items-center gap-2">
@@ -157,7 +165,7 @@ export const CiReAudioSubtitleTab: React.FC<CiReAudioSubtitleTabProps> = ({
               </span>
             ) : (
               <span className="text-slate-500 dark:text-slate-400">
-                Chế độ mặc định: dùng Lời bình & Phụ đề CI-RE (bật công tắc bên dưới nếu muốn xóa sub gốc, dịch & lồng tiếng đầy đủ).
+                Chọn 1 trong 2 chế độ: bật công tắc để xóa sub gốc &amp; lồng tiếng đầy đủ, hoặc dùng Lời bình &amp; Phụ đề thủ công.
               </span>
             )}
           </div>
