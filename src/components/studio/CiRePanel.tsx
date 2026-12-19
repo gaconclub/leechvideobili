@@ -7,6 +7,7 @@ import {
   Film,
   FolderOpen,
   HardDrive,
+  Link2,
   Loader2,
   Mic,
   Plus,
@@ -15,13 +16,16 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Upload,
+  Volume2,
   Wand2,
   X,
 } from 'lucide-react';
 import {
   CI_RE_EDIT_MODES,
+  CI_RE_GEMINI_VOICES,
   CI_RE_LANGUAGES,
   CI_RE_MAX_SOURCE_SEGMENT_DURATION,
   CI_RE_RESOLUTION_MAP,
@@ -40,6 +44,7 @@ import {
   type CiReVoiceGender,
   type CiReVoiceStyle,
 } from '../../types/ciRe';
+import type { CustomLogoConfig, OfflineTtsVoiceOption } from '../../types/bilibili';
 import {
   analyzeCiReProjectApi,
   askCiReAiOptimizeTimelineApi,
@@ -79,6 +84,7 @@ import { CiReSceneLibrary } from './ci-re/CiReSceneLibrary';
 import { CiReTimelineEditor } from './ci-re/CiReTimelineEditor';
 import { CiReAudioSubtitleTab } from './ci-re/CiReAudioSubtitleTab';
 import { CiReRenderExportTab } from './ci-re/CiReRenderExportTab';
+import { parseUrlsFromText } from '../../utils/formatters';
 
 type WorkspaceTab = 'scenes' | 'timeline' | 'plan' | 'audio' | 'render' | 'logs';
 
@@ -93,6 +99,7 @@ export interface CiReIncomingRequest {
 interface CiRePanelProps {
   sessdata?: string;
   ytCookies?: string;
+  defaultCustomLogo?: CustomLogoConfig;
   incomingRequest?: CiReIncomingRequest | null;
   onClearIncoming?: () => void;
 }
@@ -100,6 +107,7 @@ interface CiRePanelProps {
 export const CiRePanel: React.FC<CiRePanelProps> = ({
   sessdata = '',
   ytCookies = '',
+  defaultCustomLogo,
   incomingRequest = null,
   onClearIncoming,
 }) => {
@@ -140,6 +148,15 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
   const [channelError, setChannelError] = useState('');
   const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
   const [downloadPct, setDownloadPct] = useState<number>(0);
+  const [quickLinkInput, setQuickLinkInput] = useState('');
+  const [quickLinkBusy, setQuickLinkBusy] = useState(false);
+  const [quickLinkError, setQuickLinkError] = useState('');
+  const [quickDownloadLabel, setQuickDownloadLabel] = useState('');
+  const [vieneuVoices, setVieneuVoices] = useState<OfflineTtsVoiceOption[]>([]);
+  const [isPreviewingVoice, setIsPreviewingVoice] = useState(false);
+  const [isPlayingVoice, setIsPlayingVoice] = useState(false);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceAudioUrlRef = useRef<string | null>(null);
   const handledIncomingNonceRef = useRef<number>(0);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -178,7 +195,92 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
 
   useEffect(() => {
     void loadInitial();
+    fetch('/api/tts/offline/voices')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.voices && Array.isArray(data.voices)) {
+          setVieneuVoices(data.voices);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      if (voiceAudioRef.current) {
+        voiceAudioRef.current.pause();
+        voiceAudioRef.current = null;
+      }
+      if (voiceAudioUrlRef.current) {
+        URL.revokeObjectURL(voiceAudioUrlRef.current);
+        voiceAudioUrlRef.current = null;
+      }
+    };
   }, [loadInitial]);
+
+  const stopVoicePreview = () => {
+    if (voiceAudioRef.current) {
+      voiceAudioRef.current.pause();
+      voiceAudioRef.current.currentTime = 0;
+      voiceAudioRef.current = null;
+    }
+    if (voiceAudioUrlRef.current) {
+      URL.revokeObjectURL(voiceAudioUrlRef.current);
+      voiceAudioUrlRef.current = null;
+    }
+    setIsPlayingVoice(false);
+  };
+
+  const handlePreviewVoice = async () => {
+    if (!activeProject) return;
+    if (isPlayingVoice) {
+      stopVoicePreview();
+      return;
+    }
+    setIsPreviewingVoice(true);
+    try {
+      const cfg = activeProject.outputConfig;
+      const useVieneu =
+        cfg.ttsProvider === 'vieneu' ||
+        (cfg.ttsProvider !== 'gemini' &&
+          !capabilities?.ttsProviders.gemini.configured &&
+          capabilities?.ttsProviders.vieneu.configured);
+      const isGeminiVoice = CI_RE_GEMINI_VOICES.some((v) => v.id === cfg.voiceId);
+      const sampleText =
+        cfg.narrationLanguage === 'English'
+          ? 'Hello, this is a preview of the AI narration voice selected for CI-RE Auto Edit.'
+          : 'Xin chào, đây là giọng đọc AI được chọn từ hệ thống để lồng tiếng trong CI-RE Auto Edit.';
+
+      const endpoint = useVieneu ? '/api/tts/offline/preview' : '/api/tts/gemini/preview';
+      const fallbackGemini = cfg.voiceGender === 'female' ? 'Kore' : 'Charon';
+      const payload = useVieneu
+        ? { text: sampleText, voice: !isGeminiVoice && cfg.voiceId ? cfg.voiceId : '' }
+        : {
+            text: sampleText,
+            voice: isGeminiVoice && cfg.voiceId ? cfg.voiceId : fallbackGemini,
+            voiceStyle: `Natural ${cfg.voiceStyle} narration`,
+          };
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || 'Không thể nghe thử giọng đọc.');
+      }
+      const blob = await res.blob();
+      stopVoicePreview();
+      const url = URL.createObjectURL(blob);
+      voiceAudioUrlRef.current = url;
+      const audio = new Audio(url);
+      voiceAudioRef.current = audio;
+      audio.onended = () => setIsPlayingVoice(false);
+      setIsPlayingVoice(true);
+      await audio.play();
+    } catch (err: any) {
+      flash('err', String(err?.message || 'Lỗi nghe thử giọng đọc AI.'));
+    } finally {
+      setIsPreviewingVoice(false);
+    }
+  };
 
   const refreshProject = useCallback(async (projectId: string) => {
     if (!projectId) return;
@@ -365,45 +467,78 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
     }
   };
 
-  const handleDownloadAndAttachVideo = async (video: CiReScannedChannelVideo) => {
-    if (downloadingUrl) return;
+  const isLikelyChannelUrl = (rawUrl: string): boolean => {
+    const u = rawUrl.trim();
+    if (/space\.bilibili\.com\/\d+/i.test(u) && !/\/lists\/|\/video\//i.test(u)) return true;
+    if (/youtube\.com\/(@[^/?#]+|channel\/|c\/|user\/)/i.test(u) && !/[?&]v=|\/shorts\//i.test(u)) return true;
+    if (/tiktok\.com\/@[^/?#]+\/?(\?.*)?$/i.test(u)) return true;
+    if (/douyin\.com\/user\//i.test(u)) return true;
+    return false;
+  };
+
+  const mapInspectedToScannedVideo = (it: any): CiReScannedChannelVideo => ({
+    id: String(it.bvid || it.id || it.sourceUrl || ''),
+    title: String(it.partTitle ? `${it.title} - ${it.partTitle}` : it.title || 'Video'),
+    url: String(it.sourceUrl || it.url || ''),
+    thumbnailUrl: String(it.pic || it.thumbnailUrl || ''),
+    durationSec: Number(it.duration || it.durationSec || 0),
+    views: Number(it.views || 0),
+    publishedAt: '',
+    platform: String(it.platform || 'other'),
+    author: String(it.author || ''),
+  });
+
+  const handleDownloadAndAttachVideo = async (
+    video: CiReScannedChannelVideo,
+    preInspected?: any
+  ): Promise<boolean> => {
+    if (downloadingUrl) return false;
     setDownloadingUrl(video.url);
     setDownloadPct(5);
+    setQuickDownloadLabel('Đang phân tích liên kết video...');
     setChannelError('');
+    setQuickLinkError('');
     try {
       const proj = await ensureProjectExists();
-      // 1) Inspect via existing /api/bilibili/inspect
-      const inspectRes = await fetch('/api/bilibili/inspect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          urls: [video.url],
-          expandPages: false,
-          sessdata,
-          ytCookies,
-        }),
-      });
-      const inspectData = await inspectRes.json().catch(() => ({}));
-      const inspected = Array.isArray(inspectData?.items) ? inspectData.items[0] : null;
-      if (!inspectRes.ok || !inspected) {
-        throw new Error(inspectData?.error || inspectData?.errors?.[0]?.message || 'Không phân tích được liên kết video.');
+      // 1) Inspect via existing /api/bilibili/inspect (unless already inspected)
+      let inspected = preInspected;
+      if (!inspected) {
+        const inspectRes = await fetch('/api/bilibili/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            urls: [video.url],
+            expandPages: false,
+            sessdata,
+            ytCookies,
+          }),
+        });
+        const inspectData = await inspectRes.json().catch(() => ({}));
+        inspected = Array.isArray(inspectData?.items) ? inspectData.items[0] : null;
+        if (!inspectRes.ok || !inspected) {
+          throw new Error(
+            inspectData?.error || inspectData?.errors?.[0]?.message || 'Không phân tích được liên kết video.'
+          );
+        }
       }
 
       // 2) Start download via existing /api/bilibili/download
       setDownloadPct(15);
+      setQuickDownloadLabel(`Đang tải "${inspected.title || video.title}"...`);
       const dlRes = await fetch('/api/bilibili/download', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          url: inspected.sourceUrl || video.url,
+          platform: inspected.platform || 'bilibili',
+          sourceUrl: inspected.sourceUrl || video.url,
           bvid: inspected.bvid,
           cid: inspected.cid,
           title: inspected.title || video.title,
           partTitle: inspected.partTitle || '',
-          page: inspected.page || 1,
           qn: 0,
           format: 'mp4',
-          watermark: inspected.platform === 'youtube' ? 'none' : 'auto',
+          // Always download untouched raw video into CI-RE; watermark removal/logo/transform happen in CI-RE final pass
+          watermark: 'none',
           sessdata,
           ytCookies,
         }),
@@ -422,6 +557,9 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
         if (!stRes.ok) continue;
         const st = await stRes.json().catch(() => ({}));
         setDownloadPct(Math.max(15, Math.min(96, Math.round(Number(st?.progress || 0)))));
+        if (st?.stepLabel) {
+          setQuickDownloadLabel(String(st.stepLabel));
+        }
         if (st?.status === 'completed') {
           finished = true;
           break;
@@ -435,19 +573,144 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
       }
 
       // 4) Attach completed download job into active CI-RE project
+      setQuickDownloadLabel('Đang gắn video vào dự án CI-RE...');
       const updated = await assignCiReSourceApi(proj.id, {
         origin: 'download_job',
         refId: jobId,
       });
       setActiveProject(updated);
-      setProjects((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+      setProjects((prev) => {
+        const exists = prev.some((it) => it.id === updated.id);
+        return exists ? prev.map((it) => (it.id === updated.id ? updated : it)) : [updated, ...prev];
+      });
       setShowSourceModal(false);
       flash('ok', `Đã tải & nạp video "${updated.sourceVideo?.fileName}" vào CI-RE Auto Edit.`);
+      return true;
     } catch (err: any) {
-      setChannelError(String(err?.message || 'Lỗi tải video về CI-RE.'));
+      const msg = String(err?.message || 'Lỗi tải video về CI-RE.');
+      setChannelError(msg);
+      setQuickLinkError(msg);
+      return false;
     } finally {
       setDownloadingUrl(null);
       setDownloadPct(0);
+      setQuickDownloadLabel('');
+    }
+  };
+
+  const handleQuickLinkSubmit = async () => {
+    const raw = quickLinkInput.trim();
+    if (!raw || quickLinkBusy || downloadingUrl) {
+      if (!raw) setQuickLinkError('Vui lòng dán link video, playlist, link kênh hoặc nhập tên kênh.');
+      return;
+    }
+    setQuickLinkBusy(true);
+    setQuickLinkError('');
+    setChannelError('');
+    try {
+      const urls = parseUrlsFromText(raw);
+
+      // Plain text (channel name / keyword) -> open Channel lookup tab with results
+      if (urls.length === 0) {
+        setChannelQuery(raw);
+        setShowSourceModal(true);
+        setSourceModalTab('channel');
+        setChannelLoading(true);
+        try {
+          const [res, savedChs] = await Promise.all([
+            lookupCiReChannelOrSearch(raw, { maxVideos: 50, sessdata, ytCookies }),
+            fetchCiReSavedChannels().catch(() => [] as CiReScannedChannelInfo[]),
+          ]);
+          setScannedChannel(res.channel);
+          setScannedVideos(res.videos);
+          setSavedChannels(res.savedChannels.length > 0 ? res.savedChannels : savedChs);
+          if (res.videos.length === 0 && res.savedChannels.length === 0) {
+            setChannelError('Không tìm thấy video nào khớp tên kênh hoặc từ khóa này.');
+          } else {
+            setQuickLinkInput('');
+          }
+        } finally {
+          setChannelLoading(false);
+        }
+        return;
+      }
+
+      // Single channel URL -> scan via CI-03 channel lookup (reuse existing scraper)
+      if (urls.length === 1 && isLikelyChannelUrl(urls[0])) {
+        setChannelQuery(urls[0]);
+        setShowSourceModal(true);
+        setSourceModalTab('channel');
+        setChannelLoading(true);
+        try {
+          const res = await lookupCiReChannelOrSearch(urls[0], { maxVideos: 50, sessdata, ytCookies });
+          setScannedChannel(res.channel);
+          setScannedVideos(res.videos);
+          if (res.videos.length === 0) {
+            setChannelError('Không lấy được danh sách video từ kênh này. Kiểm tra lại liên kết hoặc Cookie.');
+          } else {
+            setQuickLinkInput('');
+          }
+        } finally {
+          setChannelLoading(false);
+        }
+        return;
+      }
+
+      // Video / Playlist / Season / Multi-URL -> inspect via /api/bilibili/inspect
+      const inspectRes = await fetch('/api/bilibili/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          urls,
+          expandPages: false,
+          sessdata,
+          ytCookies,
+        }),
+      });
+      const inspectData = await inspectRes.json().catch(() => ({}));
+      const items: any[] = Array.isArray(inspectData?.items) ? inspectData.items : [];
+
+      if (inspectRes.ok && items.length === 1) {
+        const video = mapInspectedToScannedVideo(items[0]);
+        setQuickLinkBusy(false);
+        const ok = await handleDownloadAndAttachVideo(video, items[0]);
+        if (ok) setQuickLinkInput('');
+        return;
+      }
+
+      if (inspectRes.ok && items.length > 1) {
+        setChannelQuery(urls[0]);
+        setScannedChannel(null);
+        setScannedVideos(items.map(mapInspectedToScannedVideo));
+        setShowSourceModal(true);
+        setSourceModalTab('channel');
+        setQuickLinkInput('');
+        return;
+      }
+
+      // Fallback: if single URL couldn't be inspected as video, try channel lookup
+      if (urls.length === 1) {
+        const res = await lookupCiReChannelOrSearch(urls[0], { maxVideos: 50, sessdata, ytCookies }).catch(() => null);
+        if (res && res.videos.length > 0) {
+          setChannelQuery(urls[0]);
+          setScannedChannel(res.channel);
+          setScannedVideos(res.videos);
+          setShowSourceModal(true);
+          setSourceModalTab('channel');
+          setQuickLinkInput('');
+          return;
+        }
+      }
+
+      const firstErr =
+        inspectData?.error ||
+        inspectData?.errors?.[0]?.message ||
+        'Không thể phân tích liên kết. Kiểm tra lại URL hoặc Cookie nền tảng trong Cấu hình chung.';
+      setQuickLinkError(String(firstErr));
+    } catch (err: any) {
+      setQuickLinkError(String(err?.message || 'Lỗi khi phân tích liên kết video / kênh.'));
+    } finally {
+      setQuickLinkBusy(false);
     }
   };
 
@@ -799,28 +1062,130 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
 
       {/* Empty Welcome State */}
       {!activeProject ? (
-        <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/60 p-12 text-center space-y-3">
-          <Film className="w-10 h-10 mx-auto text-orange-500" />
-          <h3 className="text-base font-semibold text-slate-800 dark:text-slate-100">
-            Bắt đầu dự án biên tập tự động đầu tiên
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            Tải video nguồn (chia chunk 4MB an toàn cho tệp lớn) hoặc chọn trực tiếp từ thư viện Studio / CI-07. Mọi đoạn trích nguồn được kiểm soát cứng ≤ 8.0 giây.
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-            <button
-              type="button"
-              onClick={handleCreateProject}
-              className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Plus className="w-4 h-4" /> Tạo dự án mới
-            </button>
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-6 sm:p-8 space-y-5 shadow-sm">
+          <div className="text-center space-y-2 max-w-xl mx-auto">
+            <div className="w-11 h-11 mx-auto rounded-xl bg-orange-500/15 border border-orange-500/30 flex items-center justify-center">
+              <Scissors className="w-5 h-5 text-orange-500" />
+            </div>
+            <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+              Bắt đầu dự án biên tập tự động đầu tiên
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Dán link video, playlist, link kênh (YouTube, Bilibili, TikTok, Facebook, Douyin...) hoặc tên kênh như bên Tải hàng loạt để tự động nạp nguồn vào CI-RE.
+            </p>
+          </div>
+
+          {/* Quick Video / Channel URL Input (mirrors Batch Download) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleQuickLinkSubmit();
+            }}
+            className="max-w-3xl mx-auto space-y-2.5"
+          >
+            <textarea
+              rows={3}
+              value={quickLinkInput}
+              onChange={(e) => {
+                setQuickLinkInput(e.target.value);
+                if (quickLinkError) setQuickLinkError('');
+              }}
+              placeholder={`https://www.youtube.com/watch?v=...\nhttps://www.bilibili.com/video/BV1xx411c7mD\nhttps://www.youtube.com/@tenkenh  hoặc  nhập tên kênh để tìm danh sách video...`}
+              className="w-full rounded-xl bg-slate-50 dark:bg-slate-950/90 border border-slate-300 dark:border-slate-700 focus:border-orange-500 focus:outline-none p-3 text-xs sm:text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors resize-y"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                <Link2 className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+                {(() => {
+                  const urls = parseUrlsFromText(quickLinkInput);
+                  if (urls.length === 1 && isLikelyChannelUrl(urls[0])) {
+                    return 'Nhận diện link kênh — bấm để quét danh sách video';
+                  }
+                  if (urls.length > 0) {
+                    return `${urls.length} liên kết hợp lệ — ${urls.length === 1 ? 'sẽ tải & nạp thẳng vào CI-RE' : 'sẽ tách danh sách để chọn'}`;
+                  }
+                  return quickLinkInput.trim()
+                    ? 'Sẽ tìm kênh & video theo tên / từ khóa'
+                    : 'Hỗ trợ link video đơn, playlist, link kênh hoặc tên kênh';
+                })()}
+              </span>
+              <div className="flex items-center gap-2">
+                {quickLinkInput && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickLinkInput('');
+                      setQuickLinkError('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-500 text-xs font-medium cursor-pointer"
+                  >
+                    Xóa
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={!quickLinkInput.trim() || quickLinkBusy || Boolean(downloadingUrl)}
+                  className="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition"
+                >
+                  {quickLinkBusy || Boolean(downloadingUrl) ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Scissors className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {downloadingUrl
+                      ? `Đang tải ${downloadPct}%...`
+                      : quickLinkBusy
+                        ? 'Đang phân tích...'
+                        : 'Phân tích & Nạp CI-RE'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {downloadingUrl && (
+              <div className="space-y-1 text-xs pt-1">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-slate-500 dark:text-slate-400 truncate">
+                    {quickDownloadLabel || 'Đang tải video nguồn...'}
+                  </span>
+                  <span className="font-mono text-orange-500 font-semibold shrink-0">{downloadPct}%</span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div className="h-full bg-orange-500 transition-all" style={{ width: `${downloadPct}%` }} />
+                </div>
+              </div>
+            )}
+
+            {quickLinkError && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300 px-3 py-2 text-xs flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{quickLinkError}</span>
+              </div>
+            )}
+          </form>
+
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 hover:border-orange-400"
+              className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 hover:border-orange-400 cursor-pointer"
             >
-              <Upload className="w-4 h-4" /> Tải video lên ngay
+              <Upload className="w-3.5 h-3.5" /> Tải tệp từ máy tính
+            </button>
+            <button
+              type="button"
+              onClick={() => void openSourceModal('studio')}
+              className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 hover:border-orange-400 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" /> Chọn từ thư viện / CI-07
+            </button>
+            <button
+              type="button"
+              onClick={handleCreateProject}
+              className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 hover:border-orange-400 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Tạo dự án trống
             </button>
           </div>
         </div>
@@ -875,13 +1240,83 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
               )}
 
               {!activeProject.sourceVideo ? (
-                <div
-                  onClick={() => fileInputRef.current?.click()}
-                  className="aspect-video rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-orange-500 cursor-pointer flex flex-col items-center justify-center gap-2 text-slate-500 transition-colors"
-                >
-                  <Upload className="w-6 h-6 text-orange-500" />
-                  <span className="text-xs font-medium">Chọn video từ máy tính (MP4/MOV/MKV/WebM)</span>
-                  <span className="text-[11px] opacity-75">Hoặc bấm &quot;Từ thư viện&quot; để dùng video Studio / CI-07</span>
+                <div className="space-y-2.5">
+                  {/* Inline Video / Channel URL input */}
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleQuickLinkSubmit();
+                    }}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/70 p-2.5 space-y-2"
+                  >
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                      <Link2 className="w-3.5 h-3.5 text-orange-500" />
+                      <span>Dán link video, link kênh hoặc tên kênh</span>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={quickLinkInput}
+                      onChange={(e) => {
+                        setQuickLinkInput(e.target.value);
+                        if (quickLinkError) setQuickLinkError('');
+                      }}
+                      placeholder="https://www.youtube.com/watch?v=... | link kênh | tên kênh..."
+                      className="w-full rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-orange-500 focus:outline-none px-2.5 py-1.5 text-[11px] font-mono text-slate-800 dark:text-slate-100 placeholder:text-slate-400 resize-none"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-slate-500 truncate">
+                        {(() => {
+                          const urls = parseUrlsFromText(quickLinkInput);
+                          if (urls.length === 1 && isLikelyChannelUrl(urls[0])) return 'Link kênh · sẽ quét video';
+                          if (urls.length > 0) return `${urls.length} link hợp lệ`;
+                          return 'YouTube, Bilibili, TikTok, FB...';
+                        })()}
+                      </span>
+                      <button
+                        type="submit"
+                        disabled={!quickLinkInput.trim() || quickLinkBusy || Boolean(downloadingUrl)}
+                        className="px-2.5 py-1 rounded-md bg-orange-500 hover:bg-orange-600 disabled:opacity-45 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        {quickLinkBusy || Boolean(downloadingUrl) ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Scissors className="w-3 h-3" />
+                        )}
+                        <span>
+                          {downloadingUrl
+                            ? `${downloadPct}%`
+                            : quickLinkBusy
+                              ? 'Đang quét...'
+                              : 'Lấy video'}
+                        </span>
+                      </button>
+                    </div>
+                    {downloadingUrl && (
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[10px]">
+                          <span className="text-slate-500 truncate">{quickDownloadLabel || 'Đang tải...'}</span>
+                          <span className="font-mono text-orange-500 font-semibold">{downloadPct}%</span>
+                        </div>
+                        <div className="w-full h-1 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div className="h-full bg-orange-500 transition-all" style={{ width: `${downloadPct}%` }} />
+                        </div>
+                      </div>
+                    )}
+                    {quickLinkError && (
+                      <p className="text-[10px] text-rose-600 dark:text-rose-300 leading-snug">
+                        {quickLinkError}
+                      </p>
+                    )}
+                  </form>
+
+                  <div
+                    onClick={() => fileInputRef.current?.click()}
+                    className="py-5 px-3 rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-orange-500 cursor-pointer flex flex-col items-center justify-center gap-1.5 text-slate-500 transition-colors"
+                  >
+                    <Upload className="w-5 h-5 text-orange-500" />
+                    <span className="text-xs font-medium text-center">Hoặc chọn video từ máy tính (MP4/MOV/MKV/WebM)</span>
+                    <span className="text-[11px] opacity-75 text-center">Hoặc bấm &quot;Thư viện&quot; để dùng video Studio / CI-07</span>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -1103,24 +1538,130 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                   </label>
 
                   <label className="space-y-1">
-                    <span className="text-[11px] text-slate-500">Giới tính giọng</span>
+                    <span className="text-[11px] text-slate-500">Nguồn giọng AI</span>
                     <select
-                      value={activeProject.outputConfig.voiceGender}
-                      onChange={(e) =>
+                      value={activeProject.outputConfig.ttsProvider || 'auto'}
+                      onChange={(e) => {
+                        const nextProv = e.target.value as 'auto' | 'gemini' | 'vieneu';
+                        const isGemVoice = CI_RE_GEMINI_VOICES.some(
+                          (v) => v.id === activeProject.outputConfig.voiceId
+                        );
+                        const clearedVoiceId =
+                          (nextProv === 'vieneu' && isGemVoice) ||
+                          (nextProv === 'gemini' && activeProject.outputConfig.voiceId && !isGemVoice)
+                            ? ''
+                            : activeProject.outputConfig.voiceId || '';
                         void patchProject({
                           outputConfig: {
                             ...activeProject.outputConfig,
-                            voiceGender: e.target.value as CiReVoiceGender,
+                            ttsProvider: nextProv,
+                            voiceId: clearedVoiceId,
                           },
-                        })
-                      }
+                        });
+                      }}
                       className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
                     >
-                      <option value="male">Giọng nam (Mặc định)</option>
-                      <option value="female">Giọng nữ</option>
-                      <option value="auto">Tự động theo nội dung</option>
+                      <option value="auto">Tự động (Gemini / VieNeu)</option>
+                      <option value="gemini">Gemini TTS (Cloud)</option>
+                      <option value="vieneu">
+                        VieNeu-TTS Offline {vieneuVoices.length > 0 ? `(${vieneuVoices.length})` : ''}
+                      </option>
                     </select>
                   </label>
+
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-slate-500">Giới tính giọng</span>
+                    <select
+                      value={activeProject.outputConfig.voiceGender}
+                      onChange={(e) => {
+                        const nextGender = e.target.value as CiReVoiceGender;
+                        const matchedGem = CI_RE_GEMINI_VOICES.find((v) => v.id === activeProject.outputConfig.voiceId);
+                        const nextVoiceId =
+                          matchedGem && nextGender !== 'auto' && matchedGem.gender !== nextGender
+                            ? ''
+                            : activeProject.outputConfig.voiceId || '';
+                        void patchProject({
+                          outputConfig: {
+                            ...activeProject.outputConfig,
+                            voiceGender: nextGender,
+                            voiceId: nextVoiceId,
+                          },
+                        });
+                      }}
+                      className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                    >
+                      <option value="male">Giọng nam</option>
+                      <option value="female">Giọng nữ</option>
+                      <option value="auto">Tự động (Tất cả giọng)</option>
+                    </select>
+                  </label>
+
+                  <div className="space-y-1 sm:col-span-2">
+                    <span className="text-[11px] text-slate-500">Giọng đọc AI (hệ thống app)</span>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={activeProject.outputConfig.voiceId || ''}
+                        onChange={(e) =>
+                          void patchProject({
+                            outputConfig: {
+                              ...activeProject.outputConfig,
+                              voiceId: e.target.value,
+                            },
+                          })
+                        }
+                        className="flex-1 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                      >
+                        <option value="">
+                          Mặc định theo giới tính (
+                          {activeProject.outputConfig.ttsProvider === 'vieneu'
+                            ? 'VieNeu tự động'
+                            : activeProject.outputConfig.voiceGender === 'female'
+                              ? 'Kore · Nữ'
+                              : 'Charon · Nam'}
+                          )
+                        </option>
+                        {activeProject.outputConfig.ttsProvider !== 'vieneu' && (
+                          <optgroup label="Gemini TTS">
+                            {CI_RE_GEMINI_VOICES.filter(
+                              (v) =>
+                                activeProject.outputConfig.voiceGender === 'auto' ||
+                                v.gender === activeProject.outputConfig.voiceGender
+                            ).map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.label}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {activeProject.outputConfig.ttsProvider !== 'gemini' &&
+                          vieneuVoices.length > 0 && (
+                            <optgroup label="VieNeu-TTS Offline">
+                              {vieneuVoices.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.description ? `${v.id} · ${v.description}` : v.id}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isPreviewingVoice}
+                        onClick={() => void handlePreviewVoice()}
+                        className="px-2.5 py-1.5 rounded-md border border-orange-500/40 bg-orange-500/10 hover:bg-orange-500/20 text-orange-600 dark:text-orange-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                        title="Nghe thử giọng đọc AI đã chọn"
+                      >
+                        {isPreviewingVoice ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : isPlayingVoice ? (
+                          <Square className="w-3 h-3" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isPlayingVoice ? 'Dừng' : 'Thử'}</span>
+                      </button>
+                    </div>
+                  </div>
 
                   <label className="space-y-1">
                     <span className="text-[11px] text-slate-500">Phong cách giọng</span>
@@ -1425,6 +1966,27 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                   activeJob={activeJob}
                   jobs={jobs}
                   busyAction={busyAction}
+                  defaultCustomLogo={defaultCustomLogo}
+                  onUpdatePostProcess={(patch) =>
+                    void patchProject({
+                      postProcess: {
+                        ...(activeProject.postProcess || {
+                          watermarkMode: 'none',
+                          mirror: 'none',
+                          zoomPercent: 100,
+                          speed: 1.0,
+                          customLogoEnabled: false,
+                          customLogoDataUrl: '',
+                          customLogoFileName: '',
+                          customLogoPosition: 'bottom-right',
+                          customLogoScalePercent: 15,
+                          customLogoOpacity: 0.85,
+                          customLogoMargin: 24,
+                        }),
+                        ...patch,
+                      },
+                    })
+                  }
                   onStartRender={handleStartRender}
                   onCancelJob={async (jobId) => {
                     await cancelCiReRenderJobApi(jobId);

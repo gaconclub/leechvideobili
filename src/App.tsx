@@ -832,6 +832,7 @@ export default function App() {
         );
 
         let res: Response | null = null;
+        const isCiReRaw = Boolean(item.ciReAutoEdit);
         const activeLogo = customLogoRef.current;
         const activeTransform = videoTransformRef.current;
         const activeLocalization = batchLocalizationRef.current;
@@ -851,12 +852,18 @@ export default function App() {
                 partTitle: item.partTitle,
                 qn: item.selectedQn,
                 format: item.selectedFormat,
-                watermark: item.selectedWatermark,
+                // When CI-RE Auto Edit is ticked, download raw untouched video;
+                // Sub/Dub/TTS, watermark removal, logo overlay, and frame transform run in CI-RE final pass.
+                watermark: isCiReRaw ? 'none' : item.selectedWatermark,
                 sessdata,
                 ytCookies,
-                customLogo: activeLogo.enabled && activeLogo.dataUrl ? activeLogo : undefined,
-                videoTransform: activeTransform,
-                localization: activeLocalization.enabled ? activeLocalization : undefined,
+                customLogo:
+                  !isCiReRaw && activeLogo.enabled && activeLogo.dataUrl ? activeLogo : undefined,
+                videoTransform: isCiReRaw
+                  ? { speed: 1, mirror: 'none', zoomPercent: 100 }
+                  : activeTransform,
+                localization:
+                  !isCiReRaw && activeLocalization.enabled ? activeLocalization : undefined,
               }),
             });
             if ((res.status !== 429 && res.status !== 502 && res.status !== 503 && res.status !== 504) || attempt === 3) {
@@ -2376,6 +2383,7 @@ export default function App() {
               <CiRePanel
                 sessdata={sessdata}
                 ytCookies={ytCookies}
+                defaultCustomLogo={customLogo}
                 incomingRequest={ciReIncomingRequest}
                 onClearIncoming={() => setCiReIncomingRequest(null)}
               />
