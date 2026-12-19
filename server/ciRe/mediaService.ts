@@ -3,6 +3,7 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { transcribeAudioWithLocalWhisper, detectLocalAiStatus } from '../localAi';
 import {
+  getCiReEditModeLabel,
   resolveCiReTargetDurationSeconds,
   type CiReAnalysisResult,
   type CiReCreativePlan,
@@ -1379,7 +1380,7 @@ export async function generateCreativePlanAndEdl(
     p.editingPolicy.editMode = editMode;
     p.editingPolicy.customPrompt = customPrompt;
     p.progressPct = 20;
-    p.progressMessage = `Đang lập kế hoạch dựng (${editMode}, mục tiêu ${targetDurationSeconds}s)...`;
+    p.progressMessage = `Đang lập kế hoạch dựng (${getCiReEditModeLabel(editMode)}, mục tiêu ${targetDurationSeconds}s)...`;
     p.lastError = '';
   });
 
@@ -1406,7 +1407,7 @@ export async function generateCreativePlanAndEdl(
     transitionIn: 'cut' | 'fade' | 'dissolve';
     narrationHint: string;
   }> = [];
-  let objective = `Tái cấu trúc video theo chế độ ${editMode}, mục tiêu ${targetDurationSeconds}s (giới hạn cứng ≤ 8.0s/đoạn nguồn).`;
+  let objective = `Tái cấu trúc video theo chế độ ${getCiReEditModeLabel(editMode)}, mục tiêu ${targetDurationSeconds}s (giới hạn cứng ≤ 8.0s/đoạn nguồn).`;
   let contentSummary = project.analysisResult?.summary || '';
   let structure: CiReCreativePlan['structure'] = [];
   let rejectedSceneIds: string[] = [];
@@ -1685,7 +1686,7 @@ export async function generateCreativePlanAndEdl(
     const ver: CiReTimelineVersion = {
       versionId: generateCiReId('ver'),
       versionNumber: p.timelineVersions.length + 1,
-      label: `AI Plan v${nextEdlVersion} (${editMode})`,
+      label: `Bản dựng AI v${nextEdlVersion} (${getCiReEditModeLabel(editMode)})`,
       actor: 'ai',
       edl: JSON.parse(JSON.stringify(finalEdl)),
       narrationSegments: JSON.parse(JSON.stringify(p.narrationSegments || [])),

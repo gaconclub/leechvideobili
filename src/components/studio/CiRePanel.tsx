@@ -30,6 +30,7 @@ import {
   CI_RE_MAX_SOURCE_SEGMENT_DURATION,
   CI_RE_RESOLUTION_MAP,
   CI_RE_VOICE_STYLES,
+  getCiReEditModeLabel,
   resolveCiReTargetDurationSeconds,
   type CiReAspectRatio,
   type CiReDurationPreset,
@@ -1769,6 +1770,7 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                     <span className="text-[11px] text-slate-500">Chế độ biên tập</span>
                     <select
                       value={activeProject.editingPolicy.editMode}
+                      title={CI_RE_EDIT_MODES.find((m) => m.value === activeProject.editingPolicy.editMode)?.desc}
                       onChange={(e) =>
                         void patchProject({
                           editingPolicy: {
@@ -1780,7 +1782,7 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                       className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
                     >
                       {CI_RE_EDIT_MODES.map((m) => (
-                        <option key={m.value} value={m.value}>
+                        <option key={m.value} value={m.value} title={m.desc}>
                           {m.label}
                         </option>
                       ))}
@@ -1983,7 +1985,7 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                     <>
                       <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1.5">
                         <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          Mục tiêu dựng ({activeProject.creativePlan.editMode}) — {activeProject.creativePlan.aiProviderUsed}
+                          Mục tiêu dựng ({getCiReEditModeLabel(activeProject.creativePlan.editMode)}) — {activeProject.creativePlan.aiProviderUsed}
                         </div>
                         <p className="text-slate-600 dark:text-slate-300">{activeProject.creativePlan.objective}</p>
                         <p className="text-slate-500 dark:text-slate-400">{activeProject.creativePlan.contentSummary}</p>

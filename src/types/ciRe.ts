@@ -570,13 +570,17 @@ export const CI_RE_VOICE_STYLES: Array<{ value: CiReVoiceStyle; label: string; d
 ];
 
 export const CI_RE_EDIT_MODES: Array<{ value: CiReEditMode; label: string; desc: string }> = [
-  { value: 'smart_auto', label: 'Smart Auto Edit', desc: 'AI tự phân tích, chọn cảnh giá trị và dựng tối ưu' },
-  { value: 'story_recap', label: 'Story Recap', desc: 'Tóm tắt mạch truyện: mở đầu, diễn biến, cao trào, kết' },
-  { value: 'cinematic_trailer', label: 'Cinematic Trailer', desc: 'Mở đầu hút mắt, tăng dần nhịp dựng, kết ấn tượng' },
-  { value: 'action_montage', label: 'Action Montage', desc: 'Ưu tiên cảnh chuyển động, hành động, đối đầu, nhịp nhanh' },
-  { value: 'commentary_edit', label: 'Commentary Edit', desc: 'Cấu trúc rõ ràng cho lời bình, giải thích & nhận xét' },
-  { value: 'custom_edit', label: 'Custom Edit', desc: 'Nhập yêu cầu riêng bằng văn bản để AI lập kế hoạch' },
+  { value: 'smart_auto', label: 'Tự động thông minh', desc: 'AI tự phân tích, chọn cảnh giá trị và dựng tối ưu' },
+  { value: 'story_recap', label: 'Tóm tắt cốt truyện', desc: 'Tóm tắt mạch truyện: mở đầu, diễn biến, cao trào, kết' },
+  { value: 'cinematic_trailer', label: 'Trailer điện ảnh', desc: 'Mở đầu hút mắt, tăng dần nhịp dựng, kết ấn tượng' },
+  { value: 'action_montage', label: 'Dựng nhanh hành động', desc: 'Ưu tiên cảnh chuyển động, hành động, đối đầu, nhịp nhanh' },
+  { value: 'commentary_edit', label: 'Bình luận & phân tích', desc: 'Cấu trúc rõ ràng cho lời bình, giải thích & nhận xét' },
+  { value: 'custom_edit', label: 'Tùy chỉnh theo yêu cầu', desc: 'Nhập yêu cầu riêng bằng văn bản để AI lập kế hoạch' },
 ];
+
+export function getCiReEditModeLabel(mode: CiReEditMode | string): string {
+  return CI_RE_EDIT_MODES.find((m) => m.value === mode)?.label || mode;
+}
 
 export const CI_RE_DEFAULT_OUTPUT_CONFIG: CiReOutputConfig = {
   aspectRatio: '9:16',
