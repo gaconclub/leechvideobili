@@ -864,6 +864,7 @@ export default function App() {
                   : activeTransform,
                 localization:
                   !isCiReRaw && activeLocalization.enabled ? activeLocalization : undefined,
+                rawOnly: isCiReRaw,
               }),
             });
             if ((res.status !== 429 && res.status !== 502 && res.status !== 503 && res.status !== 504) || attempt === 3) {
@@ -1002,6 +1003,7 @@ export default function App() {
             });
 
             let ingestPromise: Promise<void> = Promise.resolve();
+            let ciRePromise: Promise<void> = Promise.resolve();
             if (isVideoAsset) {
               setItems((prev) =>
                 prev.map((it) =>
@@ -1075,7 +1077,7 @@ export default function App() {
                   )
                 );
                 const cleanTitle = (item.partTitle ? `${item.title} - ${item.partTitle}` : item.title).slice(0, 60);
-                void createCiReProjectApi({ name: `CI-RE · ${cleanTitle}` })
+                ciRePromise = createCiReProjectApi({ name: `CI-RE · ${cleanTitle}` })
                   .then((proj) => assignCiReSourceApi(proj.id, { origin: 'download_job', refId: jobId }))
                   .then((attached) => {
                     setItems((prev) =>
@@ -1129,7 +1131,7 @@ export default function App() {
                       }
                     );
                     await writable.close();
-                    await ingestPromise;
+                    await Promise.all([ingestPromise, ciRePromise]);
                     notifyServerJobSaved(jobId);
                   } catch (writeErr) {
                     await writable.abort().catch(() => {});
@@ -1141,7 +1143,7 @@ export default function App() {
                     )
                   );
                 } catch (saveErr: any) {
-                  await ingestPromise;
+                  await Promise.all([ingestPromise, ciRePromise]);
                   setItems((prev) =>
                     prev.map((it) =>
                       it.id === item.id
@@ -1157,12 +1159,12 @@ export default function App() {
               } else {
                 await triggerBrowserFileDownload(item.id, jobId, targetName, isVideoAsset);
                 if (isVideoAsset) {
-                  await ingestPromise;
+                  await Promise.all([ingestPromise, ciRePromise]);
                   notifyServerJobSaved(jobId);
                 }
               }
             } else {
-              await ingestPromise;
+              await Promise.all([ingestPromise, ciRePromise]);
             }
             break;
           }

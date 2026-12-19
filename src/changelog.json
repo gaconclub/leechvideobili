@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.93",
+    "version": "1.0.94",
     "date": "19/12/2026",
-    "title": "feat(ci-re): bypass download processing when CI-RE Auto Edit is active",
+    "title": "feat(ci-re): add rawOnly download option for CI-RE integration",
     "changes": [
-      "feat(ci-re): bypass download processing when CI-RE Auto Edit is active"
+      "feat(ci-re): add rawOnly download option for CI-RE integration"
     ]
   },
   {

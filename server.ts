@@ -782,8 +782,19 @@ const jobs = new Map<string, JobState>();
 
 function createInitialJobStages(
   localizationActive: boolean,
-  isAudioOnly: boolean
+  isAudioOnly: boolean,
+  rawOnly = false
 ): JobStageProgress[] {
+  if (rawOnly) {
+    return [
+      {
+        key: 'download',
+        label: 'Tải video gốc (Chờ CI-RE)',
+        status: 'pending',
+        progress: 0,
+      },
+    ];
+  }
   if (localizationActive) {
     return [
       { key: 'download', label: 'Tải video gốc', status: 'pending', progress: 0 },
@@ -5062,6 +5073,7 @@ async function processDownloadJob(
     customLogo?: CustomLogoParam;
     videoTransform?: VideoTransformParam;
     localization?: Partial<BatchLocalizationConfig>;
+    rawOnly?: boolean;
   }
 ) {
   const job = jobs.get(jobId);
@@ -5183,6 +5195,33 @@ async function processDownloadJob(
         } else {
           preLocSourcePath = opts.videoPath;
         }
+        return;
+      }
+
+      if (params.rawOnly) {
+        if (opts.separateAudioPath && opts.hasAudioStream) {
+          // Bilibili DASH delivers separate video & audio streams; lossless stream-copy mux only (zero re-encode)
+          await runFfmpeg([
+            '-i',
+            opts.videoPath,
+            '-i',
+            opts.separateAudioPath,
+            '-c',
+            'copy',
+            '-max_muxing_queue_size',
+            '4096',
+            finalPath,
+          ], runJobFfmpegOpts);
+        } else {
+          await fs.promises.copyFile(opts.videoPath, finalPath);
+        }
+        updateJobStage(job, 'download', {
+          status: 'done',
+          progress: 100,
+          detail: 'Đã tải video gốc (chờ CI-RE)',
+        });
+        job.progress = 99;
+        job.stepLabel = 'Đã tải video gốc (chờ CI-RE)';
         return;
       }
 
@@ -5655,6 +5694,7 @@ async function processYouTubeDownloadJob(
     customLogo?: CustomLogoParam;
     videoTransform?: VideoTransformParam;
     localization?: Partial<BatchLocalizationConfig>;
+    rawOnly?: boolean;
   }
 ) {
   const job = jobs.get(jobId);
@@ -6036,7 +6076,17 @@ async function processYouTubeDownloadJob(
         }
       }
 
-      if (localizationActiveYt) {
+      if (params.rawOnly) {
+        // CI-RE Raw Mode: skip all FFmpeg transcoding/filters; save raw downloaded video straight to finalPath
+        await fs.promises.copyFile(rawPath, finalPath);
+        updateJobStage(job, 'download', {
+          status: 'done',
+          progress: 100,
+          detail: 'Đã tải video gốc (chờ CI-RE)',
+        });
+        job.progress = 99;
+        job.stepLabel = 'Đã tải video gốc (chờ CI-RE)';
+      } else if (localizationActiveYt) {
         // Optimal Single-Pass Pipeline: pass raw untouched source straight to speech/OCR/dubbing,
         // and apply delogo + frame/speed edits in the single final encode pass.
         deferredDelogoFilterYt = delogoFilter;
@@ -11128,6 +11178,7 @@ async function startServer() {
       customLogo,
       videoTransform,
       localization,
+      rawOnly,
     } = req.body as {
       platform?: VideoPlatform;
       sourceUrl?: string;
@@ -11143,6 +11194,7 @@ async function startServer() {
       customLogo?: CustomLogoParam;
       videoTransform?: VideoTransformParam;
       localization?: Partial<BatchLocalizationConfig>;
+      rawOnly?: boolean;
     };
 
     if (!bvid && !sourceUrl) {
@@ -11151,6 +11203,8 @@ async function startServer() {
 
     const detectedFromUrl = sourceUrl ? detectPlatformFromUrl(sourceUrl) : 'bilibili';
     const effectivePlatform = platform || detectedFromUrl;
+    const isAudioOnlyReq = format === 'mp3' || format === 'm4a';
+    const isRawOnlyReq = Boolean(rawOnly) && !isAudioOnlyReq;
 
     const jobId = crypto.randomUUID();
     const baseName = buildFormattedDownloadBaseName({
@@ -11160,17 +11214,22 @@ async function startServer() {
       title,
       partTitle,
     });
-    const normalizedLoc = localization?.enabled
-      ? normalizeBatchLocalizationConfig(localization)
-      : null;
+    const normalizedLoc =
+      !isRawOnlyReq && localization?.enabled
+        ? normalizeBatchLocalizationConfig(localization)
+        : null;
     const locSuffix =
-      normalizedLoc?.enabled && format !== 'mp3' && format !== 'm4a'
+      normalizedLoc?.enabled && !isAudioOnlyReq
         ? `_DUB_${normalizedLoc.targetLanguage.toUpperCase()}`
         : '';
     const fileName = `${baseName}${locSuffix}.${format}`;
 
-    const isAudioOnlyReq = format === 'mp3' || format === 'm4a';
     const localizationActiveReq = Boolean(normalizedLoc?.enabled && !isAudioOnlyReq);
+    const effectiveWatermark: WatermarkMode | undefined = isRawOnlyReq ? 'none' : watermark;
+    const effectiveCustomLogo: CustomLogoParam | undefined = isRawOnlyReq ? undefined : customLogo;
+    const effectiveTransform: VideoTransformParam | undefined = isRawOnlyReq
+      ? { speed: 1, mirror: 'none', zoomPercent: 100 }
+      : videoTransform;
 
     jobs.set(jobId, {
       jobId,
@@ -11180,7 +11239,7 @@ async function startServer() {
       downloadedBytes: 0,
       totalBytes: 0,
       fileName,
-      stages: createInitialJobStages(localizationActiveReq, isAudioOnlyReq),
+      stages: createInitialJobStages(localizationActiveReq, isAudioOnlyReq, isRawOnlyReq),
       paused: false,
       cancelled: false,
       abortController: new AbortController(),
@@ -11197,11 +11256,12 @@ async function startServer() {
         title,
         qn,
         format,
-        watermark,
+        watermark: effectiveWatermark,
         ytCookies,
-        customLogo,
-        videoTransform,
+        customLogo: effectiveCustomLogo,
+        videoTransform: effectiveTransform,
         localization: normalizedLoc || undefined,
+        rawOnly: isRawOnlyReq,
       });
     } else {
       processDownloadJob(jobId, {
@@ -11212,11 +11272,12 @@ async function startServer() {
         partTitle,
         qn,
         format,
-        watermark,
+        watermark: effectiveWatermark,
         sessdata,
-        customLogo,
-        videoTransform,
+        customLogo: effectiveCustomLogo,
+        videoTransform: effectiveTransform,
         localization: normalizedLoc || undefined,
+        rawOnly: isRawOnlyReq,
       });
     }
 
