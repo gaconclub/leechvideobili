@@ -373,6 +373,10 @@ export interface QueueVideoItem {
   ciContentId?: string;
   ciIngestStatus?: 'analyzing' | 'done' | 'error';
   ciIngestError?: string;
+  ciReAutoEdit?: boolean;
+  ciReProjectId?: string;
+  ciReStatus?: 'queued' | 'attaching' | 'ready' | 'error';
+  ciReError?: string;
 }
 
 export interface InspectError {

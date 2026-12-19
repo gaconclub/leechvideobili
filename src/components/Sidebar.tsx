@@ -15,6 +15,7 @@ import {
   Radar,
   PanelLeftClose,
   PanelLeftOpen,
+  Scissors,
 } from 'lucide-react';
 import { ServerCapabilitiesStatus } from '../types/bilibili';
 import { APP_VERSION } from '../version';
@@ -24,6 +25,7 @@ export type AppNavTab =
   | 'trending'
   | 'search'
   | 'studio'
+  | 'ci_re'
   | 'video_to_video'
   | 'copywriter'
   | 'channel_intelligence'
@@ -161,6 +163,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </span>
       ),
       tooltipBadge: '3 Pha',
+    },
+    {
+      id: 'ci_re',
+      label: 'CI-RE Auto Edit',
+      tooltipLabel: 'CI-RE · AI Auto Re-Editor',
+      icon: <Scissors className="w-4 h-4 text-orange-500 shrink-0" />,
+      badge: (
+        <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-orange-500/15 dark:bg-orange-500/20 text-orange-600 dark:text-orange-300 border border-orange-400/30 font-semibold whitespace-nowrap">
+          AI
+        </span>
+      ),
+      tooltipBadge: 'AI · ≤8s',
     },
     {
       id: 'video_to_video',

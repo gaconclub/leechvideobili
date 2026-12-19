@@ -14,6 +14,7 @@ import {
   Send,
   Loader2,
   Sparkles,
+  Scissors,
 } from 'lucide-react';
 import {
   BATCH_DUB_LANGUAGES,
@@ -59,6 +60,9 @@ interface QueueTableProps {
   onPushToStudio?: (videos: TrendingVideoItem[], query?: string) => void;
   onOpenCi07?: (projectId?: string | null, contentId?: string | null) => void;
   onIngestToCi07?: (item: QueueVideoItem) => void;
+  onToggleCiReAutoEdit?: (id: string) => void;
+  onBulkToggleCiReAutoEdit?: (ids: string[]) => void;
+  onOpenCiRe?: (item: QueueVideoItem) => void;
   customLogo?: CustomLogoConfig;
   videoTransform?: VideoTransformConfig;
   batchLocalization?: BatchLocalizationConfig;
@@ -125,6 +129,9 @@ export const QueueTable: React.FC<QueueTableProps> = ({
   onPushToStudio,
   onOpenCi07,
   onIngestToCi07,
+  onToggleCiReAutoEdit,
+  onBulkToggleCiReAutoEdit,
+  onOpenCiRe,
   customLogo,
   videoTransform,
   batchLocalization,
@@ -317,6 +324,18 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                 >
                   <Clapperboard className="w-3.5 h-3.5" />
                   <span>Đưa mục đã chọn sang Studio phái sinh</span>
+                </button>
+              )}
+
+              {onBulkToggleCiReAutoEdit && (
+                <button
+                  type="button"
+                  onClick={() => onBulkToggleCiReAutoEdit(selectedItems.map((i) => i.id))}
+                  title="Đánh dấu các video đã chọn sẽ xử lý thêm bằng CI-RE · AI Auto Re-Editor sau khi tải xong"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold bg-orange-500/15 hover:bg-orange-500/25 text-orange-700 dark:text-orange-300 border border-orange-500/40 transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                  <span>AI</span>
                 </button>
               )}
 
@@ -737,6 +756,30 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                               <span>Đã vào CI-07</span>
                             </button>
                           )}
+                          {item.ciReStatus === 'attaching' && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/35 text-[10px] font-semibold">
+                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                              <Scissors className="w-3 h-3 shrink-0" />
+                              <span>AI...</span>
+                            </span>
+                          )}
+                          {item.ciReStatus === 'ready' && item.ciReProjectId && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenCiRe?.(item)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 text-orange-700 dark:text-orange-300 border border-orange-500/40 text-[10px] font-bold cursor-pointer transition"
+                              title="Mở video này trong CI-RE · AI Auto Re-Editor"
+                            >
+                              <Scissors className="w-3 h-3 shrink-0" />
+                              <span>AI · Sẵn sàng</span>
+                            </button>
+                          )}
+                          {item.ciReAutoEdit && !item.ciReStatus && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/35 text-[10px] font-bold">
+                              <Scissors className="w-3 h-3 shrink-0" />
+                              <span>AI</span>
+                            </span>
+                          )}
                         </div>
                         {item.fileSize && (
                           <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -865,6 +908,46 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                         >
                           + Studio
                         </button>
+                      )}
+
+                      {item.selectedFormat !== 'mp3' && item.selectedFormat !== 'm4a' && (
+                        item.status === 'completed' && onOpenCiRe ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenCiRe(item)}
+                            title={
+                              item.ciReProjectId
+                                ? 'Mở dự án CI-RE · AI Auto Re-Editor đã liên kết'
+                                : 'Đưa video này sang CI-RE · AI Auto Re-Editor'
+                            }
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-bold transition whitespace-nowrap cursor-pointer ${
+                              item.ciReProjectId
+                                ? 'bg-orange-500 text-white border-orange-500 hover:bg-orange-600'
+                                : 'bg-orange-500/12 hover:bg-orange-500/25 border-orange-500/40 text-orange-600 dark:text-orange-300'
+                            }`}
+                          >
+                            <Scissors className="w-3 h-3" />
+                            <span>AI</span>
+                          </button>
+                        ) : onToggleCiReAutoEdit ? (
+                          <button
+                            type="button"
+                            onClick={() => onToggleCiReAutoEdit(item.id)}
+                            title={
+                              item.ciReAutoEdit
+                                ? 'Đang bật: Tự động nạp vào CI-RE · AI Auto Re-Editor sau khi tải xong (bấm để tắt)'
+                                : 'Bật tùy chọn: Xử lý video này bằng CI-RE · AI Auto Re-Editor sau khi tải xong'
+                            }
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-bold transition whitespace-nowrap cursor-pointer ${
+                              item.ciReAutoEdit
+                                ? 'bg-orange-500 text-white border-orange-500 shadow-xs'
+                                : 'bg-slate-100 dark:bg-white/5 hover:bg-orange-500/15 border-slate-200 dark:border-white/10 text-orange-600 dark:text-orange-300'
+                            }`}
+                          >
+                            <Scissors className="w-3 h-3" />
+                            <span>AI</span>
+                          </button>
+                        ) : null
                       )}
 
                       <button
