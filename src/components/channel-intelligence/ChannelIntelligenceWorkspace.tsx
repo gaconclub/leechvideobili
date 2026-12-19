@@ -86,8 +86,16 @@ export interface CiBatchDownloadBridge {
       targetLanguage?: string;
       autoStart?: boolean;
       openDownloadTab?: boolean;
+      ciReAutoEdit?: boolean;
+      ciReAutoEditUrls?: string[];
     }
   ) => Promise<{ addedCount: number; errorCount: number }>;
+  onOpenCiRe?: (payload: {
+    projectId?: string | null;
+    jobId?: string | null;
+    contentId?: string | null;
+    title?: string;
+  }) => void;
   onStartSingle: (id: string) => void;
   onPauseItem: (id: string) => void;
   onResumeItem: (id: string) => void;

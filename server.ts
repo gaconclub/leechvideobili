@@ -29,6 +29,7 @@ import {
   generateVideoMetadataCopy,
 } from './server/videoCopywriter';
 import { createChannelIntelligenceRouter } from './server/channelIntelligence/router';
+import { createCiReRouter } from './server/ciRe/router';
 import { runDueScheduledPublishJobs } from './server/channelIntelligence/publishingService';
 import { handleCiSocialOAuthCallback } from './server/channelIntelligence/socialOAuthService';
 import {
@@ -12254,6 +12255,11 @@ async function startServer() {
   app.use(
     '/api/v1/channel-intelligence',
     createChannelIntelligenceRouter({ resolveDownloadJobFile: resolveJobFile })
+  );
+  // CI-RE · AI Auto Re-Editor (Integrated Studio Module)
+  app.use(
+    '/api/ci-re',
+    createCiReRouter({ resolveDownloadJobFile: resolveJobFile })
   );
   app.get(
     ['/auth/ci-social/:platform/callback', '/auth/ci-social/:platform/callback/'],

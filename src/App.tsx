@@ -30,6 +30,8 @@ import { BatchLocalizationModal } from './components/BatchLocalizationModal';
 import { UpdateModal, UpdateStatusInfo } from './components/UpdateModal';
 import { StudioPanel } from './components/StudioPanel';
 import { MotionTransferPanel } from './components/studio/MotionTransferPanel';
+import { CiRePanel, type CiReIncomingRequest } from './components/studio/CiRePanel';
+import { assignCiReSourceApi, createCiReProjectApi } from './lib/ciReApi';
 import { VideoCopywriterPanel } from './components/VideoCopywriterPanel';
 import { ChannelIntelligenceWorkspace } from './components/channel-intelligence/ChannelIntelligenceWorkspace';
 import { CommandCenterPanel } from './components/CommandCenterPanel';
@@ -88,6 +90,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<Exclude<AppNavTab, 'search'>>('download');
   const [mountedDiscovery, setMountedDiscovery] = useState(false);
   const [mountedStudio, setMountedStudio] = useState(false);
+  const [mountedCiRe, setMountedCiRe] = useState(false);
   const [mountedVideoToVideo, setMountedVideoToVideo] = useState(false);
   const [mountedCopywriter, setMountedCopywriter] = useState(false);
   const [mountedChannelIntelligence, setMountedChannelIntelligence] = useState(false);
@@ -147,6 +150,7 @@ export default function App() {
     contentId?: string | null;
     nonce: number;
   } | null>(null);
+  const [ciReIncomingRequest, setCiReIncomingRequest] = useState<CiReIncomingRequest | null>(null);
 
   const [videoTransform, setVideoTransform] = useState<VideoTransformConfig>(() => {
     try {
@@ -1051,6 +1055,44 @@ export default function App() {
                     )
                   );
                 });
+
+              // Optional CI-RE Auto Edit handoff (runs alongside normal CI-07 workflow only when toggled ON)
+              const liveItem = itemsRef.current.find((it) => it.id === item.id);
+              const wantCiRe = Boolean(liveItem?.ciReAutoEdit || item.ciReAutoEdit);
+              if (wantCiRe && !liveItem?.ciReProjectId) {
+                setItems((prev) =>
+                  prev.map((it) =>
+                    it.id === item.id
+                      ? { ...it, ciReAutoEdit: true, ciReStatus: 'attaching', ciReError: undefined }
+                      : it
+                  )
+                );
+                const cleanTitle = (item.partTitle ? `${item.title} - ${item.partTitle}` : item.title).slice(0, 60);
+                void createCiReProjectApi({ name: `CI-RE · ${cleanTitle}` })
+                  .then((proj) => assignCiReSourceApi(proj.id, { origin: 'download_job', refId: jobId }))
+                  .then((attached) => {
+                    setItems((prev) =>
+                      prev.map((it) =>
+                        it.id === item.id
+                          ? { ...it, ciReProjectId: attached.id, ciReStatus: 'ready', ciReError: undefined }
+                          : it
+                      )
+                    );
+                  })
+                  .catch((ciReErr: any) => {
+                    setItems((prev) =>
+                      prev.map((it) =>
+                        it.id === item.id
+                          ? {
+                              ...it,
+                              ciReStatus: 'error',
+                              ciReError: ciReErr?.message || 'Không thể nạp vào CI-RE',
+                            }
+                          : it
+                      )
+                    );
+                  });
+              }
             }
 
             if (autoSaveRef.current) {
@@ -1277,6 +1319,8 @@ export default function App() {
       targetLanguage?: string;
       autoStart?: boolean;
       openDownloadTab?: boolean;
+      ciReAutoEdit?: boolean;
+      ciReAutoEditUrls?: string[];
     }
   ): Promise<{ addedCount: number; errorCount: number }> => {
     const cleanUrls = Array.from(
@@ -1316,6 +1360,9 @@ export default function App() {
             continue;
           }
 
+          const ciReUrlSet = new Set(
+            (opts?.ciReAutoEditUrls || []).map((u) => String(u || '').trim())
+          );
           const newItems: QueueVideoItem[] = (data.items || []).map((raw: any) => ({
             ...raw,
             selectedQn: globalQn,
@@ -1330,6 +1377,7 @@ export default function App() {
               targetLanguage: opts?.targetLanguage || 'Tiếng Việt',
               subfolder: opts?.subfolder,
             },
+            ciReAutoEdit: Boolean(opts?.ciReAutoEdit || ciReUrlSet.has(String(raw.sourceUrl || '').trim())),
           }));
           collectedItems.push(...newItems);
           if (Array.isArray(data.errors) && data.errors.length > 0) {
@@ -1807,6 +1855,7 @@ export default function App() {
       setActiveTab(tab);
       if (tab === 'trending') setMountedDiscovery(true);
       if (tab === 'studio') setMountedStudio(true);
+      if (tab === 'ci_re') setMountedCiRe(true);
       if (tab === 'video_to_video') setMountedVideoToVideo(true);
       if (tab === 'copywriter') setMountedCopywriter(true);
       if (tab === 'channel_intelligence') setMountedChannelIntelligence(true);
@@ -1942,6 +1991,57 @@ export default function App() {
       }
     },
     [handleOpenCi07Target]
+  );
+
+  const handleToggleCiReAutoEdit = useCallback((id: string) => {
+    setItems((prev) =>
+      prev.map((it) =>
+        it.id === id ? { ...it, ciReAutoEdit: !it.ciReAutoEdit } : it
+      )
+    );
+  }, []);
+
+  const handleBulkToggleCiReAutoEdit = useCallback((ids: string[]) => {
+    const idSet = new Set(ids);
+    setItems((prev) => {
+      const targetItems = prev.filter((it) => idSet.has(it.id));
+      const allEnabled = targetItems.length > 0 && targetItems.every((it) => it.ciReAutoEdit);
+      return prev.map((it) =>
+        idSet.has(it.id) ? { ...it, ciReAutoEdit: !allEnabled } : it
+      );
+    });
+  }, []);
+
+  const handleOpenCiReFromQueue = useCallback((item: QueueVideoItem) => {
+    setMountedCiRe(true);
+    setActiveTab('ci_re');
+    if (item.ciReProjectId) {
+      setCiReIncomingRequest({
+        projectId: item.ciReProjectId,
+        nonce: Date.now(),
+      });
+    } else if (item.jobId) {
+      setCiReIncomingRequest({
+        jobId: item.jobId,
+        title: item.partTitle ? `${item.title} - ${item.partTitle}` : item.title,
+        nonce: Date.now(),
+      });
+    } else if (item.ciContentId) {
+      setCiReIncomingRequest({
+        contentId: item.ciContentId,
+        title: item.title,
+        nonce: Date.now(),
+      });
+    }
+  }, []);
+
+  const handleOpenCiReExternal = useCallback(
+    (payload: { projectId?: string | null; jobId?: string | null; contentId?: string | null; title?: string }) => {
+      setMountedCiRe(true);
+      setActiveTab('ci_re');
+      setCiReIncomingRequest({ ...payload, nonce: Date.now() });
+    },
+    []
   );
 
   const handleSidebarBatchAction = useCallback(() => {
@@ -2225,6 +2325,9 @@ export default function App() {
                 onPushToStudio={handleOpenDerivativeStudio}
                 onOpenCi07={handleOpenCi07Target}
                 onIngestToCi07={handleIngestOrOpenCi07}
+                onToggleCiReAutoEdit={handleToggleCiReAutoEdit}
+                onBulkToggleCiReAutoEdit={handleBulkToggleCiReAutoEdit}
+                onOpenCiRe={handleOpenCiReFromQueue}
                 customLogo={customLogo}
                 videoTransform={videoTransform}
                 batchLocalization={batchLocalization}
@@ -2263,6 +2366,18 @@ export default function App() {
                 studioDefaults={studioDefaults}
                 onOpenSettings={() => handleChangeTab('settings')}
                 onOpenCommandCenter={() => handleChangeTab('command_center')}
+              />
+            </div>
+          )}
+
+          {/* VIEW 3C-2: CI-RE · AI AUTO RE-EDITOR */}
+          {mountedCiRe && (
+            <div className={activeTab === 'ci_re' ? 'block' : 'hidden'}>
+              <CiRePanel
+                sessdata={sessdata}
+                ytCookies={ytCookies}
+                incomingRequest={ciReIncomingRequest}
+                onClearIncoming={() => setCiReIncomingRequest(null)}
               />
             </div>
           )}
@@ -2329,6 +2444,7 @@ export default function App() {
                   onPauseItem: handlePauseItem,
                   onResumeItem: handleResumeItem,
                   onOpenDownloadTab: () => handleChangeTab('download'),
+                  onOpenCiRe: handleOpenCiReExternal,
                 }}
               />
             </div>
