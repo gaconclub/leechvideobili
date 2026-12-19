@@ -1,10 +1,10 @@
 [
   {
-    "version": "1.0.94",
+    "version": "1.0.95",
     "date": "19/12/2026",
-    "title": "feat(ci-re): add rawOnly download option for CI-RE integration",
+    "title": "feat(ai): add image support and visual scene curve analysis",
     "changes": [
-      "feat(ci-re): add rawOnly download option for CI-RE integration"
+      "feat(ai): add image support and visual scene curve analysis"
     ]
   },
   {

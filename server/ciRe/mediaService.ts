@@ -292,13 +292,32 @@ export async function checkFfmpegCapabilities(): Promise<{
   };
 }
 
-async function detectSceneChangeTimestamps(
+interface VisualScoreSample {
+  t: number;
+  score: number;
+}
+
+function medianOf(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+function percentileOf(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((p / 100) * (sorted.length - 1))));
+  return sorted[idx];
+}
+
+async function analyzeVisualSceneCurve(
   filePath: string,
   durationSec: number
-): Promise<number[]> {
+): Promise<VisualScoreSample[]> {
   if (durationSec <= 0.5) return [];
-  // Scale down to 320px wide for fast detection on FFmpeg 4.4+
-  const threshold = durationSec > 600 ? 0.34 : durationSec > 180 ? 0.30 : 0.25;
+  // Single fast pass at 2 fps (1 fps for >10min videos) at 160px wide -> gives real frame-diff curve
+  const sampleFps = durationSec > 600 ? 1 : 2;
   const res = await runProcessCapture(
     'ffmpeg',
     [
@@ -306,7 +325,7 @@ async function detectSceneChangeTimestamps(
       '-i',
       filePath,
       '-vf',
-      `scale=320:-2,select='gt(scene,${threshold})',showinfo`,
+      `fps=${sampleFps},scale=160:-2,select='gte(scene,0)',metadata=print`,
       '-an',
       '-f',
       'null',
@@ -315,18 +334,181 @@ async function detectSceneChangeTimestamps(
     Math.min(180_000, Math.max(45_000, Math.round(durationSec * 800)))
   );
 
-  const times: number[] = [];
-  const regex = /pts_time:([0-9]+(?:\.[0-9]+)?)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(res.stderr)) !== null) {
-    const t = roundSec(Number(match[1]));
-    if (Number.isFinite(t) && t > 0.8 && t < durationSec - 0.5) {
-      if (times.length === 0 || t - times[times.length - 1] >= 1.2) {
-        times.push(t);
+  const samples: VisualScoreSample[] = [];
+  let pendingTime: number | null = null;
+  for (const line of res.stderr.split(/\r?\n/)) {
+    const tMatch = line.match(/pts_time:([0-9]+(?:\.[0-9]+)?)/);
+    if (tMatch) {
+      pendingTime = roundSec(Number(tMatch[1]));
+      continue;
+    }
+    const sMatch = line.match(/lavfi\.scene_score=([0-9]+(?:\.[0-9]+)?)/);
+    if (sMatch && pendingTime !== null) {
+      const score = Number(sMatch[1]);
+      if (Number.isFinite(pendingTime) && Number.isFinite(score) && pendingTime > 0.05) {
+        samples.push({ t: pendingTime, score });
+      }
+      pendingTime = null;
+    }
+  }
+  return samples;
+}
+
+function getBoundaryScoreAt(samples: VisualScoreSample[], t: number): number {
+  let best = 0;
+  for (const s of samples) {
+    if (Math.abs(s.t - t) <= 0.85 && s.score > best) best = s.score;
+  }
+  return best;
+}
+
+function pickAdaptiveSceneCuts(params: {
+  samples: VisualScoreSample[];
+  durationSec: number;
+  silenceRanges: Array<{ startSec: number; endSec: number }>;
+  transcriptSegments: Array<{ startSec: number; endSec: number; text: string }>;
+}): number[] {
+  const { samples, durationSec, silenceRanges, transcriptSegments } = params;
+  const minGap = durationSec > 180 ? 2.4 : durationSec > 60 ? 1.8 : 1.4;
+  const desiredMinScenes = Math.min(28, Math.max(4, Math.floor(durationSec / 18)));
+
+  const scores = samples.map((s) => s.score).filter((v) => v > 0);
+  const med = medianOf(scores);
+  const mad = medianOf(scores.map((v) => Math.abs(v - med))) || 0.01;
+  const p75 = percentileOf(scores, 75);
+  const p90 = percentileOf(scores, 90);
+  const primaryThreshold = Math.max(0.09, Math.min(0.30, Math.max(p90, med + 2.8 * mad)));
+
+  const addCutIfSpaced = (list: number[], t: number, gap: number) => {
+    const rt = roundSec(t);
+    if (!Number.isFinite(rt) || rt <= 0.9 || rt >= durationSec - 0.8) return;
+    if (list.every((existing) => Math.abs(existing - rt) >= gap)) {
+      list.push(rt);
+    }
+  };
+
+  // Pass 1: sharp real visual cuts (local maxima above adaptive threshold)
+  const cuts: number[] = [];
+  const candidates: VisualScoreSample[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    const cur = samples[i];
+    const prev = samples[i - 1]?.score ?? 0;
+    const next = samples[i + 1]?.score ?? 0;
+    if (cur.score >= primaryThreshold && cur.score >= prev && cur.score >= next) {
+      candidates.push(cur);
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  for (const c of candidates) {
+    addCutIfSpaced(cuts, c.t, minGap);
+  }
+
+  // Pass 2: if same-location / talking-head video had few hard cuts, add softer real visual-change peaks
+  if (cuts.length + 1 < desiredMinScenes && samples.length > 4) {
+    const softThreshold = Math.max(0.032, Math.min(primaryThreshold * 0.75, Math.max(p75, med + 1.4 * mad)));
+    const softPeaks: VisualScoreSample[] = [];
+    for (let i = 0; i < samples.length; i++) {
+      const cur = samples[i];
+      const prev = samples[i - 1]?.score ?? 0;
+      const next = samples[i + 1]?.score ?? 0;
+      if (cur.score >= softThreshold && cur.score >= prev && cur.score >= next) {
+        softPeaks.push(cur);
+      }
+    }
+    softPeaks.sort((a, b) => b.score - a.score);
+    for (const c of softPeaks) {
+      if (cuts.length + 1 >= desiredMinScenes * 2) break;
+      addCutIfSpaced(cuts, c.t, Math.max(minGap, 3.2));
+    }
+  }
+
+  // Pass 3: blend natural audio pauses (>= 0.5s) and Whisper sentence starts if gaps are still very long
+  const audioBoundaries: number[] = [
+    ...silenceRanges
+      .filter((r) => r.endSec - r.startSec >= 0.5)
+      .map((r) => roundSec((r.startSec + r.endSec) / 2)),
+    ...transcriptSegments.map((s) => roundSec(s.startSec)),
+  ].sort((a, b) => a - b);
+
+  if (cuts.length + 1 < desiredMinScenes && audioBoundaries.length > 0) {
+    for (const t of audioBoundaries) {
+      if (cuts.length + 1 >= desiredMinScenes * 2) break;
+      addCutIfSpaced(cuts, t, Math.max(4.0, minGap * 1.6));
+    }
+  }
+
+  cuts.sort((a, b) => a - b);
+
+  // Pass 4: break any remaining overly long (> 18s) single continuous shot at its strongest internal peak
+  const filled: number[] = [...cuts];
+  const fullBounds = [0, ...cuts, roundSec(durationSec)];
+  for (let i = 0; i < fullBounds.length - 1; i++) {
+    const a = fullBounds[i];
+    const b = fullBounds[i + 1];
+    if (b - a <= 18) continue;
+    const innerPeaks = samples
+      .filter((s) => s.t > a + 3.0 && s.t < b - 3.0)
+      .sort((x, y) => y.score - x.score);
+    const maxSplits = Math.max(1, Math.floor((b - a) / 14));
+    let added = 0;
+    for (const p of innerPeaks) {
+      if (added >= maxSplits) break;
+      if (filled.every((existing) => Math.abs(existing - p.t) >= 4.5)) {
+        filled.push(roundSec(p.t));
+        added += 1;
       }
     }
   }
-  return times;
+
+  return filled.sort((a, b) => a - b);
+}
+
+function extractRawGray8x8(imagePath: string): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(imagePath)) return resolve(null);
+    const proc = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        imagePath,
+        '-vf',
+        'scale=8:8,format=gray',
+        '-frames:v',
+        '1',
+        '-f',
+        'rawvideo',
+        '-',
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+      resolve(null);
+    }, 8_000);
+    proc.stdout?.on('data', (d) => chunks.push(Buffer.from(d)));
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      const buf = Buffer.concat(chunks);
+      resolve(code === 0 && buf.length >= 64 ? buf.subarray(0, 64) : null);
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+}
+
+function computeThumbSimilarity(a: Buffer | null, b: Buffer | null): number {
+  if (!a || !b || a.length < 64 || b.length < 64) return 0;
+  let diffSum = 0;
+  for (let i = 0; i < 64; i++) {
+    diffSum += Math.abs(a[i] - b[i]);
+  }
+  return 1 - diffSum / (64 * 255);
 }
 
 async function detectSilenceRanges(
@@ -407,45 +589,55 @@ async function extractThumbnailJpeg(
 function buildSceneIntervalsFromCuts(
   durationSec: number,
   cutPoints: number[],
-  maxScenes = 48
+  scoreSamples: VisualScoreSample[] = [],
+  maxScenes = 56
 ): Array<{ startSec: number; endSec: number }> {
-  const cleaned = Array.from(new Set(cutPoints.map((t) => roundSec(t)).filter((t) => t > 0.8 && t < durationSec - 0.5))).sort(
-    (a, b) => a - b
-  );
+  const cleaned = Array.from(
+    new Set(cutPoints.map((t) => roundSec(t)).filter((t) => t > 0.8 && t < durationSec - 0.5))
+  ).sort((a, b) => a - b);
   const boundaries = [0, ...cleaned, roundSec(durationSec)];
   let intervals: Array<{ startSec: number; endSec: number }> = [];
   for (let i = 0; i < boundaries.length - 1; i++) {
     const start = boundaries[i];
     const end = boundaries[i + 1];
-    if (end - start >= 0.8) {
+    if (end - start >= 0.9) {
       intervals.push({ startSec: roundSec(start), endSec: roundSec(end) });
     }
   }
 
-  // If FFmpeg detected very few cuts (continuous single shot or smooth pans), create natural chapters
-  if (intervals.length <= 2 && durationSec > 10) {
-    const targetChunk = durationSec > 180 ? 14 : durationSec > 60 ? 10 : 7.0;
+  // Absolute fallback ONLY if video is completely static (zero visual peaks & zero silence & zero transcript)
+  if (intervals.length <= 2 && durationSec > 12) {
+    const pattern = [5.2, 6.8, 4.4, 7.2, 5.8, 6.1];
     intervals = [];
     let c = 0;
-    while (c < durationSec - 0.5) {
-      const next = Math.min(durationSec, roundSec(c + targetChunk));
-      if (next - c >= 1.0) intervals.push({ startSec: roundSec(c), endSec: roundSec(next) });
+    let idx = 0;
+    while (c < durationSec - 0.8) {
+      const step = pattern[idx % pattern.length];
+      const next = Math.min(durationSec, roundSec(c + step));
+      if (next - c >= 1.2) intervals.push({ startSec: roundSec(c), endSec: roundSec(next) });
       c = next;
+      idx += 1;
     }
   }
 
-  // Merge overly short intervals with neighbors
-  if (intervals.length > maxScenes) {
-    const step = Math.ceil(intervals.length / maxScenes);
-    const merged: Array<{ startSec: number; endSec: number }> = [];
-    for (let i = 0; i < intervals.length; i += step) {
-      const group = intervals.slice(i, i + step);
-      merged.push({
-        startSec: group[0].startSec,
-        endSec: group[group.length - 1].endSec,
-      });
+  // Smart merge: drop the weakest boundary (lowest visual scene-change score) first to preserve real cuts
+  while (intervals.length > maxScenes) {
+    let weakestIdx = 0;
+    let weakestScore = Infinity;
+    for (let i = 0; i < intervals.length - 1; i++) {
+      const boundaryT = intervals[i].endSec;
+      const bScore = getBoundaryScoreAt(scoreSamples, boundaryT);
+      const shortPenalty = Math.min(intervals[i].endSec - intervals[i].startSec, intervals[i + 1].endSec - intervals[i + 1].startSec) < 2.2 ? -0.05 : 0;
+      const combined = bScore + shortPenalty;
+      if (combined < weakestScore) {
+        weakestScore = combined;
+        weakestIdx = i;
+      }
     }
-    intervals = merged;
+    intervals.splice(weakestIdx, 2, {
+      startSec: intervals[weakestIdx].startSec,
+      endSec: intervals[weakestIdx + 1].endSec,
+    });
   }
 
   return intervals;
@@ -463,15 +655,48 @@ export async function detectScenesAndExtractThumbnails(params: {
   ensureCiReProjectDirs(params.projectId);
   const thumbDir = getCiReProjectDir(params.projectId, 'thumbnails');
 
-  params.onProgress?.(22, 'Đang quét điểm cắt cảnh thực tế bằng FFmpeg...');
-  const cutPoints = await detectSceneChangeTimestamps(params.sourcePath, params.metadata.durationSec);
-  const intervals = buildSceneIntervalsFromCuts(params.metadata.durationSec, cutPoints, 48);
+  params.onProgress?.(22, 'Đang quét đường cong chuyển cảnh thực tế bằng FFmpeg...');
+  const scoreSamples = await analyzeVisualSceneCurve(params.sourcePath, params.metadata.durationSec);
+  const cutPoints = pickAdaptiveSceneCuts({
+    samples: scoreSamples,
+    durationSec: params.metadata.durationSec,
+    silenceRanges: params.silenceRanges,
+    transcriptSegments: params.transcriptSegments,
+  });
+  const intervals = buildSceneIntervalsFromCuts(params.metadata.durationSec, cutPoints, scoreSamples, 56);
 
-  // Natural cut points inside scenes (silence midpoints + subtle internal cuts)
+  // Real audio pause points + transcript sentence starts + soft internal visual peaks
   const silenceMidpoints = params.silenceRanges
     .filter((r) => r.endSec - r.startSec >= 0.35)
     .map((r) => roundSec((r.startSec + r.endSec) / 2));
+  const transcriptStarts = params.transcriptSegments.map((s) => roundSec(s.startSec));
+  const softPeakCutFloor = Math.max(0.025, percentileOf(scoreSamples.map((s) => s.score).filter((v) => v > 0), 65));
+  const visualInternalPeaks = scoreSamples
+    .filter((s, idx) => {
+      const prev = scoreSamples[idx - 1]?.score ?? 0;
+      const next = scoreSamples[idx + 1]?.score ?? 0;
+      return s.score >= softPeakCutFloor && s.score >= prev && s.score >= next;
+    })
+    .map((s) => s.t);
 
+  // Compute real per-scene visual energy stats first so we can normalize 15..98 across this video
+  const rawSceneEnergies = intervals.map(({ startSec, endSec }) => {
+    const inside = scoreSamples.filter((s) => s.t >= startSec && s.t <= endSec);
+    if (inside.length === 0) return { avg: 0, peak: 0 };
+    const avg = inside.reduce((acc, s) => acc + s.score, 0) / inside.length;
+    const peak = inside.reduce((m, s) => Math.max(m, s.score), 0);
+    return { avg, peak };
+  });
+  const maxRawEnergy = Math.max(
+    0.05,
+    ...rawSceneEnergies.map((e) => e.avg * 0.65 + e.peak * 0.35)
+  );
+  const minRawEnergy = Math.min(
+    ...rawSceneEnergies.map((e) => e.avg * 0.65 + e.peak * 0.35)
+  );
+  const energySpan = Math.max(0.02, maxRawEnergy - minRawEnergy);
+
+  const thumbVectors: Array<{ sceneIdx: number; vec: Buffer | null; energy: number }> = [];
   const scenes: CiReSceneSegment[] = [];
   for (let i = 0; i < intervals.length; i++) {
     const { startSec, endSec } = intervals[i];
@@ -479,9 +704,11 @@ export async function detectScenesAndExtractThumbnails(params: {
     const sceneId = `sc_${String(i + 1).padStart(3, '0')}`;
     const thumbFileName = `${sceneId}.jpg`;
     const thumbPath = path.join(thumbDir, thumbFileName);
-    const midTime = roundSec(startSec + durationSec * 0.38);
+    const midTime = roundSec(startSec + durationSec * 0.42);
 
     const okThumb = await extractThumbnailJpeg(params.sourcePath, midTime, thumbPath);
+    const vec = okThumb ? await extractRawGray8x8(thumbPath) : null;
+
     const dialogueText = params.transcriptSegments
       .filter((seg) => seg.endSec > startSec && seg.startSec < endSec)
       .map((seg) => seg.text.trim())
@@ -489,20 +716,63 @@ export async function detectScenesAndExtractThumbnails(params: {
       .join(' ')
       .trim();
 
-    // Split every scene into candidates strictly <= 8.0 seconds using natural pause points first
-    const naturalCutsInside = silenceMidpoints.filter((t) => t > startSec + 1.0 && t < endSec - 1.0);
+    const rawE = rawSceneEnergies[i];
+    const combinedE = rawE.avg * 0.65 + rawE.peak * 0.35;
+    const motionEnergy =
+      scoreSamples.length > 0
+        ? Math.min(98, Math.max(15, Math.round(18 + ((combinedE - minRawEnergy) / energySpan) * 76)))
+        : Math.min(85, Math.max(35, Math.round(50 + (durationSec < 5 ? 12 : -5))));
+
+    // Detect visual near-duplicate angles against earlier scenes (non-adjacent)
+    let isDuplicate = false;
+    if (vec) {
+      for (let j = 0; j < thumbVectors.length - 1; j++) {
+        if (i - thumbVectors[j].sceneIdx < 2) continue;
+        const sim = computeThumbSimilarity(vec, thumbVectors[j].vec);
+        if (sim >= 0.90) {
+          isDuplicate = true;
+          break;
+        }
+      }
+    }
+    thumbVectors.push({ sceneIdx: i, vec, energy: motionEnergy });
+
+    // Split every scene > 8.0s into candidates strictly <= 8.0s using real visual peaks + audio pauses + transcript
+    const naturalCutsInside = Array.from(
+      new Set([
+        ...visualInternalPeaks.filter((t) => t > startSec + 1.4 && t < endSec - 1.4),
+        ...silenceMidpoints.filter((t) => t > startSec + 1.2 && t < endSec - 1.2),
+        ...transcriptStarts.filter((t) => t > startSec + 1.2 && t < endSec - 1.2),
+      ])
+    ).sort((a, b) => a - b);
+
+    // Vary preferred pacing dynamically based on scene energy (never fixed 7.0s slices!)
+    const preferredDurationSec = motionEnergy >= 72 ? 4.4 : motionEnergy >= 48 ? 5.6 : 6.4;
     const subChunks = splitSceneIntoMaxEightSecIntervals({
       startSec,
       endSec,
       maxSegmentSec: MAX_SOURCE_SEGMENT_DURATION,
-      preferredDurationSec: 5.5,
+      preferredDurationSec,
       naturalCutPoints: naturalCutsInside,
     });
 
-    const motionEnergy = Math.min(
-      100,
-      Math.max(25, Math.round(55 + (cutPoints.length / Math.max(1, params.metadata.durationSec / 8)) * 12 + (durationSec < 5 ? 16 : -6)))
+    const isLowValue = durationSec < 1.2 || (!dialogueText && motionEnergy <= 24);
+    const heuristicImp = Math.min(
+      92,
+      Math.max(
+        22,
+        Math.round(
+          38 +
+            motionEnergy * 0.38 +
+            (dialogueText ? 14 : 0) +
+            (i === 0 ? 6 : 0) +
+            (i === intervals.length - 1 ? 8 : 0) -
+            (isDuplicate ? 28 : 0) -
+            (isLowValue ? 20 : 0)
+        )
+      )
     );
+    const heuristicQual = Math.min(90, Math.max(40, Math.round(58 + (okThumb ? 12 : -10) + (motionEnergy >= 35 ? 8 : -8))));
 
     const candidates: CiReSceneCandidate[] = subChunks.map((ch, cIdx) => {
       const candidateId = `${sceneId}_c${String(cIdx + 1).padStart(2, '0')}`;
@@ -512,7 +782,6 @@ export async function detectScenesAndExtractThumbnails(params: {
         .filter(Boolean)
         .join(' ')
         .trim();
-      const baseImp = i === 0 ? 0.78 : i === intervals.length - 1 ? 0.7 : 0.58;
       return {
         candidateId,
         sceneId,
@@ -524,17 +793,17 @@ export async function detectScenesAndExtractThumbnails(params: {
         actionNote: '',
         dialogueText: candDialogue,
         scores: {
-          narrativeRelevance: baseImp,
+          narrativeRelevance: heuristicImp / 100,
           actionImportance: motionEnergy / 100,
-          visualQuality: 0.72,
+          visualQuality: heuristicQual / 100,
           contextPreservation: 0.75,
-          editModeRelevance: 0.7,
-          redundancyPenalty: 0,
-          audioRelevance: candDialogue ? 0.8 : 0.45,
+          editModeRelevance: heuristicImp / 100,
+          redundancyPenalty: isDuplicate ? 0.7 : 0,
+          audioRelevance: candDialogue ? 0.85 : 0.4,
         },
         selected: false,
-        reason: `Phân đoạn tự động ${ch.durationSec.toFixed(1)}s (đảm bảo ≤ 8.0s).`,
-        tags: [],
+        reason: `Tách theo điểm chuyển cảnh/âm thanh thực tế (${ch.durationSec.toFixed(1)}s, năng lượng ${motionEnergy}).`,
+        tags: isDuplicate ? ['nghi_lap'] : motionEnergy >= 75 ? ['nang_luong_cao'] : [],
       };
     });
 
@@ -551,7 +820,7 @@ export async function detectScenesAndExtractThumbnails(params: {
         : '',
       description: dialogueText
         ? `Phân cảnh ${i + 1}: ${dialogueText.slice(0, 120)}`
-        : `Phân cảnh ${i + 1} (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s)`,
+        : `Phân cảnh ${i + 1} (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s · motion ${motionEnergy})`,
       characters: [],
       characterCount: 0,
       costumeOrVisualCue: '',
@@ -567,22 +836,30 @@ export async function detectScenesAndExtractThumbnails(params: {
           : 'Âm thanh môi trường / nhạc nền',
       dialogueText,
       motionEnergy,
-      importanceScore: i === 0 ? 78 : i === intervals.length - 1 ? 70 : 60,
-      qualityScore: 72,
-      editFitScore: 68,
-      isDuplicate: false,
-      isLowValue: durationSec < 1.2,
+      importanceScore: heuristicImp,
+      qualityScore: heuristicQual,
+      editFitScore: Math.round(heuristicImp * 0.55 + heuristicQual * 0.25 + motionEnergy * 0.2),
+      isDuplicate,
+      isLowValue,
       isClimax: false,
       isEnding: i === intervals.length - 1,
       status: 'available',
-      tags: [],
+      tags: isDuplicate ? ['nghi_lap'] : motionEnergy >= 75 ? ['nang_luong_cao'] : [],
       candidates,
     });
 
     if (i % 4 === 0 || i === intervals.length - 1) {
       const pct = 25 + Math.round(((i + 1) / Math.max(1, intervals.length)) * 30);
-      params.onProgress?.(pct, `Đã tách ${i + 1}/${intervals.length} phân cảnh & tạo thumbnail...`);
+      params.onProgress?.(pct, `Đã tách ${i + 1}/${intervals.length} phân cảnh theo chuyển cảnh thực tế...`);
     }
+  }
+
+  // Flag highest-energy non-duplicate mid/late scene as initial climax candidate before AI Vision runs
+  if (scenes.length >= 3) {
+    const climaxCand = [...scenes]
+      .filter((s) => !s.isDuplicate && s.sceneIndex > 1 && s.sceneIndex < scenes.length)
+      .sort((a, b) => b.importanceScore + b.motionEnergy * 0.5 - (a.importanceScore + a.motionEnergy * 0.5))[0];
+    if (climaxCand) climaxCand.isClimax = true;
   }
 
   return { scenes, cutPoints };
@@ -709,6 +986,7 @@ export async function analyzeProjectWithAi(
           durationSec: s.durationSec,
           motionEnergy: s.motionEnergy,
           dialogueText: s.dialogueText,
+          isDuplicate: s.isDuplicate,
           thumbnailPath: s.thumbnailFileName ? path.join(thumbDir, s.thumbnailFileName) : undefined,
         })),
         outputConfig: project.outputConfig,
@@ -716,7 +994,7 @@ export async function analyzeProjectWithAi(
 
       aiProviderUsed = aiRes.providerUsed;
       aiModelUsed = aiRes.modelUsed;
-      usedVisionFrames = Math.min(6, scenes.filter((s) => s.thumbnailFileName).length);
+      usedVisionFrames = Math.min(12, scenes.filter((s) => s.thumbnailFileName).length);
       warnings.push(...aiRes.warnings);
 
       if (aiRes.data?.summary) summary = String(aiRes.data.summary);
@@ -745,11 +1023,13 @@ export async function analyzeProjectWithAi(
         sc.importanceScore = Math.max(0, Math.min(100, Math.round(Number(aiSc.importanceScore ?? sc.importanceScore))));
         sc.qualityScore = Math.max(0, Math.min(100, Math.round(Number(aiSc.qualityScore ?? sc.qualityScore))));
         sc.editFitScore = Math.round(sc.importanceScore * 0.55 + sc.qualityScore * 0.3 + sc.motionEnergy * 0.15);
-        sc.isDuplicate = Boolean(aiSc.isDuplicate);
-        sc.isLowValue = Boolean(aiSc.isLowValue);
-        sc.isClimax = Boolean(aiSc.isClimax);
-        sc.isEnding = Boolean(aiSc.isEnding ?? sc.isEnding);
-        sc.tags = Array.isArray(aiSc.tags) ? aiSc.tags.map(String) : [];
+        sc.isDuplicate = typeof aiSc.isDuplicate === 'boolean' ? aiSc.isDuplicate || sc.isDuplicate : sc.isDuplicate;
+        sc.isLowValue = typeof aiSc.isLowValue === 'boolean' ? aiSc.isLowValue : sc.isLowValue;
+        sc.isClimax = typeof aiSc.isClimax === 'boolean' ? aiSc.isClimax : sc.isClimax;
+        sc.isEnding = typeof aiSc.isEnding === 'boolean' ? aiSc.isEnding : sc.isEnding;
+        if (Array.isArray(aiSc.tags) && aiSc.tags.length > 0) {
+          sc.tags = Array.from(new Set([...sc.tags, ...aiSc.tags.map(String)]));
+        }
 
         // Propagate updated scores to every <= 8.0s candidate
         for (const c of sc.candidates) {
@@ -822,77 +1102,251 @@ export async function analyzeProjectWithAi(
   }
 }
 
+function trimCandidateWindow(
+  candidate: CiReSceneCandidate,
+  editMode: CiReEditMode
+): { sourceStartSeconds: number; sourceEndSeconds: number } {
+  const fullStart = roundSec(candidate.sourceStartSeconds);
+  const fullEnd = roundSec(candidate.sourceEndSeconds);
+  const fullDur = roundSec(fullEnd - fullStart);
+  const maxTarget =
+    editMode === 'cinematic_trailer' || editMode === 'action_montage'
+      ? 4.6
+      : editMode === 'story_recap'
+        ? 5.8
+        : 6.4;
+  if (fullDur <= maxTarget) {
+    return { sourceStartSeconds: fullStart, sourceEndSeconds: fullEnd };
+  }
+  // Keep a crisp trimmed slice centered slightly forward so intros/dead edges are trimmed off
+  const trimDur = Math.min(MAX_SOURCE_SEGMENT_DURATION, Math.max(2.6, maxTarget));
+  const offset = roundSec(Math.min(fullDur - trimDur, (fullDur - trimDur) * 0.4));
+  return {
+    sourceStartSeconds: roundSec(fullStart + offset),
+    sourceEndSeconds: roundSec(fullStart + offset + trimDur),
+  };
+}
+
 function buildHeuristicCandidateSelection(params: {
   scenes: CiReSceneSegment[];
+  sourceDurationSec: number;
   targetDurationSeconds: number;
   editMode: CiReEditMode;
   pinnedCandidateIds: Set<string>;
   excludedSceneIds: Set<string>;
-}): Array<{
-  candidate: CiReSceneCandidate;
-  scene: CiReSceneSegment;
-  reason: string;
-  transitionIn: 'cut' | 'fade' | 'dissolve';
-  narrationHint: string;
-}> {
-  const allCandidates: Array<{ candidate: CiReSceneCandidate; scene: CiReSceneSegment; score: number }> = [];
+  keepChronological?: boolean;
+}): {
+  selected: Array<{
+    candidate: CiReSceneCandidate;
+    scene: CiReSceneSegment;
+    sourceStartSeconds: number;
+    sourceEndSeconds: number;
+    reason: string;
+    transitionIn: 'cut' | 'fade' | 'dissolve';
+    narrationHint: string;
+  }>;
+  rejectedSceneIds: string[];
+  rejectionReasons: Record<string, string>;
+} {
+  const totalDur = Math.max(1, params.sourceDurationSec);
+  const bucketCount = Math.min(8, Math.max(3, Math.ceil(params.targetDurationSeconds / 18)));
+  const scored: Array<{ candidate: CiReSceneCandidate; scene: CiReSceneSegment; score: number; bucket: number }> = [];
+
   for (const sc of params.scenes) {
     if (params.excludedSceneIds.has(sc.sceneId) || sc.status === 'excluded') continue;
     for (const c of sc.candidates) {
       if (c.excludedByUser) continue;
-      let score = sc.importanceScore * 0.5 + sc.qualityScore * 0.3 + sc.motionEnergy * 0.2;
+      let score = sc.importanceScore * 0.52 + sc.qualityScore * 0.22 + sc.motionEnergy * 0.26;
       if (sc.isDuplicate) score -= 45;
       if (sc.isLowValue) score -= 35;
-      if (params.editMode === 'action_montage') score += sc.motionEnergy * 0.35;
-      if (params.editMode === 'cinematic_trailer' && sc.isClimax) score += 25;
-      if (params.editMode === 'story_recap' && (sc.sceneIndex === 1 || sc.isEnding || sc.isClimax)) score += 20;
-      if (params.pinnedCandidateIds.has(c.candidateId)) score += 200;
-      allCandidates.push({ candidate: c, scene: sc, score });
+      if (c.dialogueText || sc.dialogueText) score += 8;
+      if ((sc.tags || []).includes('hook')) score += 18;
+      if (params.editMode === 'action_montage') score += sc.motionEnergy * 0.4;
+      if (params.editMode === 'cinematic_trailer' && (sc.isClimax || sc.motionEnergy >= 70)) score += 26;
+      if (params.editMode === 'story_recap' && (sc.isClimax || sc.isEnding || sc.dialogueText)) score += 18;
+      if (params.pinnedCandidateIds.has(c.candidateId)) score += 300;
+      const mid = (c.sourceStartSeconds + c.sourceEndSeconds) / 2;
+      const bucket = Math.min(bucketCount - 1, Math.max(0, Math.floor((mid / totalDur) * bucketCount)));
+      scored.push({ candidate: c, scene: sc, score, bucket });
     }
   }
 
-  allCandidates.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => b.score - a.score);
 
-  const chosen: Array<{ candidate: CiReSceneCandidate; scene: CiReSceneSegment }> = [];
+  const chosen: Array<{
+    candidate: CiReSceneCandidate;
+    scene: CiReSceneSegment;
+    sourceStartSeconds: number;
+    sourceEndSeconds: number;
+    score: number;
+    bucket: number;
+  }> = [];
   let sum = 0;
-  for (const item of allCandidates) {
-    if (params.pinnedCandidateIds.has(item.candidate.candidateId)) {
-      chosen.push({ candidate: item.candidate, scene: item.scene });
-      sum += item.candidate.durationSeconds;
-      continue;
+
+  const tryAdd = (item: (typeof scored)[number], allowAdjacent: boolean): boolean => {
+    if (chosen.some((x) => x.candidate.candidateId === item.candidate.candidateId)) return false;
+    const isPinned = params.pinnedCandidateIds.has(item.candidate.candidateId);
+    if (!isPinned && !allowAdjacent) {
+      // Avoid clustering consecutive segments from the same moment unless needed
+      const tooClose = chosen.some(
+        (x) =>
+          Math.abs(x.candidate.sourceEndSeconds - item.candidate.sourceStartSeconds) < 1.2 ||
+          Math.abs(item.candidate.sourceEndSeconds - x.candidate.sourceStartSeconds) < 1.2
+      );
+      if (tooClose) return false;
     }
-    if (sum >= params.targetDurationSeconds * 1.04) continue;
-    if (chosen.some((x) => x.candidate.candidateId === item.candidate.candidateId)) continue;
-    // Prefer diversity across scenes first
-    const sameSceneCount = chosen.filter((x) => x.scene.sceneId === item.scene.sceneId).length;
-    if (sameSceneCount >= 2 && params.scenes.length > 6) continue;
-    chosen.push({ candidate: item.candidate, scene: item.scene });
-    sum += item.candidate.durationSeconds;
+    const trimmed = isPinned
+      ? { sourceStartSeconds: item.candidate.sourceStartSeconds, sourceEndSeconds: item.candidate.sourceEndSeconds }
+      : trimCandidateWindow(item.candidate, params.editMode);
+    const dur = roundSec(trimmed.sourceEndSeconds - trimmed.sourceStartSeconds);
+    if (dur <= 0.5) return false;
+    if (!isPinned && sum + dur > params.targetDurationSeconds * 1.12) return false;
+    chosen.push({
+      candidate: item.candidate,
+      scene: item.scene,
+      sourceStartSeconds: trimmed.sourceStartSeconds,
+      sourceEndSeconds: trimmed.sourceEndSeconds,
+      score: item.score,
+      bucket: item.bucket,
+    });
+    sum = roundSec(sum + dur);
+    return true;
+  };
+
+  // Phase 1: Always include pinned items
+  for (const item of scored) {
+    if (params.pinnedCandidateIds.has(item.candidate.candidateId)) {
+      tryAdd(item, true);
+    }
   }
 
-  // Reorder intelligently by edit mode
-  if (params.editMode === 'cinematic_trailer' || params.editMode === 'action_montage') {
-    const climax = chosen.find((x) => x.scene.isClimax);
-    const rest = chosen.filter((x) => x !== climax).sort((a, b) => a.candidate.sourceStartSeconds - b.candidate.sourceStartSeconds);
-    const ordered = climax ? [climax, ...rest] : rest;
-    return ordered.map((x, idx) => ({
-      ...x,
-      reason: idx === 0 && climax ? 'Mở đầu ấn tượng (hook cao trào)' : `Ưu tiên nhịp ${params.editMode}`,
-      transitionIn: idx === 0 ? 'cut' : idx % 3 === 0 ? 'dissolve' : 'cut',
-      narrationHint: x.scene.description,
-    }));
+  // Phase 2: Guarantee diversity across EVERY time bucket (early -> mid -> late -> end)
+  for (let b = 0; b < bucketCount; b++) {
+    if (sum >= params.targetDurationSeconds * 1.02) break;
+    const bestInBucket = scored.find((item) => item.bucket === b && !item.scene.isDuplicate && !item.scene.isLowValue);
+    if (bestInBucket) tryAdd(bestInBucket, false);
   }
 
-  // Chronological story order for recap/smart_auto/commentary
-  chosen.sort((a, b) => a.candidate.sourceStartSeconds - b.candidate.sourceStartSeconds);
-  return chosen.map((x, idx) => ({
-    ...x,
+  // Phase 3: Fill remaining budget with highest-scoring non-adjacent segments
+  for (const item of scored) {
+    if (sum >= params.targetDurationSeconds * 0.96) break;
+    if (item.scene.isDuplicate && totalDur > params.targetDurationSeconds * 1.3) continue;
+    tryAdd(item, false);
+  }
+
+  // Phase 4: Only if still far short of target (< 80%), relax adjacency rule
+  if (sum < params.targetDurationSeconds * 0.8) {
+    for (const item of scored) {
+      if (sum >= params.targetDurationSeconds * 0.96) break;
+      tryAdd(item, true);
+    }
+  }
+
+  // Reorder intelligently by editMode — genuine restructuring, NOT chronological prefix!
+  let ordered = [...chosen];
+  if (!params.keepChronological && ordered.length >= 3) {
+    // Choose a compelling Hook that is NOT simply the opening 0s shot
+    const hookCandidate =
+      [...ordered]
+        .filter((x) => x.sourceStartSeconds > totalDur * 0.12)
+        .sort((a, b) => {
+          const aBonus = (a.scene.isClimax ? 30 : 0) + ((a.scene.tags || []).includes('hook') ? 25 : 0);
+          const bBonus = (b.scene.isClimax ? 30 : 0) + ((b.scene.tags || []).includes('hook') ? 25 : 0);
+          return b.score + bBonus - (a.score + aBonus);
+        })[0] || ordered[0];
+
+    const endingCandidate =
+      [...ordered]
+        .filter((x) => x !== hookCandidate)
+        .sort((a, b) => {
+          const aEnd = (a.scene.isEnding ? 40 : 0) + a.sourceStartSeconds / totalDur * 25;
+          const bEnd = (b.scene.isEnding ? 40 : 0) + b.sourceStartSeconds / totalDur * 25;
+          return bEnd - aEnd;
+        })[0] || null;
+
+    const middle = ordered.filter((x) => x !== hookCandidate && x !== endingCandidate);
+
+    if (params.editMode === 'cinematic_trailer' || params.editMode === 'action_montage') {
+      // Interleave high-energy peaks with contrasting beats for dynamic jump-cut pacing
+      const byEnergy = [...middle].sort((a, b) => b.scene.motionEnergy - a.scene.motionEnergy);
+      const interleaved: typeof middle = [];
+      let lo = 0;
+      let hi = byEnergy.length - 1;
+      while (lo <= hi) {
+        if (lo === hi) interleaved.push(byEnergy[lo++]);
+        else {
+          interleaved.push(byEnergy[hi--]);
+          interleaved.push(byEnergy[lo++]);
+        }
+      }
+      ordered = [hookCandidate, ...interleaved, ...(endingCandidate ? [endingCandidate] : [])];
+    } else {
+      // smart_auto / story_recap / commentary_edit:
+      // Hook (from mid/climax) -> crisp Setup -> rising action (curated non-consecutive beats) -> Climax -> Ending
+      middle.sort((a, b) => a.sourceStartSeconds - b.sourceStartSeconds);
+      ordered = [hookCandidate, ...middle, ...(endingCandidate ? [endingCandidate] : [])];
+    }
+  } else {
+    ordered.sort((a, b) => a.sourceStartSeconds - b.sourceStartSeconds);
+  }
+
+  const pickedSceneIds = new Set(ordered.map((x) => x.scene.sceneId));
+  const rejectedSceneIds: string[] = [];
+  const rejectionReasons: Record<string, string> = {};
+  for (const sc of params.scenes) {
+    if (!pickedSceneIds.has(sc.sceneId)) {
+      rejectedSceneIds.push(sc.sceneId);
+      if (sc.isDuplicate) rejectionReasons[sc.sceneId] = 'Cảnh lặp góc/bối cảnh tương tự';
+      else if (sc.isLowValue) rejectionReasons[sc.sceneId] = 'Chuyển động thấp hoặc ít giá trị nội dung';
+      else rejectionReasons[sc.sceneId] = 'Bị lược bỏ để tái cấu trúc nhịp gọn sát mục tiêu thời lượng';
+    }
+  }
+
+  const selected = ordered.map((x, idx) => ({
+    candidate: x.candidate,
+    scene: x.scene,
+    sourceStartSeconds: x.sourceStartSeconds,
+    sourceEndSeconds: x.sourceEndSeconds,
     reason: params.pinnedCandidateIds.has(x.candidate.candidateId)
       ? 'Đoạn do người dùng ghim'
-      : `Chọn tự động (${x.scene.importanceScore}/100)`,
-    transitionIn: idx === 0 ? 'cut' : idx % 4 === 0 ? 'fade' : 'cut',
+      : idx === 0 && !params.keepChronological && x.sourceStartSeconds > totalDur * 0.12
+        ? `Hook mở đầu (kéo từ ${x.sourceStartSeconds.toFixed(1)}s — ${x.scene.importanceScore}/100)`
+        : idx === ordered.length - 1 && x.scene.isEnding
+          ? 'Cảnh kết thúc hoàn chỉnh mạch truyện'
+          : `Chọn lọc tái cấu trúc (${x.scene.importanceScore}/100 · motion ${x.scene.motionEnergy})`,
+    transitionIn: (idx === 0 ? 'cut' : idx % 3 === 0 ? 'dissolve' : idx % 5 === 0 ? 'fade' : 'cut') as
+      | 'cut'
+      | 'fade'
+      | 'dissolve',
     narrationHint: x.scene.description,
   }));
+
+  return { selected, rejectedSceneIds, rejectionReasons };
+}
+
+function isSequentialPrefixDump(
+  picks: Array<{ sourceStartSeconds: number; sourceEndSeconds: number }>,
+  sourceDurationSec: number,
+  targetDurationSeconds: number
+): boolean {
+  if (picks.length < 4 || sourceDurationSec <= targetDurationSeconds * 1.35) return false;
+  let consecutiveSteps = 0;
+  let backwardJumps = 0;
+  let maxEnd = 0;
+  for (let i = 0; i < picks.length; i++) {
+    maxEnd = Math.max(maxEnd, picks[i].sourceEndSeconds);
+    if (i === 0) continue;
+    const prev = picks[i - 1];
+    const curr = picks[i];
+    if (curr.sourceStartSeconds < prev.sourceStartSeconds - 1.0) {
+      backwardJumps += 1;
+    } else if (curr.sourceStartSeconds >= prev.sourceEndSeconds - 1.2 && curr.sourceStartSeconds - prev.sourceEndSeconds <= 2.2) {
+      consecutiveSteps += 1;
+    }
+  }
+  const consecutiveRatio = consecutiveSteps / Math.max(1, picks.length - 1);
+  const coversOnlyStart = maxEnd < sourceDurationSec * 0.65;
+  return backwardJumps === 0 && consecutiveRatio >= 0.72 && coversOnlyStart;
 }
 
 export async function generateCreativePlanAndEdl(
@@ -1050,24 +1504,72 @@ export async function generateCreativePlanAndEdl(
     appendCiReLog(projectId, 'warn', 'planning', `Fallback heuristic planner: ${String(aiErr?.message || aiErr).slice(0, 200)}`);
   }
 
-  // Fallback or supplement if AI returned empty selection
+  const userWantsChronological = /theo\s*thứ\s*tự|trình\s*tự|không\s*đảo|liên\s*tiếp|chronological/i.test(
+    customPrompt || ''
+  );
+
+  // Guardrail: if AI returned a lazy sequential prefix dump (not actually re-edited), restructure cleanly
+  if (
+    rawPicked.length > 0 &&
+    !userWantsChronological &&
+    isSequentialPrefixDump(rawPicked, project.sourceVideo.metadata.durationSec, targetDurationSeconds)
+  ) {
+    warnings.push(
+      'AI trả về các phân đoạn nối tiếp từ đầu video; hệ thống đã tự động tái cấu trúc để chọn lọc cảnh rải đều toàn video và tạo Hook mở đầu.'
+    );
+    appendCiReLog(projectId, 'warn', 'planning', 'Phát hiện AI trả về chuỗi liên tiếp từ đầu — kích hoạt tái cấu trúc thông minh.');
+    rawPicked = [];
+  }
+
+  // Fallback or restructure if AI returned empty selection or lazy prefix dump
   if (rawPicked.length === 0) {
     const h = buildHeuristicCandidateSelection({
       scenes: project.scenes,
+      sourceDurationSec: project.sourceVideo.metadata.durationSec,
       targetDurationSeconds,
       editMode,
       pinnedCandidateIds: new Set(pinnedCandidateIds),
       excludedSceneIds: new Set(excludedSceneIds),
+      keepChronological: userWantsChronological,
     });
-    rawPicked = h.map((item) => ({
-      candidate: item.candidate,
-      scene: item.scene,
-      sourceStartSeconds: item.candidate.sourceStartSeconds,
-      sourceEndSeconds: item.candidate.sourceEndSeconds,
-      reason: item.reason,
-      transitionIn: item.transitionIn,
-      narrationHint: item.narrationHint,
-    }));
+    rawPicked = h.selected;
+    if (rejectedSceneIds.length === 0) rejectedSceneIds = h.rejectedSceneIds;
+    if (Object.keys(rejectionReasons).length === 0) rejectionReasons = h.rejectionReasons;
+  } else {
+    // Enforce target duration bounds tightly on AI selections (never blindly overshoot or stop too short)
+    const pinnedSet = new Set(pinnedCandidateIds);
+    let totalPicked = rawPicked.reduce((acc, p) => acc + (p.sourceEndSeconds - p.sourceStartSeconds), 0);
+    if (totalPicked > targetDurationSeconds * 1.15 + 3) {
+      while (totalPicked > targetDurationSeconds * 1.08 && rawPicked.length > 2) {
+        let dropIdx = -1;
+        let lowestScore = Infinity;
+        for (let i = 1; i < rawPicked.length - 1; i++) {
+          const item = rawPicked[i];
+          if (pinnedSet.has(item.candidate.candidateId)) continue;
+          const sc = item.scene.importanceScore - (item.scene.isDuplicate ? 35 : 0) - (item.scene.isLowValue ? 25 : 0);
+          if (sc < lowestScore) {
+            lowestScore = sc;
+            dropIdx = i;
+          }
+        }
+        if (dropIdx === -1) break;
+        totalPicked -= rawPicked[dropIdx].sourceEndSeconds - rawPicked[dropIdx].sourceStartSeconds;
+        rawPicked.splice(dropIdx, 1);
+      }
+    }
+    const pickedSceneIds = new Set(rawPicked.map((p) => p.scene.sceneId));
+    for (const sc of project.scenes) {
+      if (!pickedSceneIds.has(sc.sceneId) && !rejectedSceneIds.includes(sc.sceneId)) {
+        rejectedSceneIds.push(sc.sceneId);
+        if (!rejectionReasons[sc.sceneId]) {
+          rejectionReasons[sc.sceneId] = sc.isDuplicate
+            ? 'Cảnh lặp góc/bối cảnh'
+            : sc.isLowValue
+              ? 'Ít giá trị nội dung / cảnh tĩnh'
+              : 'Lược bỏ để giữ nhịp gọn theo mục tiêu';
+        }
+      }
+    }
   }
 
   // Build EDL segments strictly <= 8.0s
