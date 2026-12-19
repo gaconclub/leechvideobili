@@ -199,7 +199,7 @@ export async function getCiReProjectApi(projectId: string): Promise<CiReProject>
 
 export async function updateCiReProjectApi(
   projectId: string,
-  patch: Partial<Pick<CiReProject, 'name' | 'outputConfig' | 'editingPolicy' | 'audioMixConfig' | 'subtitleStyle'>>
+  patch: Partial<Pick<CiReProject, 'name' | 'outputConfig' | 'editingPolicy' | 'audioMixConfig' | 'subtitleStyle' | 'postProcess'>>
 ): Promise<CiReProject> {
   const r = await reqJson<{ project: CiReProject }>(`${BASE}/projects/${projectId}`, {
     method: 'PATCH',

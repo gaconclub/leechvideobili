@@ -7,12 +7,13 @@ import {
   synthesizeOfflineVoicePreview,
 } from '../derivative';
 import { getGeminiPoolSummary } from '../geminiPool';
-import type {
-  CiReNarrationSegment,
-  CiReProject,
-  CiReSubtitleCue,
-  CiReSubtitleStyle,
-  CiReSystemCapabilities,
+import {
+  CI_RE_GEMINI_VOICES,
+  type CiReNarrationSegment,
+  type CiReProject,
+  type CiReSubtitleCue,
+  type CiReSubtitleStyle,
+  type CiReSystemCapabilities,
 } from '../../src/types/ciRe';
 import { roundSec } from './edlValidator';
 import { generateNarrationScriptWithAi, translateSubtitlesWithAi } from './aiAdapter';
@@ -57,10 +58,19 @@ export async function getCiReTtsReadiness(): Promise<CiReSystemCapabilities['tts
   };
 }
 
+const GEMINI_VOICE_ID_SET = new Set(CI_RE_GEMINI_VOICES.map((v) => v.id));
+
 function resolveGeminiVoiceForGender(gender: string, explicitVoice?: string): string {
-  if (explicitVoice && explicitVoice.trim()) return explicitVoice.trim();
-  if (gender === 'female') return 'Aoede';
+  const cleaned = String(explicitVoice || '').trim();
+  if (cleaned && GEMINI_VOICE_ID_SET.has(cleaned)) return cleaned;
+  if (gender === 'female') return 'Kore';
   return 'Charon';
+}
+
+function resolveVieNeuVoiceId(explicitVoice?: string): string | undefined {
+  const cleaned = String(explicitVoice || '').trim();
+  if (!cleaned || GEMINI_VOICE_ID_SET.has(cleaned)) return undefined;
+  return cleaned;
 }
 
 export async function generateProjectNarrationScript(projectId: string): Promise<CiReProject> {
@@ -100,7 +110,12 @@ export async function generateProjectNarrationScript(projectId: string): Promise
     sceneId: seg.sceneId,
     text: textMap.get(seg.segmentId) || seg.narrationHint || sceneMap.get(seg.sceneId)?.description || '',
     language: lang,
-    voiceId: resolveGeminiVoiceForGender(project.outputConfig.voiceGender, project.outputConfig.voiceId),
+    voiceId:
+      project.outputConfig.ttsProvider === 'vieneu'
+        ? resolveVieNeuVoiceId(project.outputConfig.voiceId) || ''
+        : project.outputConfig.voiceId && !GEMINI_VOICE_ID_SET.has(project.outputConfig.voiceId)
+          ? project.outputConfig.voiceId.trim()
+          : resolveGeminiVoiceForGender(project.outputConfig.voiceGender, project.outputConfig.voiceId),
     voiceProvider: project.outputConfig.ttsProvider || 'auto',
     startSec: seg.timelineStartSeconds,
     endSec: seg.timelineEndSeconds,
@@ -167,19 +182,19 @@ export async function synthesizeProjectNarrationTts(projectId: string): Promise<
         try {
           buf = await synthesizeGeminiVoicePreview({
             text: cleanText,
-            voice: resolveGeminiVoiceForGender(project.outputConfig.voiceGender, seg.voiceId || project.outputConfig.voiceId),
+            voice: resolveGeminiVoiceForGender(project.outputConfig.voiceGender, project.outputConfig.voiceId || seg.voiceId),
             voiceStyle: `Natural ${project.outputConfig.voiceStyle} narration in ${seg.language}`,
           });
         } catch (gemErr) {
           if (preferredProvider === 'auto' && ttsReady.vieneu.configured) {
             usedProv = 'vieneu';
-            buf = await synthesizeOfflineVoicePreview(cleanText, seg.voiceId || undefined);
+            buf = await synthesizeOfflineVoicePreview(cleanText, resolveVieNeuVoiceId(project.outputConfig.voiceId || seg.voiceId));
           } else {
             throw gemErr;
           }
         }
       } else {
-        buf = await synthesizeOfflineVoicePreview(cleanText, seg.voiceId || undefined);
+        buf = await synthesizeOfflineVoicePreview(cleanText, resolveVieNeuVoiceId(project.outputConfig.voiceId || seg.voiceId));
       }
 
       const fileName = `${seg.segmentId}_tts.wav`;

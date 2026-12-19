@@ -121,6 +121,37 @@ export interface CiReSubtitleStyle {
   marginV: number;
 }
 
+export type CiReWatermarkMode =
+  | 'none'
+  | 'auto'
+  | 'top-right'
+  | 'top-left'
+  | 'bottom-right'
+  | 'bottom-left';
+
+export type CiReMirrorMode = 'none' | 'horizontal' | 'vertical';
+
+export type CiReLogoPosition =
+  | 'top-right'
+  | 'top-left'
+  | 'bottom-right'
+  | 'bottom-left'
+  | 'center';
+
+export interface CiRePostProcessConfig {
+  watermarkMode: CiReWatermarkMode;
+  mirror: CiReMirrorMode;
+  zoomPercent: number; // 50..150 (100 = normal)
+  speed: number; // 0.5..2.0 (1.0 = normal)
+  customLogoEnabled: boolean;
+  customLogoDataUrl?: string;
+  customLogoFileName?: string;
+  customLogoPosition: CiReLogoPosition;
+  customLogoScalePercent: number; // 5..40
+  customLogoOpacity: number; // 0.2..1.0
+  customLogoMargin: number; // px from edge
+}
+
 export interface CiReMediaMetadata {
   fileName: string;
   filePath: string;
@@ -444,6 +475,7 @@ export interface CiReProject {
   editingPolicy: CiReEditingPolicy;
   audioMixConfig: CiReAudioMixConfig;
   subtitleStyle: CiReSubtitleStyle;
+  postProcess?: CiRePostProcessConfig;
   analysisResult: CiReAnalysisResult | null;
   scenes: CiReSceneSegment[];
   creativePlan: CiReCreativePlan | null;
@@ -505,6 +537,23 @@ export const CI_RE_LANGUAGES = [
   { value: 'None', label: 'Không lồng tiếng' },
   { value: 'Other', label: 'Ngôn ngữ khác' },
 ] as const;
+
+export const CI_RE_GEMINI_VOICES: Array<{
+  id: string;
+  gender: 'male' | 'female';
+  label: string;
+}> = [
+  { id: 'Kore', gender: 'female', label: 'Kore · Nữ truyền cảm, rõ nét (Đề xuất)' },
+  { id: 'Aoede', gender: 'female', label: 'Aoede · Nữ nhẹ nhàng, kể chuyện' },
+  { id: 'Leda', gender: 'female', label: 'Leda · Nữ trẻ trung, tự nhiên' },
+  { id: 'Zephyr', gender: 'female', label: 'Zephyr · Nữ sáng, năng động' },
+  { id: 'Sulafat', gender: 'female', label: 'Sulafat · Nữ ấm áp, giàu cảm xúc' },
+  { id: 'Puck', gender: 'male', label: 'Puck · Nam hoạt bát, review cuốn' },
+  { id: 'Fenrir', gender: 'male', label: 'Fenrir · Nam trầm, kịch tính' },
+  { id: 'Charon', gender: 'male', label: 'Charon · Nam sâu lắng, thuyết minh' },
+  { id: 'Orus', gender: 'male', label: 'Orus · Nam chững chạc, dứt khoát' },
+  { id: 'Gacrux', gender: 'male', label: 'Gacrux · Nam trưởng thành, điềm tĩnh' },
+];
 
 export const CI_RE_VOICE_STYLES: Array<{ value: CiReVoiceStyle; label: string; desc: string }> = [
   { value: 'cinematic', label: 'Điện ảnh', desc: 'Nhịp vừa, trầm ấm, nhấn nhá cao trào' },
@@ -582,6 +631,20 @@ export const CI_RE_DEFAULT_SUBTITLE_STYLE: CiReSubtitleStyle = {
   shadowDepth: 1,
   position: 'bottom',
   marginV: 120,
+};
+
+export const CI_RE_DEFAULT_POST_PROCESS: CiRePostProcessConfig = {
+  watermarkMode: 'none',
+  mirror: 'none',
+  zoomPercent: 100,
+  speed: 1.0,
+  customLogoEnabled: false,
+  customLogoDataUrl: '',
+  customLogoFileName: '',
+  customLogoPosition: 'bottom-right',
+  customLogoScalePercent: 15,
+  customLogoOpacity: 0.85,
+  customLogoMargin: 24,
 };
 
 export function resolveCiReTargetDurationSeconds(cfg: CiReOutputConfig): number {

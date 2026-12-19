@@ -1,16 +1,28 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
   Film,
+  Image as ImageIcon,
   Loader2,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
+  Sliders,
   XCircle,
 } from 'lucide-react';
-import type { CiReProject, CiReRenderJob } from '../../../types/ciRe';
+import {
+  CI_RE_DEFAULT_POST_PROCESS,
+  type CiReLogoPosition,
+  type CiReMirrorMode,
+  type CiRePostProcessConfig,
+  type CiReProject,
+  type CiReRenderJob,
+  type CiReWatermarkMode,
+} from '../../../types/ciRe';
+import type { CustomLogoConfig } from '../../../types/bilibili';
 
 interface CiReRenderExportTabProps {
   project: CiReProject;
@@ -19,6 +31,8 @@ interface CiReRenderExportTabProps {
   onStartRender: () => void;
   onCancelJob: (jobId: string) => void;
   onRunQc: () => void;
+  onUpdatePostProcess?: (patch: Partial<CiRePostProcessConfig>) => void;
+  defaultCustomLogo?: CustomLogoConfig;
   busyAction: string;
 }
 
@@ -29,18 +43,276 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
   onStartRender,
   onCancelJob,
   onRunQc,
+  onUpdatePostProcess,
+  defaultCustomLogo,
   busyAction,
 }) => {
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const pp: CiRePostProcessConfig = {
+    ...CI_RE_DEFAULT_POST_PROCESS,
+    ...(project.postProcess || {}),
+  };
+  const activePpCount = [
+    pp.watermarkMode !== 'none',
+    pp.mirror !== 'none',
+    Math.abs((pp.zoomPercent || 100) - 100) >= 1,
+    Math.abs((pp.speed || 1) - 1) >= 0.02,
+    Boolean(pp.customLogoEnabled && pp.customLogoDataUrl),
+  ].filter(Boolean).length;
+
   const isRendering = Boolean(
     activeJob && (activeJob.status === 'queued' || activeJob.status === 'running')
   );
   const qc = project.qcReport;
   const out = project.outputFile;
 
+  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onUpdatePostProcess) return;
+    if (file.size > 2.5 * 1024 * 1024) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (dataUrl) {
+        onUpdatePostProcess({
+          customLogoEnabled: true,
+          customLogoDataUrl: dataUrl,
+          customLogoFileName: file.name,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
   return (
     <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-      {/* Left: Render Controls & Job History */}
+      {/* Left: Post-process + Render Controls & Job History */}
       <div className="space-y-3">
+        {onUpdatePostProcess && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sliders className="w-4 h-4 text-orange-500" />
+                <div>
+                  <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    Xử lý hậu kỳ cuối cùng (Logo · Khung hình · Tốc độ)
+                  </h4>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Áp dụng ở bước render cuối cùng trong CI-RE để tránh xử lý 2 lần khi tải.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {activePpCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-orange-500/15 border border-orange-500/35 text-orange-600 dark:text-orange-300 text-[10px] font-bold">
+                    {activePpCount} tùy chọn đang bật
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onUpdatePostProcess({ ...CI_RE_DEFAULT_POST_PROCESS })}
+                  className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:border-orange-400 inline-flex items-center gap-1"
+                  title="Đặt lại hậu kỳ về mặc định"
+                >
+                  <RotateCcw className="w-3 h-3" /> Mặc định
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500">Xóa logo gốc (Delogo)</span>
+                <select
+                  value={pp.watermarkMode}
+                  onChange={(e) => onUpdatePostProcess({ watermarkMode: e.target.value as CiReWatermarkMode })}
+                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                >
+                  <option value="none">Không xóa (Giữ gốc)</option>
+                  <option value="auto">Tự động dò góc logo</option>
+                  <option value="top-right">Góc trên phải</option>
+                  <option value="top-left">Góc trên trái</option>
+                  <option value="bottom-right">Góc dưới phải</option>
+                  <option value="bottom-left">Góc dưới trái</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500">Lật gương khung hình</span>
+                <select
+                  value={pp.mirror}
+                  onChange={(e) => onUpdatePostProcess({ mirror: e.target.value as CiReMirrorMode })}
+                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                >
+                  <option value="none">Không lật</option>
+                  <option value="horizontal">Lật ngang (Horizontal)</option>
+                  <option value="vertical">Lật dọc (Vertical)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-slate-500">Zoom khung hình</span>
+                  <span className="font-mono font-semibold text-orange-500">{pp.zoomPercent}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={50}
+                  max={150}
+                  step={1}
+                  value={pp.zoomPercent}
+                  onChange={(e) => onUpdatePostProcess({ zoomPercent: Number(e.target.value) })}
+                  className="w-full accent-orange-500"
+                />
+              </label>
+
+              <label className="space-y-1">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-slate-500">Tốc độ video &amp; âm thanh</span>
+                  <span className="font-mono font-semibold text-orange-500">{pp.speed.toFixed(2)}x</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={2.0}
+                  step={0.05}
+                  value={pp.speed}
+                  onChange={(e) => onUpdatePostProcess({ speed: Number(e.target.value) })}
+                  className="w-full accent-orange-500"
+                />
+              </label>
+            </div>
+
+            {/* Custom Logo Overlay */}
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={pp.customLogoEnabled}
+                    onChange={(e) => onUpdatePostProcess({ customLogoEnabled: e.target.checked })}
+                    className="accent-orange-500"
+                  />
+                  <ImageIcon className="w-3.5 h-3.5 text-orange-500" />
+                  <span>Chèn logo riêng (Watermark)</span>
+                </label>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={logoInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    className="hidden"
+                    onChange={handleLogoUpload}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => logoInputRef.current?.click()}
+                    className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] hover:border-orange-400"
+                  >
+                    Tải ảnh logo
+                  </button>
+                  {defaultCustomLogo?.dataUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdatePostProcess({
+                          customLogoEnabled: true,
+                          customLogoDataUrl: defaultCustomLogo.dataUrl,
+                          customLogoFileName: defaultCustomLogo.fileName || 'logo-he-thong.png',
+                          customLogoPosition: defaultCustomLogo.position,
+                          customLogoScalePercent: defaultCustomLogo.scalePercent,
+                          customLogoOpacity: defaultCustomLogo.opacity,
+                          customLogoMargin: defaultCustomLogo.margin,
+                        })
+                      }
+                      className="px-2 py-1 rounded bg-orange-500/15 border border-orange-500/40 text-orange-600 dark:text-orange-300 text-[11px] font-medium"
+                    >
+                      Dùng logo chung
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {pp.customLogoEnabled && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-slate-500">Vị trí</span>
+                    <select
+                      value={pp.customLogoPosition}
+                      onChange={(e) => onUpdatePostProcess({ customLogoPosition: e.target.value as CiReLogoPosition })}
+                      className="w-full rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-1.5 py-1 text-[11px]"
+                    >
+                      <option value="bottom-right">Dưới phải</option>
+                      <option value="bottom-left">Dưới trái</option>
+                      <option value="top-right">Trên phải</option>
+                      <option value="top-left">Trên trái</option>
+                      <option value="center">Giữa</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-slate-500">Cỡ ({pp.customLogoScalePercent}%)</span>
+                    <input
+                      type="range"
+                      min={5}
+                      max={40}
+                      step={1}
+                      value={pp.customLogoScalePercent}
+                      onChange={(e) => onUpdatePostProcess({ customLogoScalePercent: Number(e.target.value) })}
+                      className="w-full accent-orange-500"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-slate-500">Độ rõ ({Math.round(pp.customLogoOpacity * 100)}%)</span>
+                    <input
+                      type="range"
+                      min={0.2}
+                      max={1.0}
+                      step={0.05}
+                      value={pp.customLogoOpacity}
+                      onChange={(e) => onUpdatePostProcess({ customLogoOpacity: Number(e.target.value) })}
+                      className="w-full accent-orange-500"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-slate-500">Lề ({pp.customLogoMargin}px)</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={80}
+                      step={2}
+                      value={pp.customLogoMargin}
+                      onChange={(e) => onUpdatePostProcess({ customLogoMargin: Number(e.target.value) })}
+                      className="w-full accent-orange-500"
+                    />
+                  </label>
+                  {pp.customLogoDataUrl && (
+                    <div className="col-span-2 sm:col-span-4 flex items-center justify-between gap-2 rounded bg-slate-50 dark:bg-slate-950/60 px-2 py-1 border border-slate-200 dark:border-slate-800">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <img
+                          src={pp.customLogoDataUrl}
+                          alt="Logo preview"
+                          className="h-6 max-w-[80px] object-contain rounded bg-slate-200/60 dark:bg-slate-800 px-1"
+                        />
+                        <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                          {pp.customLogoFileName || 'logo.png'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onUpdatePostProcess({ customLogoEnabled: false, customLogoDataUrl: '', customLogoFileName: '' })}
+                        className="text-[10px] text-rose-500 hover:underline shrink-0"
+                      >
+                        Gỡ logo
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>

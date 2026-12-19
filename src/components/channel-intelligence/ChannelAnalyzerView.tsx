@@ -615,7 +615,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
             result.errorCount > 0 ? ` · ${result.errorCount} link lỗi` : ''
           }${
             batchCiReAutoEdit || urls.some((u) => ciReMarkedUrls.includes(u))
-              ? ' · Đã bật CI-RE Auto Edit cho video đánh dấu'
+              ? ' · Video đánh dấu Kéo+AI sẽ tải gốc sạch (bỏ qua Sub·Dịch·Lồng tiếng, logo & biến đổi khung hình) để xử lý cuối trong CI-RE'
               : ''
           } — sau khi tải xong sẽ tự động phân tích nội dung vào CI-07.`
         );
@@ -1421,7 +1421,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                       ? 'bg-orange-500/20 border-orange-500/60 text-orange-600 dark:text-orange-300'
                                       : 'bg-white/75 dark:bg-[#0c1021]/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-orange-500/40 hover:text-orange-600 dark:hover:text-orange-300'
                                   }`}
-                                  title="Tùy chọn: tự động đưa video đã chọn vào CI-RE Auto Edit sau khi tải & phân tích CI-07 xong"
+                                  title="Bật Kéo + AI: video được chọn sẽ tải gốc sạch (bỏ qua Sub·Dịch·Lồng tiếng, Xóa/Chèn logo & Biến đổi khung hình) và chỉ xử lý ở tiến trình cuối trong CI-RE"
                                 >
                                   <Scissors className="w-3.5 h-3.5" />
                                   <span>AI</span>
@@ -2492,7 +2492,7 @@ export const ChannelAnalyzerView: React.FC<ChannelAnalyzerViewProps> = ({
                                             ? 'bg-orange-500/20 border-orange-500/60 text-orange-600 dark:text-orange-300'
                                             : 'bg-white/75 dark:bg-[#0c1021]/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-orange-500/40 hover:text-orange-600 dark:hover:text-orange-300'
                                         }`}
-                                        title="Tùy chọn: tự động đưa video tải từ thư mục vào CI-RE Auto Edit"
+                                        title="Bật Kéo + AI: video tải từ thư mục sẽ tải gốc sạch (bỏ qua Sub·Dịch·Lồng tiếng, logo & biến đổi khung hình) để xử lý cuối trong CI-RE"
                                       >
                                         <Scissors className="w-3.5 h-3.5" />
                                         <span>AI</span>

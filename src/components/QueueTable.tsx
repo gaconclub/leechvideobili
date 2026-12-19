@@ -935,8 +935,8 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                             onClick={() => onToggleCiReAutoEdit(item.id)}
                             title={
                               item.ciReAutoEdit
-                                ? 'Đang bật: Tự động nạp vào CI-RE · AI Auto Re-Editor sau khi tải xong (bấm để tắt)'
-                                : 'Bật tùy chọn: Xử lý video này bằng CI-RE · AI Auto Re-Editor sau khi tải xong'
+                                ? 'Đang bật Kéo + AI: chỉ tải video gốc (bỏ qua Sub·Dịch·Lồng tiếng, Xóa/Chèn logo & Biến đổi khung hình) để xử lý ở bước cuối trong CI-RE'
+                                : 'Bật Kéo + AI: chỉ tải video gốc sạch và nạp vào CI-RE · AI Auto Re-Editor (bỏ qua xử lý lúc tải)'
                             }
                             className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-bold transition whitespace-nowrap cursor-pointer ${
                               item.ciReAutoEdit

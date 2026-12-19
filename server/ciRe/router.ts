@@ -13,6 +13,7 @@ import {
 import { getCiContentItemByIdAnyOwner, listCiContentItems, listCiReferenceChannels } from '../channelIntelligence/store';
 import { analyzeChannelByUrl } from '../channelIntelligence/researchService';
 import {
+  CI_RE_DEFAULT_POST_PROCESS,
   CI_RE_MAX_SOURCE_SEGMENT_DURATION,
   CI_RE_RESOLUTION_MAP,
   type CiReAspectRatio,
@@ -403,6 +404,22 @@ export function createCiReRouter(deps?: CiReRouterDeps): express.Router {
       }
       if (body.subtitleStyle && typeof body.subtitleStyle === 'object') {
         p.subtitleStyle = { ...p.subtitleStyle, ...body.subtitleStyle };
+      }
+      if (body.postProcess && typeof body.postProcess === 'object') {
+        const merged = {
+          ...CI_RE_DEFAULT_POST_PROCESS,
+          ...(p.postProcess || {}),
+          ...body.postProcess,
+        };
+        merged.zoomPercent = Math.max(50, Math.min(150, Math.round(Number(merged.zoomPercent) || 100)));
+        merged.speed = Math.max(0.5, Math.min(2.0, Number(Number(merged.speed || 1).toFixed(2))));
+        merged.customLogoScalePercent = Math.max(5, Math.min(40, Math.round(Number(merged.customLogoScalePercent) || 15)));
+        merged.customLogoOpacity = Math.max(0.2, Math.min(1.0, Number(Number(merged.customLogoOpacity ?? 0.85).toFixed(2))));
+        merged.customLogoMargin = Math.max(0, Math.min(120, Math.round(Number(merged.customLogoMargin) || 24)));
+        if (typeof merged.customLogoDataUrl === 'string' && merged.customLogoDataUrl.length > 4_000_000) {
+          throw new Error('Ảnh logo vượt quá dung lượng cho phép (~3MB).');
+        }
+        p.postProcess = merged;
       }
     });
     if (!project) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Không tìm thấy dự án CI-RE.');
