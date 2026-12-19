@@ -22,6 +22,7 @@ import {
   Volume2,
   Wand2,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   CI_RE_EDIT_MODES,
@@ -927,7 +928,6 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
       await flushPendingPatch(activeProject.id);
       const job = await startCiReRenderApi(activeProject.id);
       setJobs((prev) => [job, ...prev]);
-      setTab('render');
       await refreshProject(activeProject.id);
       flash('ok', 'Đã đưa tác vụ render vào hàng đợi FFmpeg.');
     } catch (err: any) {
@@ -1438,9 +1438,76 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                   Render
                 </button>
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {activeProject.progressMessage}
-              </p>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/70 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                      Xuất video hoàn chỉnh (FFmpeg)
+                    </h4>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                      {activeProject.outputConfig.aspectRatio} · {activeProject.outputConfig.resolution} · {activeProject.outputConfig.fps}fps · H.264/AAC MP4
+                    </p>
+                  </div>
+                  {activeJob && (activeJob.status === 'running' || activeJob.status === 'queued') ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await cancelCiReRenderJobApi(activeJob.jobId);
+                        await refreshProject(activeProject.id);
+                        flash('warn', 'Đã hủy render.');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0"
+                    >
+                      <XCircle className="w-3.5 h-3.5" /> Hủy render
+                    </button>
+                  ) : activeJob?.status === 'completed' ? (
+                    <button
+                      type="button"
+                      onClick={() => setTab('render')}
+                      className="px-2.5 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold shrink-0"
+                    >
+                      Mở Render & QC
+                    </button>
+                  ) : null}
+                </div>
+
+                {activeJob ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-slate-700 dark:text-slate-200 truncate">
+                        {activeJob.stageLabel}
+                      </span>
+                      <span className="font-mono font-semibold text-orange-600 dark:text-orange-400 tabular-nums shrink-0">
+                        {activeJob.progressPct}%
+                      </span>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          activeJob.status === 'failed'
+                            ? 'bg-rose-500'
+                            : activeJob.status === 'completed'
+                              ? 'bg-emerald-500'
+                              : 'bg-orange-500'
+                        }`}
+                        style={{ width: `${Math.min(100, Math.max(0, activeJob.progressPct))}%` }}
+                      />
+                    </div>
+                    {activeJob.etaSec !== null && activeJob.status === 'running' && (
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                        Ước tính còn lại: ~{activeJob.etaSec}s · Đoạn {activeJob.currentSegmentIndex || 0}/{activeJob.totalSegments || 0}
+                      </div>
+                    )}
+                    {activeJob.errorMessage && (
+                      <p className="text-[11px] text-rose-500 break-words">{activeJob.errorMessage}</p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {activeProject.progressMessage}
+                  </p>
+                )}
+              </div>
             </div>
 
             {/* Zone 2: Output Configuration (7 cols) */}

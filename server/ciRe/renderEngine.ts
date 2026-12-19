@@ -709,8 +709,12 @@ async function executeRenderJob(jobId: string): Promise<void> {
             const delayMs = Math.max(0, Math.round(nar.startSec * 1000));
             const lbl = `[nar${inputIdx}]`;
             const nVol = Math.max(0.1, Math.min(1.5, Number(project.audioMixConfig.narrationVolume ?? 1.0)));
+            const fadeOutFilter =
+              nar.actualAudioDurationSec && nar.actualAudioDurationSec > 0.35
+                ? `,afade=t=out:st=${Math.max(0.1, nar.actualAudioDurationSec - 0.08).toFixed(2)}:d=0.07`
+                : '';
             filterParts.push(
-              `[${inputIdx}:a]volume=${nVol.toFixed(2)},adelay=${delayMs}|${delayMs},aformat=sample_rates=48000:channel_layouts=stereo${lbl}`
+              `[${inputIdx}:a]volume=${nVol.toFixed(2)},afade=t=in:st=0:d=0.03${fadeOutFilter},adelay=${delayMs}|${delayMs},aformat=sample_rates=48000:channel_layouts=stereo${lbl}`
             );
             audioMixLabels.push(lbl);
             inputIdx += 1;
@@ -738,7 +742,7 @@ async function executeRenderJob(jobId: string): Promise<void> {
           if (audioMixLabels.length > 1) {
             const norm = project.audioMixConfig.normalizeAudio ? ',loudnorm=I=-16:TP=-1.5:LRA=11' : '';
             filterParts.push(
-              `${audioMixLabels.join('')}amix=inputs=${audioMixLabels.length}:duration=first:dropout_transition=2${norm}${speedAudioSuffix}[aout]`
+              `${audioMixLabels.join('')}amix=inputs=${audioMixLabels.length}:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95${norm}${speedAudioSuffix}[aout]`
             );
           } else if (project.audioMixConfig.normalizeAudio) {
             filterParts.push(`[0:a]loudnorm=I=-16:TP=-1.5:LRA=11${speedAudioSuffix}[aout]`);

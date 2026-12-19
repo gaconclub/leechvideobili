@@ -1,3 +1,4 @@
+import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -73,6 +74,80 @@ function resolveVieNeuVoiceId(explicitVoice?: string): string | undefined {
   return cleaned;
 }
 
+function buildAtempoChain(speed: number): string {
+  let remaining = Math.max(0.5, Math.min(2.0, speed));
+  const parts: string[] = [];
+  while (remaining > 2.0) {
+    parts.push('atempo=2.0');
+    remaining /= 2.0;
+  }
+  while (remaining < 0.5) {
+    parts.push('atempo=0.5');
+    remaining /= 0.5;
+  }
+  parts.push(`atempo=${remaining.toFixed(3)}`);
+  return parts.join(',');
+}
+
+async function fitWavToDuration(
+  wavPath: string,
+  actualDurSec: number,
+  maxDurSec: number
+): Promise<{ fitted: boolean; durationSec: number }> {
+  const safeMax = Math.max(0.8, maxDurSec - 0.12);
+  if (actualDurSec <= safeMax + 0.15) {
+    return { fitted: false, durationSec: roundSec(actualDurSec) };
+  }
+  const requiredRatio = actualDurSec / safeMax;
+  // Cap speedup at 1.38x so voice stays natural like a smooth movie recap narrator
+  const clampedRatio = Math.min(1.38, Math.max(1.03, requiredRatio));
+  const tmpPath = `${wavPath}.fit.wav`;
+  const filter = `${buildAtempoChain(clampedRatio)}`;
+
+  const ok = await new Promise<boolean>((resolve) => {
+    const proc = spawn(
+      'ffmpeg',
+      ['-y', '-hide_banner', '-loglevel', 'error', '-i', wavPath, '-filter:a', filter, '-ar', '48000', '-ac', '2', tmpPath],
+      { stdio: ['ignore', 'ignore', 'ignore'] }
+    );
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      resolve(false);
+    }, 25000);
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 200);
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+
+  if (!ok) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    return { fitted: false, durationSec: roundSec(actualDurSec) };
+  }
+
+  try {
+    fs.renameSync(tmpPath, wavPath);
+  } catch {
+    return { fitted: false, durationSec: roundSec(actualDurSec) };
+  }
+
+  const reProbe = await probeSourceVideo(wavPath).catch(() => null);
+  const newDur = reProbe?.durationSec && reProbe.durationSec > 0 ? roundSec(reProbe.durationSec) : roundSec(actualDurSec / clampedRatio);
+  return { fitted: true, durationSec: newDur };
+}
+
 export async function generateProjectNarrationScript(projectId: string): Promise<CiReProject> {
   const project = getCiReProject(projectId);
   if (!project) throw new Error('Không tìm thấy dự án CI-RE.');
@@ -88,11 +163,24 @@ export async function generateProjectNarrationScript(projectId: string): Promise
   }
 
   const sceneMap = new Map(project.scenes.map((s) => [s.sceneId, s]));
+  const sectionBySegmentId = new Map<string, string>();
+  for (const st of project.creativePlan?.structure || []) {
+    for (const sid of st.segmentIds || []) {
+      sectionBySegmentId.set(sid, st.sectionName);
+    }
+  }
+
   const aiRes = await generateNarrationScriptWithAi({
     language: lang,
     voiceStyle: project.outputConfig.voiceStyle,
     voiceGender: project.outputConfig.voiceGender,
     summary: project.analysisResult?.summary || '',
+    mainTopic: project.analysisResult?.mainTopic || '',
+    narrativeArc: project.analysisResult?.narrativeArc || '',
+    creativeObjective: project.creativePlan?.objective || '',
+    contentSummary: project.creativePlan?.contentSummary || '',
+    editMode: project.creativePlan?.editMode || project.editingPolicy?.editMode || 'story_recap',
+    totalDurationSec: project.edl.actualDurationSeconds,
     segments: project.edl.segments.map((seg) => ({
       segmentId: seg.segmentId,
       sceneId: seg.sceneId,
@@ -100,6 +188,7 @@ export async function generateProjectNarrationScript(projectId: string): Promise
       description: sceneMap.get(seg.sceneId)?.description || seg.reason,
       dialogueText: sceneMap.get(seg.sceneId)?.dialogueText || '',
       narrationHint: seg.narrationHint,
+      sectionRole: sectionBySegmentId.get(seg.segmentId),
     })),
   });
 
@@ -126,10 +215,18 @@ export async function generateProjectNarrationScript(projectId: string): Promise
     status: 'draft',
   }));
 
-  appendCiReLog(projectId, 'info', 'narration', `Đã tạo kịch bản lời bình (${narrationSegments.length} câu, ${aiRes.providerUsed}).`);
+  const fullScriptPreview = String(aiRes.data?.fullScript || '').trim().replace(/\s+/g, ' ');
+  appendCiReLog(
+    projectId,
+    'info',
+    'narration',
+    `Đã tạo kịch bản lời bình liền mạch (${narrationSegments.length} câu, ${aiRes.providerUsed})${
+      fullScriptPreview ? ` — Tóm tắt cốt truyện: ${fullScriptPreview.slice(0, 180)}${fullScriptPreview.length > 180 ? '...' : ''}` : ''
+    }`
+  );
   const updated = updateCiReProject(projectId, (p) => {
     p.narrationSegments = narrationSegments;
-    p.progressMessage = `Đã tạo kịch bản lời bình (${narrationSegments.length} đoạn).`;
+    p.progressMessage = `Đã tạo kịch bản lời bình liền mạch (${narrationSegments.length} đoạn).`;
   });
   if (!updated) throw new Error('Không thể lưu kịch bản lời bình.');
   return updated;
@@ -164,8 +261,10 @@ export async function synthesizeProjectNarrationTts(projectId: string): Promise<
   const nextSegments: CiReNarrationSegment[] = [];
   let okCount = 0;
   let failCount = 0;
+  let fittedCount = 0;
+  const totalSegs = project.narrationSegments.length;
 
-  for (let i = 0; i < project.narrationSegments.length; i++) {
+  for (let i = 0; i < totalSegs; i++) {
     const seg = { ...project.narrationSegments[i] };
     const cleanText = String(seg.text || '').trim();
     if (!cleanText) {
@@ -178,12 +277,20 @@ export async function synthesizeProjectNarrationTts(projectId: string): Promise<
     try {
       let buf: Buffer;
       let usedProv = useProvider;
+      const isFirst = i === 0;
+      const isLast = i === totalSegs - 1;
+      const arcTone = isFirst
+        ? 'engaging opening'
+        : isLast
+          ? 'conclusive closing'
+          : 'smooth continuous storytelling flow';
+
       if (useProvider === 'gemini') {
         try {
           buf = await synthesizeGeminiVoicePreview({
             text: cleanText,
             voice: resolveGeminiVoiceForGender(project.outputConfig.voiceGender, project.outputConfig.voiceId || seg.voiceId),
-            voiceStyle: `Natural ${project.outputConfig.voiceStyle} narration in ${seg.language}`,
+            voiceStyle: `Seamless movie recap narration (${project.outputConfig.voiceStyle}, consistent calm pacing, ${arcTone}, part ${i + 1} of ${totalSegs}) in ${seg.language}`,
           });
         } catch (gemErr) {
           if (preferredProvider === 'auto' && ttsReady.vieneu.configured) {
@@ -205,6 +312,11 @@ export async function synthesizeProjectNarrationTts(projectId: string): Promise<
       const meta = await probeSourceVideo(outPath).catch(() => null);
       if (meta?.durationSec && meta.durationSec > 0) {
         measuredDur = roundSec(meta.durationSec);
+        if (seg.targetDurationSec > 0.8 && measuredDur > seg.targetDurationSec + 0.03) {
+          const fitRes = await fitWavToDuration(outPath, measuredDur, seg.targetDurationSec);
+          measuredDur = fitRes.durationSec;
+          if (fitRes.fitted) fittedCount += 1;
+        }
       }
 
       seg.audioFileName = fileName;
@@ -226,12 +338,12 @@ export async function synthesizeProjectNarrationTts(projectId: string): Promise<
     projectId,
     failCount > 0 && okCount === 0 ? 'error' : failCount > 0 ? 'warn' : 'info',
     'tts',
-    `Tổng hợp giọng đọc hoàn tất: ${okCount} thành công, ${failCount} lỗi.`
+    `Tổng hợp giọng đọc hoàn tất: ${okCount} thành công, ${failCount} lỗi${fittedCount > 0 ? ` (tự căn tốc độ ${fittedCount} đoạn khớp cảnh)` : ''}.`
   );
 
   const updated = updateCiReProject(projectId, (p) => {
     p.narrationSegments = nextSegments;
-    p.progressMessage = `Đã tạo giọng đọc: ${okCount}/${nextSegments.length} đoạn.`;
+    p.progressMessage = `Đã tạo giọng đọc: ${okCount}/${nextSegments.length} đoạn${fittedCount > 0 ? ` · căn khớp ${fittedCount} câu` : ''}.`;
   });
   if (!updated) throw new Error('Không thể cập nhật trạng thái TTS.');
   return updated;

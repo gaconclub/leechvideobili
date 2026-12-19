@@ -401,9 +401,9 @@ export async function generateCreativePlanWithAi(params: {
 
   const modeDirectives: Record<CiReEditMode, string> = {
     smart_auto:
-      'Mở đầu bằng 1–2 cảnh HOOK gây ấn tượng nhất (ưu tiên lấy từ giữa/cao trào video, KHÔNG mặc định lấy cảnh #1). Sau đó nhảy cóc chọn các phân đoạn đắt giá nhất trải đều từ đầu–giữa–cuối, BỎ cảnh lặp/nhạt, kết thúc bằng cảnh climax/ending thuyết phục.',
+      'Ưu tiên kể trọn vẹn một cốt chuyện mạch lạc từ đầu đến cuối (tựa review/tóm tắt phim). Có thể mở đầu bằng 1 cảnh HOOK ngắn gây tò mò (3–5s), sau đó chọn các phân cảnh chính đại diện đầy đủ Mở đầu → Diễn biến nhân quả → Cao trào → Kết thúc trọn vẹn. BỎ cảnh lặp/nhạt nhưng TUYỆT ĐỐI KHÔNG cắt đứt mạch chuyện hoặc bỏ lửng kết cục.',
     story_recap:
-      'Mở đầu bằng một teaser ngắn từ cao trào/điểm bước ngoặt (3–6s) để giữ chân người xem, sau đó kể tóm tắt mạch lạc: Giới thiệu nhanh → Diễn biến chọn lọc → Cao trào → Kết thúc. Cắt bỏ toàn bộ đoạn rề rà, chờ đợi, lặp lại.',
+      'Tóm tắt toàn bộ cốt chuyện video như một bản review phim chuyên nghiệp: 1) Tóm tắt tổng thể bối cảnh, nhân vật & xung đột chính trong contentSummary. 2) Chọn lọc các phân cảnh chính nối tiếp hợp lý theo mạch nhân–quả: Mở đầu (giới thiệu nhanh bối cảnh/móc nối) → Diễn biến (từng bước phát triển sự kiện, KHÔNG nhảy cóc mất ngữ cảnh) → Cao trào (điểm bùng nổ) → Kết thúc trọn vẹn (giải quyết vấn đề, không bỏ dở). Viết narrationHint liên kết mượt từ cảnh trước sang cảnh sau.',
     cinematic_trailer:
       'Dựng theo nhịp trailer điện ảnh: cắt nhanh (2.5–5.0s/đoạn), ĐẢO thứ tự liên tục giữa các cảnh cao năng lượng, đặt teaser hấp dẫn ở đầu, tăng tốc nhịp trước cao trào rồi kết thúc bằng một khung hình đắt giá.',
     action_montage:
@@ -419,21 +419,25 @@ QUY TẮC BẮT BUỘC TUYỆT ĐỐI:
 1. Mỗi đoạn trích nguồn (segment) KHÔNG BAO GIỜ được dài quá ${CI_RE_MAX_SOURCE_SEGMENT_DURATION.toFixed(1)} giây (sourceEndSeconds - sourceStartSeconds <= ${CI_RE_MAX_SOURCE_SEGMENT_DURATION.toFixed(1)}).
 2. Chỉ chọn các candidateId CÓ TRONG DANH SÁCH cung cấp.
 3. TUYỆT ĐỐI KHÔNG chọn các đoạn liên tiếp nhau từ đầu (0s) đến khi đủ thời lượng! Bạn PHẢI THỰC SỰ BIÊN TẬP LẠI:
-   - Chọn lọc có chủ đích các cảnh đắt giá trải đều từ đầu, giữa và cuối video nguồn.
+   - Trước tiên nắm rõ toàn bộ cốt chuyện (Mở đầu → Diễn biến → Cao trào → Kết thúc) và tóm tắt trọn vẹn trong contentSummary.
+   - Chọn lọc có chủ đích các cảnh đắt giá trải đều từ đầu, giữa và cuối video nguồn sao cho câu chuyện LIỀN MẠCH, không bị bỏ dở hay nhảy cóc khó hiểu.
    - BỎ các cảnh thừa, cảnh lặp (dup=true), cảnh nhạt/ít giá trị (low=true) và ghi rõ lý do vào rejectedSceneIds + rejectionReasons.
-   - ĐẢO THỨ TỰ kịch bản cho cuốn hút hơn (đặt cảnh Hook từ giữa/cuối lên mở đầu nếu phù hợp, trừ khi yêu cầu người dùng bắt buộc giữ nguyên trình tự thời gian).
+   - ĐẢO THỨ TỰ kịch bản cho cuốn hút hơn (đặt cảnh Hook từ giữa/cuối lên mở đầu nếu phù hợp, trừ khi yêu cầu người dùng bắt buộc giữ nguyên trình tự thời gian hoặc mạch kể nhân–quả cần đi tuần tự).
    - Chủ động TRIM (cắt gọn sourceStartSeconds..sourceEndSeconds trong khoảng ứng viên) về độ dài linh hoạt 2.5s–7.8s cho nhịp dựng tự nhiên, KHÔNG giữ nguyên độ dài đều nhau.
 4. Giữ lại các candidate đã được người dùng ghim (pinned=true).
 5. Tổng thời lượng các segment phải sát mục tiêu ${params.targetDurationSeconds}s (sai số ±12%).
+6. Trường narrationHint của từng đoạn phải mô tả ý chuyển tiếp tự nhiên nối từ đoạn trước sang đoạn sau (như kịch bản review phim).
 
 HƯỚNG DẪN CHẾ ĐỘ "${params.editMode}":
 ${modeDirectives[params.editMode] || modeDirectives.smart_auto}`;
 
   const userPrompt = `Chế độ biên tập: ${params.editMode}
-Yêu cầu bổ sung của người dùng: ${params.customPrompt || 'Không có (hãy tự chủ động cắt bỏ cảnh thừa và tái cấu trúc kịch bản hấp dẫn nhất)'}
+Yêu cầu bổ sung của người dùng: ${params.customPrompt || 'Không có (hãy tự chủ động cắt bỏ cảnh thừa, tóm tắt cốt chuyện mạch lạc từ đầu tới cuối và tái cấu trúc hấp dẫn nhất)'}
 Mục tiêu thời lượng: ${params.targetDurationSeconds} giây
 Tỷ lệ khung hình: ${params.outputConfig.aspectRatio}
 Ngôn ngữ lời bình: ${params.outputConfig.narrationLanguage} (${params.outputConfig.voiceStyle}, ${params.outputConfig.voiceGender})
+Chủ đề chính: ${params.analysis?.mainTopic || 'Chưa rõ'}
+Mạch truyện tổng thể (narrativeArc): ${params.analysis?.narrativeArc || 'Chưa có'}
 Tóm tắt video: ${params.analysis?.summary || 'Chưa có tóm tắt'}
 
 Danh sách ứng viên phân đoạn trải đều toàn bộ video (tất cả <= 8.0s):
@@ -496,6 +500,12 @@ export async function generateNarrationScriptWithAi(params: {
   voiceStyle: string;
   voiceGender: string;
   summary: string;
+  mainTopic?: string;
+  narrativeArc?: string;
+  creativeObjective?: string;
+  contentSummary?: string;
+  editMode?: CiReEditMode;
+  totalDurationSec?: number;
   segments: Array<{
     segmentId: string;
     sceneId: string;
@@ -503,34 +513,69 @@ export async function generateNarrationScriptWithAi(params: {
     description: string;
     dialogueText: string;
     narrationHint?: string;
+    sectionRole?: string;
   }>;
 }): Promise<
   CiReAiCallResult<{
+    fullScript?: string;
     items: Array<{ segmentId: string; text: string }>;
   }>
 > {
-  const segLines = params.segments
-    .map(
-      (s, i) =>
-        `#${i + 1} [${s.segmentId} | ${s.durationSeconds.toFixed(1)}s | tối đa ~${Math.max(5, Math.round(s.durationSeconds * 2.8))} từ]: cảnh="${s.description.slice(0, 120)}" | thoại gốc="${(s.dialogueText || '').slice(0, 90)}" | gợi ý="${(s.narrationHint || '').slice(0, 80)}"`
+  const isVi = /viet/i.test(params.language) || params.language === 'vi';
+  // Vietnamese syllables are briskly spoken ~2.6–2.9 words/sec; budget ~2.45 words/sec to leave natural breathing room before cuts.
+  const wordsPerSec = isVi ? 2.45 : 2.3;
+  const totalWordsBudget = Math.max(
+    18,
+    Math.round(
+      params.segments.reduce((acc, s) => acc + Math.max(1.2, s.durationSeconds - 0.25), 0) * wordsPerSec
     )
+  );
+
+  const segLines = params.segments
+    .map((s, i) => {
+      const effectiveDur = Math.max(1.2, s.durationSeconds - 0.25);
+      const maxWords = Math.max(4, Math.round(effectiveDur * wordsPerSec));
+      const minWords = Math.max(3, Math.round(maxWords * 0.72));
+      return `#${i + 1}/${params.segments.length} [${s.segmentId} | ${s.durationSeconds.toFixed(1)}s | mục tiêu ${minWords}–${maxWords} từ${s.sectionRole ? ` | phần: ${s.sectionRole}` : ''}]: cảnh="${s.description.slice(0, 120)}" | thoại gốc="${(s.dialogueText || '').slice(0, 90)}" | gợi ý="${(s.narrationHint || '').slice(0, 90)}"`;
+    })
     .join('\n');
 
-  const systemPrompt = `Bạn là biên kịch lời bình chuyên nghiệp cho video ngắn/recap.
-Viết lời bình bằng ngôn ngữ: ${params.language}.
+  const systemPrompt = `Bạn là biên kịch review / tóm tắt phim chuyên nghiệp.
+Viết kịch bản lời bình bằng ngôn ngữ: ${params.language}.
 Phong cách giọng đọc: ${params.voiceStyle} (${params.voiceGender}).
-Yêu cầu: mỗi câu ngắn gọn vừa đúng thời lượng phân đoạn (không dài hơn khả năng đọc trong durationSeconds), mạch lạc, liền mạch từ cảnh trước sang cảnh sau, không dùng emoji hay ký hiệu markdown.`;
 
-  const userPrompt = `Bối cảnh video: ${params.summary || 'Video biên tập lại từ nguồn thực tế'}
+QUY TRÌNH BẮT BUỘC (2 BƯỚC TRONG 1 LẦN TRẢ LỜI):
+BƯỚC 1 — VIẾT CỐT TRUYỆN LIỀN MẠCH ("fullScript"):
+- Tóm tắt toàn bộ cốt chuyện của video thành MỘT câu chuyện duy nhất, mạch lạc, trôi chảy từ Mở đầu → Diễn biến → Cao trào → Kết thúc (tổng khoảng ~${totalWordsBudget} từ).
+- Kể chuyện tự nhiên như người thật review phim: thống nhất cách xưng hô & tên nhân vật xuyên suốt, dùng từ nối mượt mà giữa các tình tiết ("ban đầu", "thế nhưng", "ngay sau đó", "không dừng lại ở đó", "cuối cùng", ...).
+- KHÔNG liệt kê rời rạc kiểu mô tả ảnh ("Cảnh này cho thấy...", "Tiếp theo là cảnh...").
+- TUYỆT ĐỐI KHÔNG bỏ dở câu chuyện giữa chừng.
 
-Danh sách phân đoạn trên timeline:
+BƯỚC 2 — CHIA CÂU KHỚP TỪNG PHÂN ĐOẠN ("items"):
+- Cắt và gọt lại từ "fullScript" sao cho MỖI segmentId nhận đúng phần lời bình tương ứng với hình ảnh đang chiếu và nằm gọn trong khoảng số từ mục tiêu (để đọc xong vừa khít trước khi chuyển cảnh, không bị dồn hoặc cắt ngang tiếng).
+- Giữa hai phân đoạn liên tiếp (#i → #i+1), câu văn phải NỐI MẠCH TỰ NHIÊN (người nghe khi phát liền sẽ tưởng là một bản thu âm xuyên suốt, không thấy đứt quãng).
+- Phân đoạn #1 phải mở đầu hấp dẫn, nêu rõ bối cảnh/câu hỏi thu hút.
+- Phân đoạn cuối cùng (#${params.segments.length}) BẮT BUỘC khép lại trọn vẹn mạch truyện bằng một câu kết rõ ràng, có điểm rơi.
+- Không dùng emoji, ký hiệu markdown, ngoặc vuông hoặc chú thích đạo diễn trong trường "text".`;
+
+  const userPrompt = `Chế độ dựng: ${params.editMode || 'story_recap'}
+Tổng thời lượng video mới: ${(params.totalDurationSec || params.segments.reduce((a, b) => a + b.durationSeconds, 0)).toFixed(1)} giây
+Chủ đề chính: ${params.mainTopic || 'Chưa rõ'}
+Mạch truyện gốc (narrativeArc): ${params.narrativeArc || 'Chưa có'}
+Mục tiêu bản dựng: ${params.creativeObjective || 'Kể tóm tắt trọn vẹn câu chuyện liền mạch như review phim'}
+Tóm tắt nội dung: ${params.contentSummary || params.summary || 'Video biên tập lại từ nguồn thực tế'}
+
+Danh sách phân đoạn theo đúng thứ tự trên timeline mới:
 ${segLines}
 
-Hãy viết lời bình tương ứng cho từng segmentId.`;
+Hãy trả về:
+1. "fullScript": toàn bộ câu chuyện review liền mạch hoàn chỉnh.
+2. "items": mảng tương ứng đầy đủ ${params.segments.length} segmentId, mỗi mục là một câu lời bình tự nhiên, ăn khớp hình ảnh và độ dài đọc.`;
 
   const responseSchemaHint = {
     type: 'OBJECT',
     properties: {
+      fullScript: { type: 'STRING' },
       items: {
         type: 'ARRAY',
         items: {
@@ -543,10 +588,13 @@ Hãy viết lời bình tương ứng cho từng segmentId.`;
         },
       },
     },
-    required: ['items'],
+    required: ['fullScript', 'items'],
   };
 
-  return callCiReStructuredAi<{ items: Array<{ segmentId: string; text: string }> }>({
+  return callCiReStructuredAi<{
+    fullScript?: string;
+    items: Array<{ segmentId: string; text: string }>;
+  }>({
     label: 'narration-script',
     systemPrompt,
     userPrompt,
