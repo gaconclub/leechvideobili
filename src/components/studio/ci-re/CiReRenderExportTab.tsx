@@ -1,7 +1,5 @@
-import React, { useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  CheckCircle2,
   Download,
   Film,
   Image as ImageIcon,
@@ -10,8 +8,8 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
   Sliders,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import {
@@ -22,6 +20,11 @@ import {
   type CiReRenderJob,
   type CiReWatermarkMode,
 } from '../../../types/ciRe';
+import {
+  deleteCiReOutputApi,
+  listCiReOutputsApi,
+  type CiReSavedOutputItem,
+} from '../../../lib/ciReApi';
 import { BATCH_DUB_LANGUAGES, type CustomLogoConfig } from '../../../types/bilibili';
 import { VideoTransformEditor } from '../../VideoTransformModal';
 
@@ -31,7 +34,7 @@ interface CiReRenderExportTabProps {
   jobs: CiReRenderJob[];
   onStartRender: () => void;
   onCancelJob: (jobId: string) => void;
-  onRunQc: () => void;
+  onOutputDeleted?: (updatedProject: CiReProject | null) => void;
   onUpdatePostProcess?: (patch: Partial<CiRePostProcessConfig>) => void;
   onOpenAudioTab?: () => void;
   defaultCustomLogo?: CustomLogoConfig;
@@ -44,7 +47,7 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
   jobs,
   onStartRender,
   onCancelJob,
-  onRunQc,
+  onOutputDeleted,
   onUpdatePostProcess,
   onOpenAudioTab,
   defaultCustomLogo,
@@ -66,8 +69,100 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
   const isRendering = Boolean(
     activeJob && (activeJob.status === 'queued' || activeJob.status === 'running')
   );
-  const qc = project.qcReport;
   const out = project.outputFile;
+
+  const [savedOutputs, setSavedOutputs] = useState<CiReSavedOutputItem[]>([]);
+  const [loadingOutputs, setLoadingOutputs] = useState(false);
+  const [outputScope, setOutputScope] = useState<'all' | 'project'>('all');
+  const [selectedOutputKey, setSelectedOutputKey] = useState<string>('');
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string>('');
+  const [deletingKey, setDeletingKey] = useState<string>('');
+  const [outputsError, setOutputsError] = useState<string>('');
+
+  const loadSavedOutputs = useCallback(async () => {
+    setLoadingOutputs(true);
+    setOutputsError('');
+    try {
+      const list = await listCiReOutputsApi();
+      setSavedOutputs(list);
+    } catch (err: any) {
+      setOutputsError(String(err?.message || 'Không tải được danh sách video đã xuất.'));
+    } finally {
+      setLoadingOutputs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSavedOutputs();
+  }, [loadSavedOutputs, project.id, out?.fileName, activeJob?.status]);
+
+  // Reset manual preview selection when the current project renders a newer video
+  const prevOutFileRef = useRef<string>(out?.fileName || '');
+  useEffect(() => {
+    if (out?.fileName && out.fileName !== prevOutFileRef.current) {
+      setSelectedOutputKey(`${project.id}::${out.fileName}`);
+    }
+    prevOutFileRef.current = out?.fileName || '';
+  }, [out?.fileName, project.id]);
+
+  const currentProjectOutputItem: CiReSavedOutputItem | null = useMemo(() => {
+    if (!out) return null;
+    return {
+      projectId: project.id,
+      projectName: project.name || project.id,
+      fileName: out.fileName,
+      resolution: out.resolution || '',
+      durationSec: Number(out.durationSec || 0),
+      sizeBytes: Number(out.sizeBytes || 0),
+      createdAt: out.createdAt || '',
+      streamUrl: out.streamUrl,
+      downloadUrl: out.downloadUrl,
+      isActiveOutput: true,
+    };
+  }, [out, project.id, project.name]);
+
+  const filteredOutputs = useMemo(() => {
+    return outputScope === 'project'
+      ? savedOutputs.filter((item) => item.projectId === project.id)
+      : savedOutputs;
+  }, [outputScope, savedOutputs, project.id]);
+
+  const previewItem: CiReSavedOutputItem | null = useMemo(() => {
+    if (selectedOutputKey) {
+      const matched = savedOutputs.find((o) => `${o.projectId}::${o.fileName}` === selectedOutputKey);
+      if (matched) return matched;
+    }
+    return currentProjectOutputItem || filteredOutputs[0] || savedOutputs[0] || null;
+  }, [selectedOutputKey, savedOutputs, currentProjectOutputItem, filteredOutputs]);
+
+  const handleDeleteOutput = async (item: CiReSavedOutputItem) => {
+    const key = `${item.projectId}::${item.fileName}`;
+    setDeletingKey(key);
+    setOutputsError('');
+    try {
+      const res = await deleteCiReOutputApi(item.projectId, item.fileName);
+      setSavedOutputs((prev) => prev.filter((o) => `${o.projectId}::${o.fileName}` !== key));
+      setConfirmDeleteKey('');
+      if (selectedOutputKey === key) setSelectedOutputKey('');
+      onOutputDeleted?.(res.project);
+    } catch (err: any) {
+      setOutputsError(String(err?.message || 'Không xóa được video.'));
+    } finally {
+      setDeletingKey('');
+    }
+  };
+
+  const formatDateShort = (iso: string) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('vi-VN', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -386,98 +481,6 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
             </div>
           )}
 
-          {/* QC Report */}
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                <ShieldCheck className="w-4 h-4 text-emerald-500" />
-                Kiểm tra chất lượng (QC)
-              </div>
-              {out && (
-                <button
-                  type="button"
-                  onClick={onRunQc}
-                  disabled={Boolean(busyAction)}
-                  className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] flex items-center gap-1 hover:border-orange-400"
-                >
-                  <RefreshCw className={`w-3 h-3 ${busyAction === 'qc' ? 'animate-spin' : ''}`} />
-                  Chạy lại QC
-                </button>
-              )}
-            </div>
-
-            {!qc ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                QC sẽ tự động chạy ngay sau khi render hoàn tất.
-              </p>
-            ) : (
-              <div className="space-y-2 text-xs">
-                <div
-                  className={`rounded-md px-2.5 py-1.5 flex items-center gap-2 ${
-                    qc.status === 'passed'
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : qc.status === 'warning'
-                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                        : 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
-                  }`}
-                >
-                  {qc.status === 'passed' ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
-                  )}
-                  <span>{qc.summary}</span>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[11px] font-mono">
-                  <div className="rounded bg-slate-100 dark:bg-slate-800/70 px-2 py-1">
-                    Res: {qc.fileChecks.resolution}
-                  </div>
-                  <div className="rounded bg-slate-100 dark:bg-slate-800/70 px-2 py-1">
-                    Dài: {qc.fileChecks.durationSec?.toFixed(1)}s
-                  </div>
-                  <div className="rounded bg-slate-100 dark:bg-slate-800/70 px-2 py-1">
-                    FPS: {qc.fileChecks.fps}
-                  </div>
-                  <div className="rounded bg-slate-100 dark:bg-slate-800/70 px-2 py-1">
-                    Codec: {qc.fileChecks.videoCodec}/{qc.fileChecks.audioCodec || 'none'}
-                  </div>
-                  <div className="rounded bg-slate-100 dark:bg-slate-800/70 px-2 py-1 text-emerald-600 dark:text-emerald-400">
-                    MaxSeg: {qc.fileChecks.maxSegmentDurationFound.toFixed(2)}s
-                  </div>
-                  <div className="rounded bg-slate-100 dark:bg-slate-800/70 px-2 py-1">
-                    Sub: {qc.fileChecks.hasSubtitles ? 'Có' : 'Không'}
-                  </div>
-                </div>
-
-                {qc.issues.length > 0 && (
-                  <ul className="space-y-1 text-[11px] text-amber-700 dark:text-amber-300">
-                    {qc.issues.map((it) => (
-                      <li key={it.id} className="flex items-start gap-1.5">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span>
-                          {it.message} — <span className="text-slate-500 dark:text-slate-400">{it.suggestion}</span>
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-
-                {qc.aiContentNotes.length > 0 && (
-                  <div className="border-t border-slate-200 dark:border-slate-800 pt-2">
-                    <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      Nhận xét AI QC:
-                    </div>
-                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      {qc.aiContentNotes.map((n, i) => (
-                        <li key={i}>{n}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
         </div>
 
         {/* Render Jobs History */}
@@ -515,45 +518,242 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
         )}
       </div>
 
-      {/* Right: Output Video Preview & Downloads */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-4 space-y-3">
-        <div className="flex items-center justify-between">
+      {/* Right: Output Video Preview, Downloads & Previous Sessions History */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-100">
             <Film className="w-4 h-4 text-orange-500" />
             Xem trước & Tải video đầu ra
           </div>
-          {out && (
-            <a
-              href={out.downloadUrl}
-              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Download className="w-3.5 h-3.5" /> Tải MP4
-            </a>
+          {previewItem && (
+            <div className="flex items-center gap-2">
+              <a
+                href={previewItem.downloadUrl}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" /> Tải MP4
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  const k = `${previewItem.projectId}::${previewItem.fileName}`;
+                  setConfirmDeleteKey(k);
+                }}
+                disabled={deletingKey === `${previewItem.projectId}::${previewItem.fileName}`}
+                className="px-2.5 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 text-xs font-semibold flex items-center gap-1"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Xóa
+              </button>
+            </div>
           )}
         </div>
 
-        {!out ? (
-          <div className="aspect-video rounded-xl border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-xs text-slate-500">
+        {!previewItem ? (
+          <div className="aspect-video rounded-xl border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-xs text-slate-500 text-center px-4">
             Chưa có video đầu ra. Nhấn &quot;Render Video&quot; để xuất tệp MP4 thực tế.
           </div>
         ) : (
-          <div className="space-y-3">
-            <div className="rounded-xl bg-black overflow-hidden flex items-center justify-center max-h-[460px]">
+          <div className="space-y-2.5">
+            <div className="rounded-xl bg-black overflow-hidden flex items-center justify-center max-h-[420px]">
               <video
-                key={out.streamUrl}
+                key={previewItem.streamUrl}
                 controls
-                src={out.streamUrl}
-                className="max-h-[460px] w-auto"
+                src={previewItem.streamUrl}
+                className="max-h-[420px] w-auto"
               />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-600 dark:text-slate-300">
-              <span>{out.fileName}</span>
-              <span>
-                {out.resolution} · {out.durationSec.toFixed(1)}s · {(out.sizeBytes / (1024 * 1024)).toFixed(2)} MB
+              <div className="min-w-0 truncate">
+                <span className="font-semibold text-slate-800 dark:text-slate-100">{previewItem.fileName}</span>
+                {previewItem.projectId !== project.id && (
+                  <span className="ml-2 text-[10px] font-sans text-orange-600 dark:text-orange-400">
+                    ({previewItem.projectName})
+                  </span>
+                )}
+              </div>
+              <span className="shrink-0">
+                {[
+                  previewItem.resolution,
+                  previewItem.durationSec > 0 ? `${previewItem.durationSec.toFixed(1)}s` : '',
+                  `${(previewItem.sizeBytes / (1024 * 1024)).toFixed(2)} MB`,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </span>
             </div>
+            {confirmDeleteKey === `${previewItem.projectId}::${previewItem.fileName}` && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                <span>Xóa vĩnh viễn tệp video này khỏi ổ đĩa?</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteOutput(previewItem)}
+                    disabled={deletingKey === `${previewItem.projectId}::${previewItem.fileName}`}
+                    className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold flex items-center gap-1 disabled:opacity-50"
+                  >
+                    {deletingKey === `${previewItem.projectId}::${previewItem.fileName}` && (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    )}
+                    Xác nhận xóa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteKey('')}
+                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
+                  >
+                    Hủy
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
+
+        {/* Saved Outputs From Previous Sessions */}
+        <div className="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+              Video đã xuất các phiên trước ({filteredOutputs.length})
+            </div>
+            <div className="flex items-center gap-1.5">
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setOutputScope('all')}
+                  className={`px-2 py-0.5 rounded-md font-medium ${
+                    outputScope === 'all'
+                      ? 'bg-orange-500 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Tất cả phiên
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOutputScope('project')}
+                  className={`px-2 py-0.5 rounded-md font-medium ${
+                    outputScope === 'project'
+                      ? 'bg-orange-500 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Dự án này
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadSavedOutputs()}
+                disabled={loadingOutputs}
+                title="Làm mới danh sách video đã xuất"
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-orange-400 text-slate-500 dark:text-slate-300"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingOutputs ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          {outputsError && (
+            <p className="text-[11px] text-rose-500">{outputsError}</p>
+          )}
+
+          {filteredOutputs.length === 0 ? (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 py-3 text-center rounded-lg border border-dashed border-slate-200 dark:border-slate-800">
+              {loadingOutputs ? 'Đang tải danh sách video...' : 'Chưa có video nào được lưu trong phạm vi này.'}
+            </p>
+          ) : (
+            <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+              {filteredOutputs.map((item) => {
+                const key = `${item.projectId}::${item.fileName}`;
+                const isSelected = previewItem
+                  ? `${previewItem.projectId}::${previewItem.fileName}` === key
+                  : false;
+                const isConfirming = confirmDeleteKey === key;
+                const isDeleting = deletingKey === key;
+
+                return (
+                  <div
+                    key={key}
+                    className={`rounded-lg border px-2.5 py-2 transition-colors ${
+                      isSelected
+                        ? 'border-orange-500/70 bg-orange-500/10'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedOutputKey(key)}
+                        className="min-w-0 flex-1 text-left space-y-0.5"
+                      >
+                        <div className="text-[11px] font-mono font-medium text-slate-800 dark:text-slate-100 truncate">
+                          {item.fileName}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                          <span className="font-medium text-slate-600 dark:text-slate-300 truncate max-w-[160px]">
+                            {item.projectName}
+                          </span>
+                          {item.resolution && <span>{item.resolution}</span>}
+                          {item.durationSec > 0 && <span>{item.durationSec.toFixed(1)}s</span>}
+                          <span>{(item.sizeBytes / (1024 * 1024)).toFixed(2)} MB</span>
+                          {item.createdAt && <span>{formatDateShort(item.createdAt)}</span>}
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedOutputKey(key)}
+                          className={`px-2 py-1 rounded text-[10px] font-semibold flex items-center gap-1 ${
+                            isSelected
+                              ? 'bg-orange-500 text-white'
+                              : 'border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-orange-400'
+                          }`}
+                        >
+                          <Play className="w-2.5 h-2.5" /> {isSelected ? 'Đang xem' : 'Xem'}
+                        </button>
+                        <a
+                          href={item.downloadUrl}
+                          title="Tải MP4"
+                          className="p-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 hover:border-emerald-500"
+                        >
+                          <Download className="w-3 h-3" />
+                        </a>
+                        {isConfirming ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteOutput(item)}
+                              disabled={isDeleting}
+                              className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-semibold disabled:opacity-50"
+                            >
+                              {isDeleting ? '...' : 'Xác nhận'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteKey('')}
+                              className="px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-[10px] text-slate-600 dark:text-slate-300"
+                            >
+                              Hủy
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteKey(key)}
+                            title="Xóa video"
+                            className="p-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-rose-500 hover:border-rose-400"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -12352,7 +12352,32 @@ async function startServer() {
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: { server: httpServer } },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: { server: httpServer },
+        watch:
+          process.env.DISABLE_HMR === 'true'
+            ? null
+            : {
+                ignored: [
+                  '**/data/**',
+                  '**/tmp/**',
+                  '**/downloads/**',
+                  '**/public/uploads/**',
+                  '**/muse2api/**',
+                  '**/*.part',
+                  '**/*.ytdl',
+                  '**/*.tmp',
+                  '**/*.temp',
+                  '**/*.crdownload',
+                  '**/*.aria2',
+                  /[/\\](data|tmp|downloads|muse2api)[/\\]/i,
+                  /[/\\]public[/\\]uploads[/\\]/i,
+                  /\.(part|ytdl|tmp|temp|crdownload|aria2)$/i,
+                ],
+              },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

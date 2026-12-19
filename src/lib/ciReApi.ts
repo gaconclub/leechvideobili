@@ -449,6 +449,33 @@ export async function runCiReQcApi(
   });
 }
 
+export interface CiReSavedOutputItem {
+  projectId: string;
+  projectName: string;
+  fileName: string;
+  resolution: string;
+  durationSec: number;
+  sizeBytes: number;
+  createdAt: string;
+  streamUrl: string;
+  downloadUrl: string;
+  isActiveOutput: boolean;
+}
+
+export async function listCiReOutputsApi(): Promise<CiReSavedOutputItem[]> {
+  const r = await reqJson<{ outputs: CiReSavedOutputItem[] }>(`${BASE}/outputs`);
+  return r.outputs || [];
+}
+
+export async function deleteCiReOutputApi(
+  projectId: string,
+  fileName: string
+): Promise<{ ok: boolean; project: CiReProject | null }> {
+  return reqJson(`${BASE}/projects/${encodeURIComponent(projectId)}/output/${encodeURIComponent(fileName)}`, {
+    method: 'DELETE',
+  });
+}
+
 export async function fetchCiReLogsApi(projectId: string, limit = 100): Promise<CiReProjectLog[]> {
   const r = await reqJson<{ logs: CiReProjectLog[] }>(`${BASE}/projects/${projectId}/logs?limit=${limit}`);
   return r.logs;

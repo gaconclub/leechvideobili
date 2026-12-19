@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Copy,
+  Download,
   FileText,
   Film,
   FolderOpen,
@@ -10,6 +11,8 @@ import {
   Link2,
   Loader2,
   Mic,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Scissors,
@@ -167,6 +170,7 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const sourceVideoRef = useRef<HTMLVideoElement | null>(null);
+  const outputCompareVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const flash = (type: 'ok' | 'err' | 'warn', msg: string) => {
     setBanner({ type, msg });
@@ -944,8 +948,19 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
     }
   };
 
+  const handleComparePlayBoth = () => {
+    sourceVideoRef.current?.play().catch(() => {});
+    outputCompareVideoRef.current?.play().catch(() => {});
+  };
+
+  const handleComparePauseBoth = () => {
+    sourceVideoRef.current?.pause();
+    outputCompareVideoRef.current?.pause();
+  };
+
   const activeJob =
     jobs.find((j) => j.jobId === activeProject?.activeRenderJobId) || jobs[0] || null;
+  const hasSideBySideCompare = Boolean(activeProject?.sourceVideo && activeProject?.outputFile);
   const aspectBoxClass =
     activeProject?.outputConfig.aspectRatio === '9:16'
       ? 'w-14 h-24'
@@ -1241,14 +1256,38 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
         </div>
       ) : (
         <>
-          {/* Zones 1 & 2: Source Video + Output Configuration */}
+          {/* Zones 1 & 2: Source Video (+ Side-by-side Output Compare) + Output Configuration */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* Zone 1: Source & Preview (5 cols) */}
-            <div className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3">
+            {/* Zone 1: Source & Preview (expands to 12 cols when output exists for side-by-side compare) */}
+            <div
+              className={`${
+                hasSideBySideCompare ? 'lg:col-span-12' : 'lg:col-span-5'
+              } rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3`}
+            >
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  1. Video nguồn
-                </span>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    {hasSideBySideCompare ? '1. Video nguồn & Đối chiếu đầu ra' : '1. Video nguồn'}
+                  </span>
+                  {hasSideBySideCompare && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={handleComparePlayBoth}
+                        className="px-2 py-0.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold flex items-center gap-1"
+                      >
+                        <Play className="w-2.5 h-2.5" /> Phát cùng lúc
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleComparePauseBoth}
+                        className="px-2 py-0.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-orange-400 text-slate-700 dark:text-slate-200 text-[10px] font-semibold flex items-center gap-1"
+                      >
+                        <Pause className="w-2.5 h-2.5" /> Dừng cả hai
+                      </button>
+                    </div>
+                  )}
+                </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
@@ -1369,42 +1408,102 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="space-y-2">
-                  <div className="rounded-xl bg-black overflow-hidden aspect-video flex items-center justify-center">
-                    <video
-                      ref={sourceVideoRef}
-                      key={activeProject.sourceVideo.previewUrl}
-                      controls
-                      src={activeProject.sourceVideo.previewUrl}
-                      className="w-full h-full object-contain"
-                    />
-                  </div>
-                  <div className="flex items-start justify-between gap-2 text-[11px]">
-                    <div className="min-w-0">
-                      <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                        {activeProject.sourceVideo.fileName}
+                <div className={hasSideBySideCompare ? 'grid grid-cols-1 md:grid-cols-2 gap-3' : 'space-y-2'}>
+                  {/* Source video */}
+                  <div className="space-y-2 min-w-0">
+                    {hasSideBySideCompare && (
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        <span>Video gốc (nguồn)</span>
+                        {activeProject.sourceVideo.metadata && (
+                          <span className="font-mono font-normal text-[10px] text-slate-500 dark:text-slate-400">
+                            {activeProject.sourceVideo.metadata.durationSec.toFixed(1)}s
+                          </span>
+                        )}
                       </div>
-                      {activeProject.sourceVideo.metadata && (
-                        <div className="font-mono text-slate-500 dark:text-slate-400">
-                          {activeProject.sourceVideo.metadata.durationSec.toFixed(1)}s ·{' '}
-                          {activeProject.sourceVideo.metadata.width}x{activeProject.sourceVideo.metadata.height} (
-                          {activeProject.sourceVideo.metadata.aspectRatioLabel}) ·{' '}
-                          {activeProject.sourceVideo.metadata.fps}fps ·{' '}
-                          {activeProject.sourceVideo.metadata.audioMissing ? 'Không có audio' : activeProject.sourceVideo.metadata.audioCodec}
-                        </div>
-                      )}
+                    )}
+                    <div className="rounded-xl bg-black overflow-hidden aspect-video flex items-center justify-center">
+                      <video
+                        ref={sourceVideoRef}
+                        key={activeProject.sourceVideo.previewUrl}
+                        controls
+                        src={activeProject.sourceVideo.previewUrl}
+                        className="w-full h-full object-contain"
+                      />
                     </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const updated = await removeCiReSourceApi(activeProject.id);
-                        setActiveProject(updated);
-                      }}
-                      className="text-rose-500 hover:underline shrink-0"
-                    >
-                      Gỡ
-                    </button>
+                    <div className="flex items-start justify-between gap-2 text-[11px]">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                          {activeProject.sourceVideo.fileName}
+                        </div>
+                        {activeProject.sourceVideo.metadata && (
+                          <div className="font-mono text-slate-500 dark:text-slate-400">
+                            {activeProject.sourceVideo.metadata.durationSec.toFixed(1)}s ·{' '}
+                            {activeProject.sourceVideo.metadata.width}x{activeProject.sourceVideo.metadata.height} (
+                            {activeProject.sourceVideo.metadata.aspectRatioLabel}) ·{' '}
+                            {activeProject.sourceVideo.metadata.fps}fps ·{' '}
+                            {activeProject.sourceVideo.metadata.audioMissing ? 'Không có audio' : activeProject.sourceVideo.metadata.audioCodec}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const updated = await removeCiReSourceApi(activeProject.id);
+                          setActiveProject(updated);
+                        }}
+                        className="text-rose-500 hover:underline shrink-0"
+                      >
+                        Gỡ
+                      </button>
+                    </div>
                   </div>
+
+                  {/* Rendered output comparison video */}
+                  {activeProject.outputFile && (
+                    <div className="space-y-2 min-w-0">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                          Video đầu ra (đã xuất)
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <a
+                            href={activeProject.outputFile.downloadUrl}
+                            className="text-emerald-600 dark:text-emerald-400 hover:underline font-semibold flex items-center gap-0.5 text-[10px]"
+                          >
+                            <Download className="w-3 h-3" /> Tải MP4
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => setTab('render')}
+                            className="text-orange-600 dark:text-orange-400 hover:underline font-semibold text-[10px]"
+                          >
+                            Lịch sử / Xóa
+                          </button>
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-black overflow-hidden aspect-video flex items-center justify-center ring-1 ring-emerald-500/30">
+                        <video
+                          ref={outputCompareVideoRef}
+                          key={activeProject.outputFile.streamUrl}
+                          controls
+                          src={activeProject.outputFile.streamUrl}
+                          className="w-full h-full object-contain"
+                        />
+                      </div>
+                      <div className="flex items-start justify-between gap-2 text-[11px]">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                            {activeProject.outputFile.fileName}
+                          </div>
+                          <div className="font-mono text-slate-500 dark:text-slate-400">
+                            {activeProject.outputFile.durationSec.toFixed(1)}s ·{' '}
+                            {activeProject.outputFile.resolution} ·{' '}
+                            {(activeProject.outputFile.sizeBytes / (1024 * 1024)).toFixed(2)} MB
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1466,7 +1565,7 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                       onClick={() => setTab('render')}
                       className="px-2.5 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold shrink-0"
                     >
-                      Mở Render & QC
+                      Mở Render
                     </button>
                   ) : null}
                 </div>
@@ -1510,8 +1609,12 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
               </div>
             </div>
 
-            {/* Zone 2: Output Configuration (7 cols) */}
-            <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3">
+            {/* Zone 2: Output Configuration */}
+            <div
+              className={`${
+                hasSideBySideCompare ? 'lg:col-span-12' : 'lg:col-span-7'
+              } rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3`}
+            >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   2. Cấu hình đầu ra & Chế độ biên tập
@@ -2183,17 +2286,11 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                     await refreshProject(activeProject.id);
                     flash('warn', 'Đã hủy render.');
                   }}
-                  onRunQc={async () => {
-                    setBusyAction('qc');
-                    try {
-                      const r = await runCiReQcApi(activeProject.id);
-                      setActiveProject(r.project);
-                      flash(r.report.status === 'failed' ? 'err' : r.report.status === 'warning' ? 'warn' : 'ok', r.report.summary);
-                    } catch (err: any) {
-                      flash('err', String(err?.message || err));
-                    } finally {
-                      setBusyAction('');
+                  onOutputDeleted={(updatedProj) => {
+                    if (updatedProj && updatedProj.id === activeProject.id) {
+                      setActiveProject(updatedProj);
                     }
+                    flash('ok', 'Đã xóa video đầu ra.');
                   }}
                 />
               )}

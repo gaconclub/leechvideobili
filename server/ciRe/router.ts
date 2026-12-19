@@ -1101,6 +1101,111 @@ export function createCiReRouter(deps?: CiReRouterDeps): express.Router {
     }
   });
 
+  router.get('/outputs', (_req, res) => {
+    try {
+      const projects = listCiReProjects();
+      const items: Array<{
+        projectId: string;
+        projectName: string;
+        fileName: string;
+        resolution: string;
+        durationSec: number;
+        sizeBytes: number;
+        createdAt: string;
+        streamUrl: string;
+        downloadUrl: string;
+        isActiveOutput: boolean;
+      }> = [];
+
+      for (const proj of projects) {
+        let outDir = '';
+        try {
+          outDir = getCiReProjectDir(proj.id, 'output');
+        } catch {
+          continue;
+        }
+        const metaByFile = new Map((proj.outputHistory || []).map((o) => [o.fileName, o]));
+        if (proj.outputFile?.fileName) {
+          metaByFile.set(proj.outputFile.fileName, proj.outputFile);
+        }
+
+        const diskFiles = new Set<string>();
+        if (fs.existsSync(outDir)) {
+          for (const entry of fs.readdirSync(outDir, { withFileTypes: true })) {
+            if (!entry.isFile()) continue;
+            if (!/\.(mp4|mov|mkv|webm)$/i.test(entry.name)) continue;
+            diskFiles.add(entry.name);
+          }
+        }
+
+        for (const fileName of diskFiles) {
+          const full = safeResolveChildPath(outDir, fileName);
+          if (!full || !fs.existsSync(full)) continue;
+          let stat: fs.Stats | null = null;
+          try {
+            stat = fs.statSync(full);
+          } catch {
+            continue;
+          }
+          if (!stat || stat.size <= 0) continue;
+          const meta = metaByFile.get(fileName);
+          items.push({
+            projectId: proj.id,
+            projectName: proj.name || proj.id,
+            fileName,
+            resolution: meta?.resolution || '',
+            durationSec: Number(meta?.durationSec || 0),
+            sizeBytes: Number(stat.size || meta?.sizeBytes || 0),
+            createdAt: meta?.createdAt || stat.mtime.toISOString(),
+            streamUrl: `/api/ci-re/projects/${encodeURIComponent(proj.id)}/output/${encodeURIComponent(fileName)}/stream`,
+            downloadUrl: `/api/ci-re/projects/${encodeURIComponent(proj.id)}/output/${encodeURIComponent(fileName)}/download`,
+            isActiveOutput: proj.outputFile?.fileName === fileName,
+          });
+        }
+      }
+
+      items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      return res.json({ outputs: items });
+    } catch (err: any) {
+      return sendError(res, 500, 'LIST_OUTPUTS_ERROR', String(err?.message || 'Không liệt kê được video đầu ra.'));
+    }
+  });
+
+  router.delete('/projects/:projectId/output/:fileName', (req, res) => {
+    try {
+      const { projectId, fileName } = req.params;
+      const proj = getCiReProject(projectId);
+      if (!proj) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Không tìm thấy dự án CI-RE.');
+
+      const outDir = getCiReProjectDir(projectId, 'output');
+      const full = safeResolveChildPath(outDir, fileName);
+      if (full && fs.existsSync(full)) {
+        fs.unlinkSync(full);
+      }
+
+      const updated = updateCiReProject(projectId, (p) => {
+        p.outputHistory = (p.outputHistory || []).filter((o) => o.fileName !== fileName);
+        if (p.outputFile?.fileName === fileName) {
+          const nextValid = p.outputHistory.find((o) => {
+            try {
+              const cand = safeResolveChildPath(outDir, o.fileName);
+              return Boolean(cand && fs.existsSync(cand));
+            } catch {
+              return false;
+            }
+          });
+          p.outputFile = nextValid || null;
+          if (!p.outputFile) p.qcReport = null;
+        }
+      });
+
+      appendCiReLog(projectId, 'info', 'render', `Đã xóa video đầu ra: ${fileName}`);
+      return res.json({ ok: true, project: updated });
+    } catch (err: any) {
+      return sendError(res, 400, 'DELETE_OUTPUT_ERROR', String(err?.message || 'Không xóa được video đầu ra.'));
+    }
+  });
+
   router.get('/projects/:projectId/logs', (req, res) => {
     ensureCiReProjectDirs(req.params.projectId);
     const limit = Math.min(250, Math.max(10, Number(req.query.limit || 100)));

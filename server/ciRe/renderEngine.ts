@@ -870,29 +870,30 @@ async function executeRenderJob(jobId: string): Promise<void> {
     updateJob(
       {
         status: 'completed',
-        progressPct: 96,
-        stageLabel: 'Render hoàn tất! Đang chạy kiểm tra chất lượng (QC)...',
+        progressPct: 100,
+        stageLabel: 'Render hoàn tất! Video đầu ra đã sẵn sàng.',
         processedSec: roundSec(outputFile.durationSec),
         outputFileName: outputFile.fileName,
         outputPath: outputFile.filePath,
         finishedAt: new Date().toISOString(),
       },
-      'Render hoàn tất! Đang kiểm tra chất lượng (QC)...'
+      'Render hoàn tất! Video đầu ra đã sẵn sàng.'
     );
 
     updateCiReProject(projectId, (p) => {
       p.outputFile = outputFile;
-      p.outputHistory = [outputFile, ...(p.outputHistory || [])].slice(0, 20);
+      p.outputHistory = [outputFile, ...(p.outputHistory || []).filter((o) => o.fileName !== outputFile.fileName)].slice(0, 30);
       p.activeRenderJobId = null;
-      p.status = 'quality_checking';
+      p.status = 'completed';
+      p.qcReport = null;
     });
 
-    appendCiReLog(projectId, 'info', 'render', `Render thành công: ${outputFile.fileName} (${outputFile.durationSec.toFixed(1)}s, ${(outputFile.sizeBytes / (1024 * 1024)).toFixed(2)} MB).`);
-
-    // Automatic QC right after render
-    await runQualityControl(projectId, outputFile.fileName).catch((qcErr) => {
-      appendCiReLog(projectId, 'warn', 'qc', `QC tự động lỗi: ${String(qcErr?.message || qcErr)}`);
-    });
+    appendCiReLog(
+      projectId,
+      'info',
+      'render',
+      `Render thành công: ${outputFile.fileName} (${outputFile.durationSec.toFixed(1)}s, ${(outputFile.sizeBytes / (1024 * 1024)).toFixed(2)} MB).`
+    );
   } catch (err: any) {
     const msg = String(err?.message || err);
     if (cancelledJobs.has(jobId) || abortCtrl.signal.aborted || msg.includes('JOB_ABORTED')) return;
