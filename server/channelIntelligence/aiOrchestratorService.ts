@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { ThinkingLevel, Type } from '@google/genai';
 import {
   executeWithGeminiKeyFailover,
@@ -139,11 +141,32 @@ export async function callGeminiStructuredJson<T>(params: {
   systemInstruction: string;
   prompt: string;
   responseSchema: Record<string, unknown>;
+  imagePaths?: string[];
   label: string;
 }): Promise<{ data: T; modelUsed: string; keyLabel: string }> {
   const modelsToTry = resolveModelCandidatesForAgent(params.ownerId, params.agent);
   const chairman = params.agent === 'GEMINI_CHAIRMAN' ? resolveChairmanGeminiAccount() : null;
   let lastError: any = null;
+
+  const validImages = (params.imagePaths || [])
+    .filter((p) => typeof p === 'string' && p.trim() && fs.existsSync(p))
+    .slice(0, 12);
+  const geminiContents: any =
+    validImages.length > 0
+      ? [
+          ...validImages.map((p) => {
+            const ext = path.extname(p).toLowerCase();
+            const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+            return {
+              inlineData: {
+                mimeType,
+                data: fs.readFileSync(p).toString('base64'),
+              },
+            };
+          }),
+          { text: params.prompt },
+        ]
+      : params.prompt;
 
   for (const modelName of modelsToTry) {
     try {
@@ -151,7 +174,7 @@ export async function callGeminiStructuredJson<T>(params: {
         async ({ ai }) => {
           const response = await ai.models.generateContent({
             model: modelName,
-            contents: params.prompt,
+            contents: geminiContents,
             config: {
               systemInstruction: params.systemInstruction,
               responseMimeType: 'application/json',
@@ -210,6 +233,7 @@ export async function callGeminiStructuredJson<T>(params: {
       {
         timeoutSec: 120,
         label: `muse-fallback:${params.label}`,
+        ...(validImages.length > 0 ? { attachments: validImages.slice(0, 8) } : {}),
       }
     );
     const parsed = parseLooseJsonObject<T>(museRes.text);

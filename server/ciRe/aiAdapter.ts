@@ -135,6 +135,7 @@ async function callCiReStructuredAi<T>(params: {
         systemInstruction: params.systemPrompt,
         prompt: params.userPrompt,
         responseSchema: params.responseSchemaHint,
+        imagePaths: params.imagePaths?.filter((p) => fs.existsSync(p)).slice(0, 12),
         label: `CI-RE ${params.label}`,
       });
       return {
@@ -206,6 +207,21 @@ export interface SceneAnalysisAiOutput {
   }>;
 }
 
+function sampleItemsEvenly<T>(items: T[], maxCount: number): T[] {
+  if (items.length <= maxCount) return items;
+  if (maxCount <= 1) return [items[0]];
+  const picked: T[] = [];
+  const used = new Set<number>();
+  for (let i = 0; i < maxCount; i++) {
+    const idx = Math.round((i * (items.length - 1)) / (maxCount - 1));
+    if (!used.has(idx)) {
+      used.add(idx);
+      picked.push(items[idx]);
+    }
+  }
+  return picked;
+}
+
 export async function analyzeFramesAndNarrativeWithAi(params: {
   fileName: string;
   durationSec: number;
@@ -218,32 +234,47 @@ export async function analyzeFramesAndNarrativeWithAi(params: {
     motionEnergy: number;
     dialogueText: string;
     thumbnailPath?: string;
+    isDuplicate?: boolean;
   }>;
   outputConfig: CiReOutputConfig;
 }): Promise<CiReAiCallResult<SceneAnalysisAiOutput>> {
-  const sampleThumbPaths = params.scenes
-    .filter((s) => s.thumbnailPath && fs.existsSync(s.thumbnailPath))
-    .slice(0, 6)
-    .map((s) => s.thumbnailPath as string);
+  const scenesWithThumbs = params.scenes.filter((s) => s.thumbnailPath && fs.existsSync(s.thumbnailPath));
+  const sampledVisionScenes = sampleItemsEvenly(scenesWithThumbs, 12);
+  const sampleThumbPaths = sampledVisionScenes.map((s) => s.thumbnailPath as string);
+  const imageMappingText =
+    sampledVisionScenes.length > 0
+      ? sampledVisionScenes
+          .map((s, idx) => `Ảnh ${idx + 1} = Cảnh #${s.sceneIndex} (${s.startSec.toFixed(1)}s–${s.endSec.toFixed(1)}s)`)
+          .join(', ')
+      : 'Không có ảnh đính kèm.';
 
   const sceneTable = params.scenes
-    .slice(0, 60)
+    .slice(0, 64)
     .map(
       (s) =>
-        `#${s.sceneIndex} [${s.startSec.toFixed(1)}s–${s.endSec.toFixed(1)}s | ${s.durationSec.toFixed(1)}s | motion:${s.motionEnergy}] thoại: "${(s.dialogueText || '').slice(0, 140)}"`
+        `#${s.sceneIndex} [${s.startSec.toFixed(1)}s–${s.endSec.toFixed(1)}s | ${s.durationSec.toFixed(1)}s | motion:${s.motionEnergy}${s.isDuplicate ? ' | nghi_lặp' : ''}] thoại: "${(s.dialogueText || '').slice(0, 140)}"`
     )
     .join('\n');
 
   const systemPrompt = `Bạn là chuyên gia phân tích nội dung và dựng phim chuyên nghiệp cho hệ thống CI-RE · AI Auto Re-Editor.
-Nhiệm vụ: phân tích video nguồn dựa trên danh sách phân cảnh thực tế, mức chuyển động, lời thoại (nếu có) và ảnh khung hình đính kèm (nếu có).
-Đánh giá trung thực từng cảnh, không bịa thông tin không có căn cứ. Trả lời bằng tiếng Việt rõ ràng.`;
+Nhiệm vụ: phân tích video nguồn dựa trên danh sách phân cảnh thực tế, chỉ số chuyển động (motion 0–100 đo từ khung hình), lời thoại (nếu có) và các ảnh khung hình rải đều toàn bộ video đính kèm.
+QUY TẮC CHẤM ĐIỂM TRUNG THỰC:
+- KHÔNG chấm mọi cảnh gần giống nhau. Hãy phân hóa rõ ràng importanceScore (15–98) và qualityScore (25–98) theo giá trị nội dung, bối cảnh, nhân vật, hành động, biểu cảm và góc máy thực tế.
+- Đánh dấu chính xác isDuplicate=true cho các cảnh lặp góc/bối cảnh giống cảnh trước đó.
+- Đánh dấu isLowValue=true cho cảnh tĩnh, chuyển tiếp nhạt, thừa thãi, mở đầu lan man hoặc không mang thông tin mới.
+- Đánh dấu isClimax=true cho 1–3 khoảnh khắc cao trào/ấn tượng/hấp dẫn nhất của toàn video.
+- Gắn tag "hook" cho các cảnh có thể dùng làm mở đầu gây tò mò (thường nằm ở giữa hoặc cuối video).
+Trả lời bằng tiếng Việt rõ ràng, không bịa chi tiết không có căn cứ.`;
 
   const userPrompt = `Video nguồn: ${params.fileName} (${params.durationSec.toFixed(1)}s)
 Ngôn ngữ đầu ra: ${params.outputConfig.narrationLanguage}
 Tỷ lệ đích: ${params.outputConfig.aspectRatio}
-Toàn bộ transcript (nếu có): ${(params.transcriptFull || 'Không có lời thoại hoặc chưa phát hiện thoại').slice(0, 2200)}
+Toàn bộ transcript (nếu có): ${(params.transcriptFull || 'Không có lời thoại hoặc chưa phát hiện thoại').slice(0, 2600)}
 
-Danh sách phân cảnh đã tách bằng FFmpeg:
+Ánh xạ ảnh khung hình đính kèm (rải đều từ đầu đến cuối video):
+${imageMappingText}
+
+Danh sách phân cảnh đã tách từ điểm chuyển cảnh & âm thanh thực tế:
 ${sceneTable}
 
 Hãy trả về phân tích tổng thể và đánh giá chi tiết từng phân cảnh (sceneIndex khớp danh sách trên).`;
@@ -338,37 +369,77 @@ export async function generateCreativePlanWithAi(params: {
   pinnedCandidateIds: string[];
   excludedSceneIds: string[];
 }): Promise<CiReAiCallResult<CreativePlanAiOutput>> {
-  const candidateRows: string[] = [];
+  const allRows: Array<{ text: string; score: number; sceneIndex: number; mustKeep: boolean }> = [];
   for (const sc of params.scenes) {
     if (params.excludedSceneIds.includes(sc.sceneId)) continue;
     for (const c of sc.candidates) {
       if (c.excludedByUser) continue;
-      candidateRows.push(
-        `- ${c.candidateId} (scene=${sc.sceneId}, src=${c.sourceStartSeconds.toFixed(2)}s..${c.sourceEndSeconds.toFixed(2)}s, dur=${c.durationSeconds.toFixed(2)}s, imp=${sc.importanceScore}, qual=${sc.qualityScore}, climax=${sc.isClimax}, end=${sc.isEnding}, dup=${sc.isDuplicate}, pinned=${params.pinnedCandidateIds.includes(c.candidateId)}): ${sc.description.slice(0, 120)} | thoại: ${(c.dialogueText || sc.dialogueText || '').slice(0, 90)}`
-      );
+      const isPinned = params.pinnedCandidateIds.includes(c.candidateId);
+      const mustKeep = isPinned || sc.isClimax || sc.isEnding || sc.sceneIndex === 1;
+      const score = sc.importanceScore + sc.qualityScore * 0.4 + sc.motionEnergy * 0.35 - (sc.isDuplicate ? 30 : 0) - (sc.isLowValue ? 25 : 0);
+      allRows.push({
+        score,
+        sceneIndex: sc.sceneIndex,
+        mustKeep,
+        text: `- ${c.candidateId} (scene=${sc.sceneId}, #${sc.sceneIndex}, src=${c.sourceStartSeconds.toFixed(2)}s..${c.sourceEndSeconds.toFixed(2)}s, dur=${c.durationSeconds.toFixed(2)}s, imp=${sc.importanceScore}, qual=${sc.qualityScore}, motion=${sc.motionEnergy}, climax=${sc.isClimax}, end=${sc.isEnding}, dup=${sc.isDuplicate}, low=${sc.isLowValue}, pinned=${isPinned}, shot=${sc.shotType}, tags=${(sc.tags || []).join('/') || '-'}): ${sc.description.slice(0, 110)}${sc.setting ? ` | bối cảnh: ${sc.setting.slice(0, 40)}` : ''}${sc.action ? ` | hành động: ${sc.action.slice(0, 45)}` : ''} | thoại: ${(c.dialogueText || sc.dialogueText || '').slice(0, 80)}`,
+      });
     }
   }
 
+  // Ensure full-video coverage when candidate count is large (never truncate off the middle/end!)
+  const maxRows = 120;
+  let selectedRows = allRows;
+  if (allRows.length > maxRows) {
+    const mustKeepRows = allRows.filter((r) => r.mustKeep);
+    const others = allRows.filter((r) => !r.mustKeep);
+    const remainingSlots = Math.max(0, maxRows - mustKeepRows.length);
+    selectedRows = [...mustKeepRows, ...sampleItemsEvenly(others, remainingSlots)].sort(
+      (a, b) => a.sceneIndex - b.sceneIndex
+    );
+  }
+  const candidateRows = selectedRows.map((r) => r.text);
+
+  const modeDirectives: Record<CiReEditMode, string> = {
+    smart_auto:
+      'Mở đầu bằng 1–2 cảnh HOOK gây ấn tượng nhất (ưu tiên lấy từ giữa/cao trào video, KHÔNG mặc định lấy cảnh #1). Sau đó nhảy cóc chọn các phân đoạn đắt giá nhất trải đều từ đầu–giữa–cuối, BỎ cảnh lặp/nhạt, kết thúc bằng cảnh climax/ending thuyết phục.',
+    story_recap:
+      'Mở đầu bằng một teaser ngắn từ cao trào/điểm bước ngoặt (3–6s) để giữ chân người xem, sau đó kể tóm tắt mạch lạc: Giới thiệu nhanh → Diễn biến chọn lọc → Cao trào → Kết thúc. Cắt bỏ toàn bộ đoạn rề rà, chờ đợi, lặp lại.',
+    cinematic_trailer:
+      'Dựng theo nhịp trailer điện ảnh: cắt nhanh (2.5–5.0s/đoạn), ĐẢO thứ tự liên tục giữa các cảnh cao năng lượng, đặt teaser hấp dẫn ở đầu, tăng tốc nhịp trước cao trào rồi kết thúc bằng một khung hình đắt giá.',
+    action_montage:
+      'Ưu tiên các đoạn có motion cao, chuyển động/hành động nổi bật, cắt nhịp gọn (2.2–4.8s/đoạn), sắp xếp theo đường cong năng lượng tăng dần → bùng nổ → hạ màn.',
+    commentary_edit:
+      'Chọn các cảnh giàu thông tin/bối cảnh nhất để minh họa cho các luận điểm chính, đặt cảnh hấp dẫn nhất làm Hook, bỏ các đoạn quay tĩnh lặp lại.',
+    custom_edit:
+      'Bám sát tuyệt đối yêu cầu tùy chỉnh của người dùng, đồng thời vẫn loại bỏ cảnh thừa/lặp và tái cấu trúc hấp dẫn.',
+  };
+
   const systemPrompt = `Bạn là đạo diễn dựng phim AI cho CI-RE · AI Auto Re-Editor.
 QUY TẮC BẮT BUỘC TUYỆT ĐỐI:
-- Mỗi đoạn trích nguồn (segment) KHÔNG BAO GIỜ được dài quá ${CI_RE_MAX_SOURCE_SEGMENT_DURATION.toFixed(1)} giây (sourceEndSeconds - sourceStartSeconds <= ${CI_RE_MAX_SOURCE_SEGMENT_DURATION.toFixed(1)}).
-- Chỉ chọn các candidateId CÓ TRONG DANH SÁCH cung cấp.
-- Có thể tái sắp xếp thứ tự cảnh để tạo mở đầu hấp dẫn, diễn biến mạch lạc, cao trào và kết thúc hợp lý theo chế độ "${params.editMode}".
-- Loại bỏ cảnh trùng lặp, ít giá trị hoặc chất lượng thấp.
-- Giữ lại các candidate đã được người dùng ghim (pinned=true).
-- Tổng thời lượng các segment nên xấp xỉ ${params.targetDurationSeconds}s.`;
+1. Mỗi đoạn trích nguồn (segment) KHÔNG BAO GIỜ được dài quá ${CI_RE_MAX_SOURCE_SEGMENT_DURATION.toFixed(1)} giây (sourceEndSeconds - sourceStartSeconds <= ${CI_RE_MAX_SOURCE_SEGMENT_DURATION.toFixed(1)}).
+2. Chỉ chọn các candidateId CÓ TRONG DANH SÁCH cung cấp.
+3. TUYỆT ĐỐI KHÔNG chọn các đoạn liên tiếp nhau từ đầu (0s) đến khi đủ thời lượng! Bạn PHẢI THỰC SỰ BIÊN TẬP LẠI:
+   - Chọn lọc có chủ đích các cảnh đắt giá trải đều từ đầu, giữa và cuối video nguồn.
+   - BỎ các cảnh thừa, cảnh lặp (dup=true), cảnh nhạt/ít giá trị (low=true) và ghi rõ lý do vào rejectedSceneIds + rejectionReasons.
+   - ĐẢO THỨ TỰ kịch bản cho cuốn hút hơn (đặt cảnh Hook từ giữa/cuối lên mở đầu nếu phù hợp, trừ khi yêu cầu người dùng bắt buộc giữ nguyên trình tự thời gian).
+   - Chủ động TRIM (cắt gọn sourceStartSeconds..sourceEndSeconds trong khoảng ứng viên) về độ dài linh hoạt 2.5s–7.8s cho nhịp dựng tự nhiên, KHÔNG giữ nguyên độ dài đều nhau.
+4. Giữ lại các candidate đã được người dùng ghim (pinned=true).
+5. Tổng thời lượng các segment phải sát mục tiêu ${params.targetDurationSeconds}s (sai số ±12%).
+
+HƯỚNG DẪN CHẾ ĐỘ "${params.editMode}":
+${modeDirectives[params.editMode] || modeDirectives.smart_auto}`;
 
   const userPrompt = `Chế độ biên tập: ${params.editMode}
-Yêu cầu bổ sung của người dùng: ${params.customPrompt || 'Không có'}
+Yêu cầu bổ sung của người dùng: ${params.customPrompt || 'Không có (hãy tự chủ động cắt bỏ cảnh thừa và tái cấu trúc kịch bản hấp dẫn nhất)'}
 Mục tiêu thời lượng: ${params.targetDurationSeconds} giây
 Tỷ lệ khung hình: ${params.outputConfig.aspectRatio}
 Ngôn ngữ lời bình: ${params.outputConfig.narrationLanguage} (${params.outputConfig.voiceStyle}, ${params.outputConfig.voiceGender})
 Tóm tắt video: ${params.analysis?.summary || 'Chưa có tóm tắt'}
 
-Danh sách ứng viên phân đoạn (tất cả <= 8.0s):
-${candidateRows.slice(0, 90).join('\n')}
+Danh sách ứng viên phân đoạn trải đều toàn bộ video (tất cả <= 8.0s):
+${candidateRows.join('\n')}
 
-Hãy lập kế hoạch biên tập (structure: MỞ ĐẦU, DIỄN BIẾN, CAO TRÀO, KẾT THÚC) và trả về orderedSelection.`;
+Hãy lập kế hoạch biên tập (structure: HOOK/MỞ ĐẦU, DIỄN BIẾN, CAO TRÀO, KẾT THÚC), ghi rõ các scene bị loại trong rejectedSceneIds và trả về orderedSelection đã được chọn lọc, cắt gọn và sắp xếp lại kịch bản.`;
 
   const responseSchemaHint = {
     type: 'OBJECT',
