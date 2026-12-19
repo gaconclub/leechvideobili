@@ -1,3 +1,5 @@
+import type { BatchLocalizationConfig } from './bilibili';
+
 export const CI_RE_MAX_SOURCE_SEGMENT_DURATION = 8.0;
 
 export type CiReProjectStatus =
@@ -476,6 +478,7 @@ export interface CiReProject {
   audioMixConfig: CiReAudioMixConfig;
   subtitleStyle: CiReSubtitleStyle;
   postProcess?: CiRePostProcessConfig;
+  localizationConfig?: BatchLocalizationConfig;
   analysisResult: CiReAnalysisResult | null;
   scenes: CiReSceneSegment[];
   creativePlan: CiReCreativePlan | null;

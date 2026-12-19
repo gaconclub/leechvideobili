@@ -5,6 +5,7 @@ import {
   Download,
   Film,
   Image as ImageIcon,
+  Languages,
   Loader2,
   Play,
   RefreshCw,
@@ -16,13 +17,13 @@ import {
 import {
   CI_RE_DEFAULT_POST_PROCESS,
   type CiReLogoPosition,
-  type CiReMirrorMode,
   type CiRePostProcessConfig,
   type CiReProject,
   type CiReRenderJob,
   type CiReWatermarkMode,
 } from '../../../types/ciRe';
-import type { CustomLogoConfig } from '../../../types/bilibili';
+import { BATCH_DUB_LANGUAGES, type CustomLogoConfig } from '../../../types/bilibili';
+import { VideoTransformEditor } from '../../VideoTransformModal';
 
 interface CiReRenderExportTabProps {
   project: CiReProject;
@@ -32,6 +33,7 @@ interface CiReRenderExportTabProps {
   onCancelJob: (jobId: string) => void;
   onRunQc: () => void;
   onUpdatePostProcess?: (patch: Partial<CiRePostProcessConfig>) => void;
+  onOpenAudioTab?: () => void;
   defaultCustomLogo?: CustomLogoConfig;
   busyAction: string;
 }
@@ -44,6 +46,7 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
   onCancelJob,
   onRunQc,
   onUpdatePostProcess,
+  onOpenAudioTab,
   defaultCustomLogo,
   busyAction,
 }) => {
@@ -120,8 +123,32 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-              <label className="space-y-1">
+            {/* Full Biến Đổi Khung Hình editor (live preview, speed/zoom presets, mirror) */}
+            <VideoTransformEditor
+              config={{
+                speed: pp.speed,
+                mirror: pp.mirror,
+                zoomPercent: pp.zoomPercent,
+              }}
+              onChange={(nextTransform) =>
+                onUpdatePostProcess({
+                  speed: nextTransform.speed,
+                  mirror: nextTransform.mirror,
+                  zoomPercent: nextTransform.zoomPercent,
+                })
+              }
+              onReset={() =>
+                onUpdatePostProcess({
+                  speed: 1.0,
+                  mirror: 'none',
+                  zoomPercent: 100,
+                })
+              }
+              showResetButton={true}
+            />
+
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+              <label className="space-y-1 block max-w-xs">
                 <span className="text-[11px] text-slate-500">Xóa logo gốc (Delogo)</span>
                 <select
                   value={pp.watermarkMode}
@@ -135,51 +162,6 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
                   <option value="bottom-right">Góc dưới phải</option>
                   <option value="bottom-left">Góc dưới trái</option>
                 </select>
-              </label>
-
-              <label className="space-y-1">
-                <span className="text-[11px] text-slate-500">Lật gương khung hình</span>
-                <select
-                  value={pp.mirror}
-                  onChange={(e) => onUpdatePostProcess({ mirror: e.target.value as CiReMirrorMode })}
-                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
-                >
-                  <option value="none">Không lật</option>
-                  <option value="horizontal">Lật ngang (Horizontal)</option>
-                  <option value="vertical">Lật dọc (Vertical)</option>
-                </select>
-              </label>
-
-              <label className="space-y-1">
-                <div className="flex justify-between text-[11px]">
-                  <span className="text-slate-500">Zoom khung hình</span>
-                  <span className="font-mono font-semibold text-orange-500">{pp.zoomPercent}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={50}
-                  max={150}
-                  step={1}
-                  value={pp.zoomPercent}
-                  onChange={(e) => onUpdatePostProcess({ zoomPercent: Number(e.target.value) })}
-                  className="w-full accent-orange-500"
-                />
-              </label>
-
-              <label className="space-y-1">
-                <div className="flex justify-between text-[11px]">
-                  <span className="text-slate-500">Tốc độ video &amp; âm thanh</span>
-                  <span className="font-mono font-semibold text-orange-500">{pp.speed.toFixed(2)}x</span>
-                </div>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={2.0}
-                  step={0.05}
-                  value={pp.speed}
-                  onChange={(e) => onUpdatePostProcess({ speed: Number(e.target.value) })}
-                  className="w-full accent-orange-500"
-                />
               </label>
             </div>
 
@@ -345,6 +327,33 @@ export const CiReRenderExportTab: React.FC<CiReRenderExportTabProps> = ({
               )}
             </div>
           </div>
+
+          {project.localizationConfig?.enabled && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Languages className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  Đang bật <strong>Sub · Dịch · Lồng tiếng đầy đủ</strong> (
+                  {BATCH_DUB_LANGUAGES.find((l) => l.code === project.localizationConfig?.targetLanguage)?.short ||
+                    project.localizationConfig.targetLanguage.toUpperCase()}{' '}
+                  · {project.localizationConfig.aiBrainMode} · giọng{' '}
+                  {project.localizationConfig.voiceEngine === 'vieneu'
+                    ? 'VieNeu'
+                    : project.localizationConfig.voiceName}{' '}
+                  · {project.localizationConfig.subtitleStyle}) — gộp chung 1 lần render cuối cùng.
+                </span>
+              </div>
+              {onOpenAudioTab && (
+                <button
+                  type="button"
+                  onClick={onOpenAudioTab}
+                  className="text-[11px] font-semibold underline shrink-0 cursor-pointer"
+                >
+                  Chỉnh sửa
+                </button>
+              )}
+            </div>
+          )}
 
           {activeJob && (
             <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-3 space-y-2">

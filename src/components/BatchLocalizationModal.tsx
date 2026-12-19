@@ -171,6 +171,10 @@ export interface BatchLocalizationEditorProps {
   active?: boolean;
   liveSync?: boolean;
   wideLayout?: boolean;
+  masterToggleTitle?: string;
+  masterToggleDesc?: string;
+  hideAspectRatio?: boolean;
+  aspectRatioHint?: string;
   onChange: (config: BatchLocalizationConfig) => void;
   onClose?: () => void;
 }
@@ -206,6 +210,10 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
   active = true,
   liveSync = false,
   wideLayout = false,
+  masterToggleTitle,
+  masterToggleDesc,
+  hideAspectRatio = false,
+  aspectRatioHint,
   onChange,
   onClose,
 }) => {
@@ -679,60 +687,67 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
         {/* Section 1: Aspect Ratio + Chinese Hardsub Removal + Live Preview */}
         <div className="rounded-xl bg-slate-50/70 dark:bg-[#0c1021]/70 border border-slate-200 dark:border-slate-400/20 p-4 space-y-4">
           {/* Output Aspect Ratio */}
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
-                <Maximize2 className="w-4 h-4 text-violet-600 dark:text-violet-300" />
-                <span>Khung hình đầu ra</span>
+          {!hideAspectRatio ? (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                  <Maximize2 className="w-4 h-4 text-violet-600 dark:text-violet-300" />
+                  <span>Khung hình đầu ra</span>
+                </div>
+                {draft.aspectRatio !== 'original' && (
+                  <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-400/20 overflow-hidden text-[11px]">
+                    {(
+                      [
+                        { id: 'blur_pad', label: 'Giữ đủ hình (Nền mờ)' },
+                        { id: 'cover', label: 'Lấp đầy (Cắt vừa)' },
+                      ] as { id: BatchAspectFitMode; label: string }[]
+                    ).map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => updateDraft((prev) => ({ ...prev, aspectFitMode: mode.id }))}
+                        className={`px-2.5 py-1 font-medium transition cursor-pointer ${
+                          draft.aspectFitMode === mode.id
+                            ? 'bg-violet-600 text-white'
+                            : 'bg-white dark:bg-[#131a35] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5'
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-              {draft.aspectRatio !== 'original' && (
-                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-400/20 overflow-hidden text-[11px]">
-                  {(
-                    [
-                      { id: 'blur_pad', label: 'Giữ đủ hình (Nền mờ)' },
-                      { id: 'cover', label: 'Lấp đầy (Cắt vừa)' },
-                    ] as { id: BatchAspectFitMode; label: string }[]
-                  ).map((mode) => (
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {ASPECT_RATIO_OPTIONS.map((opt) => {
+                  const active = draft.aspectRatio === opt.value;
+                  return (
                     <button
-                      key={mode.id}
+                      key={opt.value}
                       type="button"
-                      onClick={() => updateDraft((prev) => ({ ...prev, aspectFitMode: mode.id }))}
-                      className={`px-2.5 py-1 font-medium transition cursor-pointer ${
-                        draft.aspectFitMode === mode.id
-                          ? 'bg-violet-600 text-white'
-                          : 'bg-white dark:bg-[#131a35] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5'
+                      onClick={() => updateDraft((prev) => ({ ...prev, aspectRatio: opt.value }))}
+                      className={`px-3 py-2 rounded-xl border text-left transition cursor-pointer ${
+                        active
+                          ? 'bg-amber-500/15 border-amber-400 text-amber-700 dark:text-amber-300'
+                          : 'bg-white dark:bg-[#131a35]/80 border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-400/40'
                       }`}
                     >
-                      {mode.label}
+                      <div className="text-xs font-bold font-mono">{opt.label}</div>
+                      <div className="text-[10px] opacity-75">{opt.sub}</div>
                     </button>
-                  ))}
-                </div>
-              )}
+                  );
+                })}
+              </div>
             </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {ASPECT_RATIO_OPTIONS.map((opt) => {
-                const active = draft.aspectRatio === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => updateDraft((prev) => ({ ...prev, aspectRatio: opt.value }))}
-                    className={`px-3 py-2 rounded-xl border text-left transition cursor-pointer ${
-                      active
-                        ? 'bg-amber-500/15 border-amber-400 text-amber-700 dark:text-amber-300'
-                        : 'bg-white dark:bg-[#131a35]/80 border-slate-200 dark:border-slate-400/20 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-400/40'
-                    }`}
-                  >
-                    <div className="text-xs font-bold font-mono">{opt.label}</div>
-                    <div className="text-[10px] opacity-75">{opt.sub}</div>
-                  </button>
-                );
-              })}
+          ) : aspectRatioHint ? (
+            <div className="flex items-center gap-2 rounded-lg bg-orange-500/10 border border-orange-500/25 px-3 py-2 text-[11px] text-orange-700 dark:text-orange-300">
+              <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{aspectRatioHint}</span>
             </div>
-          </div>
+          ) : null}
 
-          <div className="border-t border-slate-200/80 dark:border-slate-400/15 pt-3.5 space-y-3">
+          <div className={`${!hideAspectRatio || aspectRatioHint ? 'border-t border-slate-200/80 dark:border-slate-400/15 pt-3.5' : ''} space-y-3`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
                 <Eraser className="w-4 h-4 text-cyan-600 dark:text-cyan-300" />
@@ -1789,10 +1804,10 @@ export const BatchLocalizationEditor: React.FC<BatchLocalizationEditorProps> = (
       <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 dark:bg-[#0c1021] border border-slate-200 dark:border-slate-400/20 px-4 py-3">
         <div>
           <div className="text-xs font-bold text-slate-900 dark:text-white">
-            Kích hoạt xử lý Việt hóa / Đa ngôn ngữ khi tải hàng loạt
+            {masterToggleTitle || 'Kích hoạt xử lý Việt hóa / Đa ngôn ngữ khi tải hàng loạt'}
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-            Áp dụng cho mọi video định dạng MP4 / MKV / WEBM sau khi tải xong từ hàng đợi.
+            {masterToggleDesc || 'Áp dụng cho mọi video định dạng MP4 / MKV / WEBM sau khi tải xong từ hàng đợi.'}
           </p>
         </div>
         <label className="ios-switch shrink-0">

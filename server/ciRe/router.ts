@@ -5,6 +5,7 @@ import express, { type Request, type Response } from 'express';
 import { derivativeJobs, getStudioAsset, listStudioLibraryVideos } from '../derivative';
 import { detectAvailableHwH264Encoder } from '../ffmpegUtils';
 import { detectLocalAiStatus } from '../localAi';
+import { normalizeBatchLocalizationConfig } from '../batchLocalization';
 import {
   browseCiLocalDirectory,
   getCiLocalFsCapabilities,
@@ -488,6 +489,9 @@ export function createCiReRouter(deps?: CiReRouterDeps): express.Router {
           throw new Error('Ảnh logo vượt quá dung lượng cho phép (~3MB).');
         }
         p.postProcess = merged;
+      }
+      if (body.localizationConfig && typeof body.localizationConfig === 'object') {
+        p.localizationConfig = normalizeBatchLocalizationConfig(body.localizationConfig);
       }
     });
     if (!project) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Không tìm thấy dự án CI-RE.');

@@ -13,6 +13,7 @@ import {
   type CiReProjectLog,
   type CiReRenderJob,
 } from '../../src/types/ciRe';
+import { DEFAULT_BATCH_LOCALIZATION } from '../../src/types/bilibili';
 
 export const CI_RE_DATA_ROOT = path.resolve(process.cwd(), 'data', 'ci_re');
 export const CI_RE_STORE_FILE = path.join(CI_RE_DATA_ROOT, 'store.json');
@@ -228,6 +229,7 @@ export function createCiReProject(input?: {
     audioMixConfig: { ...CI_RE_DEFAULT_AUDIO_MIX },
     subtitleStyle: { ...CI_RE_DEFAULT_SUBTITLE_STYLE },
     postProcess: { ...CI_RE_DEFAULT_POST_PROCESS },
+    localizationConfig: { ...DEFAULT_BATCH_LOCALIZATION, enabled: false },
     analysisResult: null,
     scenes: [],
     creativePlan: null,
