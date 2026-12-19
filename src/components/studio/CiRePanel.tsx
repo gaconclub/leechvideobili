@@ -85,6 +85,7 @@ import { CiReTimelineEditor } from './ci-re/CiReTimelineEditor';
 import { CiReAudioSubtitleTab } from './ci-re/CiReAudioSubtitleTab';
 import { CiReRenderExportTab } from './ci-re/CiReRenderExportTab';
 import { parseUrlsFromText } from '../../utils/formatters';
+import { DEFAULT_BATCH_LOCALIZATION } from '../../types/bilibili';
 
 type WorkspaceTab = 'scenes' | 'timeline' | 'plan' | 'audio' | 'render' | 'logs';
 
@@ -380,6 +381,31 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
     }
   };
 
+  const patchTimerRef = useRef<number | null>(null);
+  const pendingPatchRef = useRef<Parameters<typeof updateCiReProjectApi>[1]>({});
+  const pendingPatchProjectIdRef = useRef<string | null>(null);
+
+  const flushPendingPatch = async (expectedProjectId?: string) => {
+    const targetId = pendingPatchProjectIdRef.current;
+    const payload = pendingPatchRef.current;
+    if (!targetId || Object.keys(payload).length === 0) return;
+    if (patchTimerRef.current !== null) {
+      window.clearTimeout(patchTimerRef.current);
+      patchTimerRef.current = null;
+    }
+    pendingPatchRef.current = {};
+    pendingPatchProjectIdRef.current = null;
+    try {
+      const updated = await updateCiReProjectApi(targetId, payload);
+      if (!expectedProjectId || updated.id === expectedProjectId) {
+        setActiveProject((prev) => (prev && prev.id === updated.id ? updated : prev));
+      }
+      setProjects((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+    } catch (err: any) {
+      flash('err', String(err?.message || err));
+    }
+  };
+
   const patchProject = async (patch: Parameters<typeof updateCiReProjectApi>[1]) => {
     if (!activeProject) return;
     try {
@@ -389,6 +415,24 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
     } catch (err: any) {
       flash('err', String(err?.message || err));
     }
+  };
+
+  // Optimistically updates local state immediately and debounces PATCH calls during rapid slider drags
+  const debouncedPatchProject = (patch: Parameters<typeof updateCiReProjectApi>[1]) => {
+    if (!activeProject) return;
+    const targetId = activeProject.id;
+    if (pendingPatchProjectIdRef.current && pendingPatchProjectIdRef.current !== targetId) {
+      void flushPendingPatch();
+    }
+    setActiveProject((prev) => (prev && prev.id === targetId ? { ...prev, ...patch } : prev));
+    pendingPatchProjectIdRef.current = targetId;
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
+    if (patchTimerRef.current !== null) {
+      window.clearTimeout(patchTimerRef.current);
+    }
+    patchTimerRef.current = window.setTimeout(() => {
+      void flushPendingPatch(targetId);
+    }, 220);
   };
 
   const ensureProjectExists = async (): Promise<CiReProject> => {
@@ -876,6 +920,7 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
     setBusyAction('render');
     setBanner(null);
     try {
+      await flushPendingPatch(activeProject.id);
       const job = await startCiReRenderApi(activeProject.id);
       setJobs((prev) => [job, ...prev]);
       setTab('render');
@@ -1759,6 +1804,26 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                   />
                   <span className="text-slate-700 dark:text-slate-200">Bật lời bình / lồng tiếng</span>
                 </label>
+                <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setTab('audio')}
+                    className={`px-2 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer ${
+                      activeProject.localizationConfig?.enabled
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-orange-400'
+                    }`}
+                  >
+                    Sub · Dịch · Lồng tiếng{activeProject.localizationConfig?.enabled ? ' (Đang bật)' : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab('render')}
+                    className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-orange-400 transition cursor-pointer"
+                  >
+                    Biến đổi khung hình &amp; Logo
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1772,8 +1837,14 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                     { id: 'scenes', label: `Thư viện cảnh (${activeProject.scenes.length})`, icon: Sparkles },
                     { id: 'timeline', label: `Timeline & EDL (${activeProject.edl?.segments.length || 0})`, icon: Scissors },
                     { id: 'plan', label: 'Kế hoạch dựng', icon: Wand2 },
-                    { id: 'audio', label: 'Lời bình & Phụ đề', icon: Mic },
-                    { id: 'render', label: 'Render & QC', icon: Film },
+                    {
+                      id: 'audio',
+                      label: activeProject.localizationConfig?.enabled
+                        ? 'Sub · Dịch · Lồng tiếng ●'
+                        : 'Sub · Dịch · Lồng tiếng',
+                      icon: Mic,
+                    },
+                    { id: 'render', label: 'Biến đổi & Render', icon: Film },
                     { id: 'logs', label: `Nhật ký (${logs.length})`, icon: FileText },
                   ] as Array<{ id: WorkspaceTab; label: string; icon: React.ComponentType<any> }>
                 ).map((t) => {
@@ -1904,15 +1975,21 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                   outputConfig={activeProject.outputConfig}
                   audioMixConfig={activeProject.audioMixConfig}
                   subtitleStyle={activeProject.subtitleStyle}
+                  localizationConfig={
+                    activeProject.localizationConfig || { ...DEFAULT_BATCH_LOCALIZATION, enabled: false }
+                  }
                   narrationSegments={activeProject.narrationSegments}
                   subtitleCues={activeProject.subtitleCues}
                   capabilities={capabilities}
                   busyAction={busyAction}
                   onUpdateAudioMix={(patch) =>
-                    void patchProject({ audioMixConfig: { ...activeProject.audioMixConfig, ...patch } })
+                    debouncedPatchProject({ audioMixConfig: { ...activeProject.audioMixConfig, ...patch } })
                   }
                   onUpdateSubtitleStyle={(patch) =>
                     void updateCiReSubtitlesApi(activeProject.id, { subtitleStyle: patch }).then((p) => setActiveProject(p))
+                  }
+                  onUpdateLocalization={(cfg) =>
+                    debouncedPatchProject({ localizationConfig: cfg })
                   }
                   onGenerateScript={async () => {
                     setBusyAction('script');
@@ -1968,8 +2045,9 @@ export const CiRePanel: React.FC<CiRePanelProps> = ({
                   jobs={jobs}
                   busyAction={busyAction}
                   defaultCustomLogo={defaultCustomLogo}
+                  onOpenAudioTab={() => setTab('audio')}
                   onUpdatePostProcess={(patch) =>
-                    void patchProject({
+                    debouncedPatchProject({
                       postProcess: {
                         ...(activeProject.postProcess || {
                           watermarkMode: 'none',

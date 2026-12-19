@@ -1,5 +1,13 @@
 [
   {
+    "version": "1.0.96",
+    "date": "19/12/2026",
+    "title": "feat(ci-re): add batch localization config to CI-RE projects",
+    "changes": [
+      "feat(ci-re): add batch localization config to CI-RE projects"
+    ]
+  },
+  {
     "version": "1.0.95",
     "date": "19/12/2026",
     "title": "feat(ai): add image support and visual scene curve analysis",
@@ -158,16 +166,6 @@
       "Tự động tạo và cho phép chỉnh sửa Timeline phân cảnh theo từng giây (1s–3s, 4s–6s...) trong Chi tiết đạo diễn, ưu tiên truyền đầy đủ sang AI Muse.",
       "Tách bạch Lời thoại nhân vật (lip-sync khẩu hình trực tiếp) và Lồng tiếng dẫn chuyện, kèm công tắc BẬT/TẮT Lồng tiếng nhanh ở Bước 1 & Bước 2.",
       "Nâng cấp Hồ sơ đồng bộ 5 thành phần độc lập cho từng nhân vật (1..N) và bổ sung tính năng AI tự phân tích tất cả nhân vật."
-    ]
-  },
-  {
-    "version": "1.0.8",
-    "date": "20/11/2026",
-    "title": "Học phong cách từ video mẫu & Tối ưu bám sát ảnh phân cảnh AI",
-    "changes": [
-      "Bổ sung chức năng Học phong cách từ video mẫu (link YouTube, TikTok, Facebook, Douyin hoặc tải file video) để áp dụng đồng bộ cho dự án Studio.",
-      "Cải thiện AI tạo ảnh phân cảnh bám sát vào Mô tả nội dung (diễn biến chính của cảnh), hỗ trợ xóa ảnh đã tạo và ưu tiên ảnh tải lên làm ảnh chính.",
-      "Tối ưu cơ chế tự động thử lại và chuyển đổi mô hình Gemini dự phòng khi máy chủ AI quá tải (503/504)."
     ]
   }
 ]

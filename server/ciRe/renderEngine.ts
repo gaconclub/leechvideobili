@@ -23,6 +23,10 @@ import { MAX_SOURCE_SEGMENT_DURATION, roundSec, validateEdl } from './edlValidat
 import { probeSourceVideo } from './mediaService';
 import { reviewRenderedQualityWithAi } from './aiAdapter';
 import {
+  applyBatchLocalizationToVideo,
+  normalizeBatchLocalizationConfig,
+} from '../batchLocalization';
+import {
   appendCiReLog,
   ensureCiReProjectDirs,
   ensureUniqueOutputPath,
@@ -35,6 +39,7 @@ import {
 } from './store';
 
 const activeRenderProcs = new Map<string, ChildProcess>();
+const activeRenderAborts = new Map<string, AbortController>();
 const cancelledJobs = new Set<string>();
 
 function runFfmpegStep(params: {
@@ -257,6 +262,15 @@ export function cancelCiReRenderJob(jobId: string): CiReRenderJob | null {
   const job = getCiReJob(jobId);
   if (!job) return null;
   cancelledJobs.add(jobId);
+  const abortCtrl = activeRenderAborts.get(jobId);
+  if (abortCtrl) {
+    try {
+      abortCtrl.abort(new Error('JOB_ABORTED'));
+    } catch {
+      // ignore
+    }
+    activeRenderAborts.delete(jobId);
+  }
   const proc = activeRenderProcs.get(jobId);
   if (proc) {
     try {
@@ -360,9 +374,14 @@ async function executeRenderJob(jobId: string): Promise<void> {
     });
   };
 
+  const abortCtrl = new AbortController();
+  activeRenderAborts.set(jobId, abortCtrl);
+  const useFullLocalization = Boolean(project.localizationConfig?.enabled);
+
   try {
-    await withFfmpegEncodeLock(async () => {
-      if (cancelledJobs.has(jobId)) return;
+    // Phase 1 (inside encode lock): Cut EDL segments (<=8s each) and concat into joinedPath
+    const phase1 = await withFfmpegEncodeLock(async () => {
+      if (cancelledJobs.has(jobId)) return null;
 
       // Re-validate EDL right before FFmpeg execution
       const val = validateEdl(project.edl!, project.sourceVideo!.metadata?.durationSec);
@@ -438,6 +457,8 @@ async function executeRenderJob(jobId: string): Promise<void> {
         ];
 
         const srcVol = (() => {
+          // Preserve full intelligible source audio when full Sub · Dịch · Lồng tiếng pipeline will analyze & mix it
+          if (useFullLocalization) return 1.0;
           const mode = project.audioMixConfig.sourceAudioMode;
           if (mode === 'mute') return 0;
           if (mode === 'reduce') return Math.min(0.35, Number(project.audioMixConfig.sourceVolume ?? 0.25));
@@ -481,7 +502,7 @@ async function executeRenderJob(jobId: string): Promise<void> {
           totalDurationSec: segDur,
           timeoutMs: 120_000,
         });
-        if (segRes.cancelled) return;
+        if (segRes.cancelled) return null;
         if (segRes.code !== 0 || !fs.existsSync(segOut)) {
           throw new Error(`Lỗi cắt đoạn ${seg.segmentId}: ${segRes.stderr.slice(-260)}`);
         }
@@ -501,7 +522,7 @@ async function executeRenderJob(jobId: string): Promise<void> {
         });
       }
 
-      if (cancelledJobs.has(jobId)) return;
+      if (cancelledJobs.has(jobId)) return null;
 
       // Concatenate normalized segments
       updateJob({ progressPct: 72, stageLabel: 'Đang ghép nối các phân đoạn timeline...' });
@@ -517,279 +538,360 @@ async function executeRenderJob(jobId: string): Promise<void> {
         args: ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', concatListPath, '-c', 'copy', joinedPath],
         timeoutMs: 180_000,
       });
-      if (concatRes.cancelled) return;
+      if (concatRes.cancelled) return null;
       if (concatRes.code !== 0 || !fs.existsSync(joinedPath)) {
         throw new Error(`Lỗi ghép nối phân đoạn: ${concatRes.stderr.slice(-260)}`);
       }
 
-      // Final pass: mix narration TTS (if ready), optional BGM, fade/loudnorm,
-      // then apply CI-RE final-pass options: delogo (watermark), mirror, zoom, custom logo, burn subtitles, speed
-      const pp = { ...CI_RE_DEFAULT_POST_PROCESS, ...(project.postProcess || {}) };
-      const readyNarration = project.outputConfig.enableNarration
-        ? (project.narrationSegments || []).filter(
-            (n) =>
-              n.status === 'ready' &&
-              n.audioFileName &&
-              fs.existsSync(path.join(getCiReProjectDir(projectId, 'audio'), n.audioFileName))
-          )
-        : [];
+      return { edl, W, H, fps, videoCodecArgs, joinedPath };
+    });
 
-      const bgmValid =
-        project.audioMixConfig.bgmEnabled &&
-        project.audioMixConfig.bgmPath &&
-        fs.existsSync(project.audioMixConfig.bgmPath);
+    if (!phase1 || cancelledJobs.has(jobId)) return;
+    const { edl, W, H, fps, videoCodecArgs, joinedPath } = phase1;
 
-      const subtitlePath =
-        project.outputConfig.enableSubtitles &&
-        project.activeSubtitleFile?.path &&
-        fs.existsSync(project.activeSubtitleFile.path)
-          ? project.activeSubtitleFile.path
-          : null;
+    // Shared post-process prep (delogo, mirror, zoom, speed, custom logo)
+    const pp = { ...CI_RE_DEFAULT_POST_PROCESS, ...(project.postProcess || {}) };
+    let delogoFilter: string | null = null;
+    if (pp.watermarkMode && pp.watermarkMode !== 'none') {
+      delogoFilter =
+        pp.watermarkMode === 'auto'
+          ? await detectAutoWatermarkCorner(joinedPath, W, H)
+          : buildCiReDelogoFilter(pp.watermarkMode, W, H);
+    }
 
-      let delogoFilter: string | null = null;
-      if (pp.watermarkMode && pp.watermarkMode !== 'none') {
-        delogoFilter =
-          pp.watermarkMode === 'auto'
-            ? await detectAutoWatermarkCorner(joinedPath, W, H)
-            : buildCiReDelogoFilter(pp.watermarkMode, W, H);
+    const hasMirror = pp.mirror === 'horizontal' || pp.mirror === 'vertical';
+    const zoomPct = Math.max(50, Math.min(150, Math.round(Number(pp.zoomPercent) || 100)));
+    const hasZoom = Math.abs(zoomPct - 100) >= 1;
+    const speedVal = Math.max(0.5, Math.min(2.0, Number(pp.speed) || 1));
+    const hasSpeed = Math.abs(speedVal - 1) >= 0.02;
+
+    let customLogoPath: string | null = null;
+    if (
+      pp.customLogoEnabled &&
+      pp.customLogoDataUrl &&
+      pp.customLogoDataUrl.startsWith('data:image/')
+    ) {
+      try {
+        const commaIdx = pp.customLogoDataUrl.indexOf(',');
+        const rawBase64 = commaIdx >= 0 ? pp.customLogoDataUrl.slice(commaIdx + 1) : '';
+        if (rawBase64) {
+          customLogoPath = path.join(runTmpDir, 'custom_logo.png');
+          fs.writeFileSync(customLogoPath, Buffer.from(rawBase64, 'base64'));
+        }
+      } catch {
+        customLogoPath = null;
       }
+    }
 
-      const hasMirror = pp.mirror === 'horizontal' || pp.mirror === 'vertical';
-      const zoomPct = Math.max(50, Math.min(150, Math.round(Number(pp.zoomPercent) || 100)));
-      const hasZoom = Math.abs(zoomPct - 100) >= 1;
-      const speedVal = Math.max(0.5, Math.min(2.0, Number(pp.speed) || 1));
-      const hasSpeed = Math.abs(speedVal - 1) >= 0.02;
+    const desiredName = `${project.name.replace(/[^\w\u00C0-\u024F\u1EA0-\u1EF9-]+/g, '_').slice(0, 40)}_${project.outputConfig.aspectRatio.replace(':', 'x')}.mp4`;
+    const uniqueOut = ensureUniqueOutputPath(projectId, desiredName);
+    const tmpFinalPath = path.join(runTmpDir, 'final_output.mp4');
 
-      let customLogoPath: string | null = null;
-      if (
-        pp.customLogoEnabled &&
-        pp.customLogoDataUrl &&
-        pp.customLogoDataUrl.startsWith('data:image/')
-      ) {
-        try {
-          const commaIdx = pp.customLogoDataUrl.indexOf(',');
-          const rawBase64 = commaIdx >= 0 ? pp.customLogoDataUrl.slice(commaIdx + 1) : '';
-          if (rawBase64) {
-            customLogoPath = path.join(runTmpDir, 'custom_logo.png');
-            fs.writeFileSync(customLogoPath, Buffer.from(rawBase64, 'base64'));
-          }
-        } catch {
-          customLogoPath = null;
-        }
-      }
-
-      const hasVideoPostProcess =
-        Boolean(delogoFilter) || hasMirror || hasZoom || hasSpeed || Boolean(customLogoPath);
-      const needsVideoReencode = Boolean(subtitlePath) || hasVideoPostProcess;
-      const needsFinalPass =
-        readyNarration.length > 0 ||
-        bgmValid ||
-        needsVideoReencode ||
-        project.audioMixConfig.normalizeAudio;
-
-      const desiredName = `${project.name.replace(/[^\w\u00C0-\u024F\u1EA0-\u1EF9-]+/g, '_').slice(0, 40)}_${project.outputConfig.aspectRatio.replace(':', 'x')}.mp4`;
-      const uniqueOut = ensureUniqueOutputPath(projectId, desiredName);
-      const tmpFinalPath = path.join(runTmpDir, 'final_output.mp4');
-
-      if (!needsFinalPass) {
-        fs.copyFileSync(joinedPath, tmpFinalPath);
-      } else {
-        updateJob({
-          progressPct: 82,
-          stageLabel: hasVideoPostProcess
-            ? 'Đang trộn âm thanh, phụ đề, xóa/chèn logo, biến đổi khung hình & hoàn thiện MP4...'
-            : 'Đang trộn lời bình, phụ đề & hoàn thiện MP4...',
-        });
-        const finalArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-i', joinedPath];
-        const filterParts: string[] = [];
-        const audioMixLabels: string[] = ['[0:a]'];
-        let inputIdx = 1;
-
-        for (const nar of readyNarration) {
-          const narPath = path.join(getCiReProjectDir(projectId, 'audio'), nar.audioFileName);
-          finalArgs.push('-i', narPath);
-          const delayMs = Math.max(0, Math.round(nar.startSec * 1000));
-          const lbl = `[nar${inputIdx}]`;
-          const nVol = Math.max(0.1, Math.min(1.5, Number(project.audioMixConfig.narrationVolume ?? 1.0)));
-          filterParts.push(
-            `[${inputIdx}:a]volume=${nVol.toFixed(2)},adelay=${delayMs}|${delayMs},aformat=sample_rates=48000:channel_layouts=stereo${lbl}`
-          );
-          audioMixLabels.push(lbl);
-          inputIdx += 1;
-        }
-
-        if (bgmValid) {
-          finalArgs.push('-stream_loop', '-1', '-i', project.audioMixConfig.bgmPath);
-          const bVol = Math.max(0.02, Math.min(0.8, Number(project.audioMixConfig.bgmVolume ?? 0.2)));
-          const lbl = `[bgm${inputIdx}]`;
-          filterParts.push(
-            `[${inputIdx}:a]volume=${bVol.toFixed(2)},atrim=0:${Math.max(1, edl.actualDurationSeconds).toFixed(2)},aformat=sample_rates=48000:channel_layouts=stereo${lbl}`
-          );
-          audioMixLabels.push(lbl);
-          inputIdx += 1;
-        }
-
-        let logoInputIdx: number | null = null;
-        if (customLogoPath) {
-          logoInputIdx = inputIdx;
-          finalArgs.push('-i', customLogoPath);
-          inputIdx += 1;
-        }
-
-        const speedAudioSuffix = hasSpeed ? `,${buildCiReAtempoFilter(speedVal)}` : '';
-        if (audioMixLabels.length > 1) {
-          const norm = project.audioMixConfig.normalizeAudio ? ',loudnorm=I=-16:TP=-1.5:LRA=11' : '';
-          filterParts.push(
-            `${audioMixLabels.join('')}amix=inputs=${audioMixLabels.length}:duration=first:dropout_transition=2${norm}${speedAudioSuffix}[aout]`
-          );
-        } else if (project.audioMixConfig.normalizeAudio) {
-          filterParts.push(`[0:a]loudnorm=I=-16:TP=-1.5:LRA=11${speedAudioSuffix}[aout]`);
-        } else if (hasSpeed) {
-          filterParts.push(`[0:a]${buildCiReAtempoFilter(speedVal)}[aout]`);
-        } else {
-          filterParts.push(`[0:a]anull[aout]`);
-        }
-
-        if (needsVideoReencode) {
-          const preSteps: string[] = ['setpts=PTS-STARTPTS'];
-          if (delogoFilter) {
-            preSteps.push(delogoFilter);
-          }
-          if (pp.mirror === 'horizontal') {
-            preSteps.push('hflip');
-          } else if (pp.mirror === 'vertical') {
-            preSteps.push('vflip');
-          }
-          if (hasZoom) {
-            const z = zoomPct / 100;
-            const sw = Math.max(2, Math.floor((W * z) / 2) * 2);
-            const sh = Math.max(2, Math.floor((H * z) / 2) * 2);
-            if (sw < W || sh < H) {
-              preSteps.push(`scale=${sw}:${sh},pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black`);
-            } else if (sw > W || sh > H) {
-              preSteps.push(`scale=${sw}:${sh},crop=${W}:${H}:(iw-ow)/2:(ih-oh)/2`);
-            }
-          }
-
-          let curVLabel = '[vpre]';
-          filterParts.push(`[0:v]${preSteps.join(',')}${curVLabel}`);
-
-          if (logoInputIdx !== null) {
-            const scalePct = Math.max(5, Math.min(40, Number(pp.customLogoScalePercent) || 15));
-            const targetLogoW = Math.max(24, Math.floor((W * (scalePct / 100)) / 2) * 2);
-            const margin = Math.max(0, Math.min(120, Math.round(Number(pp.customLogoMargin) || 24)));
-            const opacity = Math.max(0.2, Math.min(1.0, Number(pp.customLogoOpacity ?? 0.85)));
-            let overlayPos = `W-w-${margin}:H-h-${margin}`;
-            if (pp.customLogoPosition === 'top-right') overlayPos = `W-w-${margin}:${margin}`;
-            else if (pp.customLogoPosition === 'top-left') overlayPos = `${margin}:${margin}`;
-            else if (pp.customLogoPosition === 'bottom-left') overlayPos = `${margin}:H-h-${margin}`;
-            else if (pp.customLogoPosition === 'center') overlayPos = `(W-w)/2:(H-h)/2`;
-
-            filterParts.push(
-              `[${logoInputIdx}:v]scale=${targetLogoW}:-2,format=rgba,colorchannelmixer=aa=${opacity.toFixed(2)}[wm]`
-            );
-            filterParts.push(`${curVLabel}[wm]overlay=${overlayPos}:eof_action=repeat[vlogo]`);
-            curVLabel = '[vlogo]';
-          }
-
-          const postSteps: string[] = [];
-          if (subtitlePath) {
-            const esc = escapeFfmpegSubtitlePath(subtitlePath);
-            postSteps.push(
-              subtitlePath.toLowerCase().endsWith('.ass') ? `ass='${esc}'` : `subtitles='${esc}'`
-            );
-          }
-          if (hasSpeed) {
-            postSteps.push(`setpts=PTS/${speedVal.toFixed(4)}`);
-          }
-          postSteps.push('format=yuv420p');
-          filterParts.push(`${curVLabel}${postSteps.join(',')}[vout]`);
-        }
-
-        finalArgs.push('-filter_complex', filterParts.join(';'));
-        finalArgs.push('-map', needsVideoReencode ? '[vout]' : '0:v');
-        finalArgs.push('-map', '[aout]');
-
-        if (needsVideoReencode) {
-          finalArgs.push(...videoCodecArgs);
-        } else {
-          finalArgs.push('-c:v', 'copy');
-        }
-        finalArgs.push('-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', tmpFinalPath);
-
-        const expectedFinalDur = hasSpeed
-          ? Math.max(1, edl.actualDurationSeconds / speedVal)
-          : Math.max(1, edl.actualDurationSeconds);
-        const mixRes = await runFfmpegStep({
-          jobId,
-          args: finalArgs,
-          totalDurationSec: expectedFinalDur,
-          timeoutMs: 10 * 60 * 1000,
-          onProgress: (t) => {
-            const p = Math.min(94, 82 + Math.round((t / expectedFinalDur) * 12));
-            updateJob({ progressPct: p });
-          },
-        });
-        if (mixRes.cancelled) return;
-        if (mixRes.code !== 0 || !fs.existsSync(tmpFinalPath)) {
-          throw new Error(`Lỗi hoàn thiện âm thanh/phụ đề/hậu kỳ: ${mixRes.stderr.slice(-260)}`);
-        }
-      }
-
-      if (cancelledJobs.has(jobId)) return;
-
-      // Move finished file atomically into output/
-      fs.renameSync(tmpFinalPath, uniqueOut.filePath);
-      const outStat = fs.statSync(uniqueOut.filePath);
-      const outMeta = await probeSourceVideo(uniqueOut.filePath);
-
-      const outputFile: CiReOutputFile = {
-        id: generateCiReId('out'),
-        fileName: uniqueOut.fileName,
-        filePath: uniqueOut.filePath,
-        streamUrl: `/api/ci-re/projects/${projectId}/output/${encodeURIComponent(uniqueOut.fileName)}/stream`,
-        downloadUrl: `/api/ci-re/projects/${projectId}/output/${encodeURIComponent(uniqueOut.fileName)}/download`,
-        sizeBytes: outStat.size,
-        durationSec: outMeta.durationSec || edl.actualDurationSeconds,
-        resolution: outMeta.width && outMeta.height ? `${outMeta.width}x${outMeta.height}` : `${W}x${H}`,
-        aspectRatio: project.outputConfig.aspectRatio,
-        fps: outMeta.fps || fps,
-        videoCodec: outMeta.videoCodec || 'h264',
-        audioCodec: outMeta.audioCodec || 'aac',
-        qcStatus: 'pending',
-        createdAt: new Date().toISOString(),
+    // Phase 2A: Full Sub · Dịch · Lồng tiếng + Biến đổi khung hình + Logo/Delogo in ONE pass
+    // IMPORTANT: Called OUTSIDE withFfmpegEncodeLock because applyBatchLocalizationToVideo acquires it internally.
+    if (useFullLocalization && project.localizationConfig) {
+      const locConfig = {
+        ...normalizeBatchLocalizationConfig(project.localizationConfig),
+        enabled: true,
+        // Keep CI-RE's outputConfig.aspectRatio (already rendered at WxH in joinedPath)
+        aspectRatio: 'original' as const,
       };
-
-      updateJob(
-        {
-          status: 'completed',
-          progressPct: 96,
-          stageLabel: 'Render hoàn tất! Đang chạy kiểm tra chất lượng (QC)...',
-          processedSec: roundSec(outputFile.durationSec),
-          outputFileName: outputFile.fileName,
-          outputPath: outputFile.filePath,
-          finishedAt: new Date().toISOString(),
-        },
-        'Render hoàn tất! Đang kiểm tra chất lượng (QC)...'
+      updateJob({
+        progressPct: 74,
+        stageLabel: 'Khởi chạy Sub · Dịch · Lồng tiếng (Xóa sub gốc, OCR/Whisper, dịch, TTS, biến đổi khung hình)...',
+      });
+      appendCiReLog(
+        projectId,
+        'info',
+        'render',
+        `Áp dụng bộ xử lý Sub · Dịch · Lồng tiếng (${locConfig.aiBrainMode} · ${locConfig.targetLanguage} · giọng ${locConfig.voiceEngine} · sub=${locConfig.subRemoveMode}/${locConfig.subtitleStyle}) cùng biến đổi khung hình (${speedVal.toFixed(2)}x, mirror=${pp.mirror}, zoom=${zoomPct}%) ở bước render cuối.`
       );
 
-      updateCiReProject(projectId, (p) => {
-        p.outputFile = outputFile;
-        p.outputHistory = [outputFile, ...(p.outputHistory || [])].slice(0, 20);
-        p.activeRenderJobId = null;
-        p.status = 'quality_checking';
+      await applyBatchLocalizationToVideo({
+        inputVideoPath: joinedPath,
+        outputVideoPath: tmpFinalPath,
+        format: 'mp4',
+        videoTitle: project.name,
+        config: locConfig,
+        workDir: path.join(runTmpDir, 'loc_work'),
+        customLogoFile: customLogoPath,
+        customLogo: customLogoPath
+          ? {
+              enabled: true,
+              position: pp.customLogoPosition,
+              scalePercent: pp.customLogoScalePercent,
+              opacity: pp.customLogoOpacity,
+              margin: pp.customLogoMargin,
+            }
+          : undefined,
+        videoTransform: {
+          speed: speedVal,
+          mirror: pp.mirror,
+          zoomPercent: zoomPct,
+        },
+        watermarkDelogoFilter: delogoFilter,
+        onProgress: (rawPct, stepLabel) => {
+          const mapped = Math.min(95, Math.max(74, 74 + Math.round(((rawPct - 80) / 20) * 21)));
+          updateJob({
+            progressPct: Number.isFinite(mapped) ? mapped : 80,
+            stageLabel: stepLabel || 'Đang xử lý Sub · Dịch · Lồng tiếng...',
+          });
+        },
+        onStageProgress: (stage, pct, detail) => {
+          const labelMap: Record<string, string> = {
+            asr_ocr: 'Nhận dạng thoại & phụ đề gốc',
+            translate: 'Dịch đúng ngữ cảnh',
+            tts: 'Lồng tiếng AI khớp từng câu',
+            render: 'Ghép video hoàn chỉnh (1 lần mã hóa)',
+          };
+          const stageBase: Record<string, number> = { asr_ocr: 74, translate: 80, tts: 84, render: 90 };
+          const stageSpan: Record<string, number> = { asr_ocr: 6, translate: 4, tts: 6, render: 5 };
+          const mapped = Math.min(95, (stageBase[stage] || 75) + Math.round((Math.min(100, Math.max(0, pct)) / 100) * (stageSpan[stage] || 5)));
+          updateJob({
+            progressPct: mapped,
+            stageLabel: `${labelMap[stage] || stage}: ${detail || `${pct}%`}`,
+          });
+        },
+        signal: abortCtrl.signal,
       });
+    } else {
+      // Phase 2B (inside encode lock): Classic CI-RE final pass (narration TTS, optional BGM, delogo, mirror, zoom, custom logo, subtitles, speed)
+      await withFfmpegEncodeLock(async () => {
+        if (cancelledJobs.has(jobId)) return;
 
-      appendCiReLog(projectId, 'info', 'render', `Render thành công: ${outputFile.fileName} (${outputFile.durationSec.toFixed(1)}s, ${(outputFile.sizeBytes / (1024 * 1024)).toFixed(2)} MB).`);
+        const readyNarration = project.outputConfig.enableNarration
+          ? (project.narrationSegments || []).filter(
+              (n) =>
+                n.status === 'ready' &&
+                n.audioFileName &&
+                fs.existsSync(path.join(getCiReProjectDir(projectId, 'audio'), n.audioFileName))
+            )
+          : [];
 
-      // Automatic QC right after render
-      await runQualityControl(projectId, outputFile.fileName).catch((qcErr) => {
-        appendCiReLog(projectId, 'warn', 'qc', `QC tự động lỗi: ${String(qcErr?.message || qcErr)}`);
+        const bgmValid =
+          project.audioMixConfig.bgmEnabled &&
+          project.audioMixConfig.bgmPath &&
+          fs.existsSync(project.audioMixConfig.bgmPath);
+
+        const subtitlePath =
+          project.outputConfig.enableSubtitles &&
+          project.activeSubtitleFile?.path &&
+          fs.existsSync(project.activeSubtitleFile.path)
+            ? project.activeSubtitleFile.path
+            : null;
+
+        const hasVideoPostProcess =
+          Boolean(delogoFilter) || hasMirror || hasZoom || hasSpeed || Boolean(customLogoPath);
+        const needsVideoReencode = Boolean(subtitlePath) || hasVideoPostProcess;
+        const needsFinalPass =
+          readyNarration.length > 0 ||
+          bgmValid ||
+          needsVideoReencode ||
+          project.audioMixConfig.normalizeAudio;
+
+        if (!needsFinalPass) {
+          fs.copyFileSync(joinedPath, tmpFinalPath);
+        } else {
+          updateJob({
+            progressPct: 82,
+            stageLabel: hasVideoPostProcess
+              ? 'Đang trộn âm thanh, phụ đề, xóa/chèn logo, biến đổi khung hình & hoàn thiện MP4...'
+              : 'Đang trộn lời bình, phụ đề & hoàn thiện MP4...',
+          });
+          const finalArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-i', joinedPath];
+          const filterParts: string[] = [];
+          const audioMixLabels: string[] = ['[0:a]'];
+          let inputIdx = 1;
+
+          for (const nar of readyNarration) {
+            const narPath = path.join(getCiReProjectDir(projectId, 'audio'), nar.audioFileName);
+            finalArgs.push('-i', narPath);
+            const delayMs = Math.max(0, Math.round(nar.startSec * 1000));
+            const lbl = `[nar${inputIdx}]`;
+            const nVol = Math.max(0.1, Math.min(1.5, Number(project.audioMixConfig.narrationVolume ?? 1.0)));
+            filterParts.push(
+              `[${inputIdx}:a]volume=${nVol.toFixed(2)},adelay=${delayMs}|${delayMs},aformat=sample_rates=48000:channel_layouts=stereo${lbl}`
+            );
+            audioMixLabels.push(lbl);
+            inputIdx += 1;
+          }
+
+          if (bgmValid) {
+            finalArgs.push('-stream_loop', '-1', '-i', project.audioMixConfig.bgmPath);
+            const bVol = Math.max(0.02, Math.min(0.8, Number(project.audioMixConfig.bgmVolume ?? 0.2)));
+            const lbl = `[bgm${inputIdx}]`;
+            filterParts.push(
+              `[${inputIdx}:a]volume=${bVol.toFixed(2)},atrim=0:${Math.max(1, edl.actualDurationSeconds).toFixed(2)},aformat=sample_rates=48000:channel_layouts=stereo${lbl}`
+            );
+            audioMixLabels.push(lbl);
+            inputIdx += 1;
+          }
+
+          let logoInputIdx: number | null = null;
+          if (customLogoPath) {
+            logoInputIdx = inputIdx;
+            finalArgs.push('-i', customLogoPath);
+            inputIdx += 1;
+          }
+
+          const speedAudioSuffix = hasSpeed ? `,${buildCiReAtempoFilter(speedVal)}` : '';
+          if (audioMixLabels.length > 1) {
+            const norm = project.audioMixConfig.normalizeAudio ? ',loudnorm=I=-16:TP=-1.5:LRA=11' : '';
+            filterParts.push(
+              `${audioMixLabels.join('')}amix=inputs=${audioMixLabels.length}:duration=first:dropout_transition=2${norm}${speedAudioSuffix}[aout]`
+            );
+          } else if (project.audioMixConfig.normalizeAudio) {
+            filterParts.push(`[0:a]loudnorm=I=-16:TP=-1.5:LRA=11${speedAudioSuffix}[aout]`);
+          } else if (hasSpeed) {
+            filterParts.push(`[0:a]${buildCiReAtempoFilter(speedVal)}[aout]`);
+          } else {
+            filterParts.push(`[0:a]anull[aout]`);
+          }
+
+          if (needsVideoReencode) {
+            const preSteps: string[] = ['setpts=PTS-STARTPTS'];
+            if (delogoFilter) {
+              preSteps.push(delogoFilter);
+            }
+            if (pp.mirror === 'horizontal') {
+              preSteps.push('hflip');
+            } else if (pp.mirror === 'vertical') {
+              preSteps.push('vflip');
+            }
+            if (hasZoom) {
+              const z = zoomPct / 100;
+              const sw = Math.max(2, Math.floor((W * z) / 2) * 2);
+              const sh = Math.max(2, Math.floor((H * z) / 2) * 2);
+              if (sw < W || sh < H) {
+                preSteps.push(`scale=${sw}:${sh},pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black`);
+              } else if (sw > W || sh > H) {
+                preSteps.push(`scale=${sw}:${sh},crop=${W}:${H}:(iw-ow)/2:(ih-oh)/2`);
+              }
+            }
+
+            let curVLabel = '[vpre]';
+            filterParts.push(`[0:v]${preSteps.join(',')}${curVLabel}`);
+
+            if (logoInputIdx !== null) {
+              const scalePct = Math.max(5, Math.min(40, Number(pp.customLogoScalePercent) || 15));
+              const targetLogoW = Math.max(24, Math.floor((W * (scalePct / 100)) / 2) * 2);
+              const margin = Math.max(0, Math.min(120, Math.round(Number(pp.customLogoMargin) || 24)));
+              const opacity = Math.max(0.2, Math.min(1.0, Number(pp.customLogoOpacity ?? 0.85)));
+              let overlayPos = `W-w-${margin}:H-h-${margin}`;
+              if (pp.customLogoPosition === 'top-right') overlayPos = `W-w-${margin}:${margin}`;
+              else if (pp.customLogoPosition === 'top-left') overlayPos = `${margin}:${margin}`;
+              else if (pp.customLogoPosition === 'bottom-left') overlayPos = `${margin}:H-h-${margin}`;
+              else if (pp.customLogoPosition === 'center') overlayPos = `(W-w)/2:(H-h)/2`;
+
+              filterParts.push(
+                `[${logoInputIdx}:v]scale=${targetLogoW}:-2,format=rgba,colorchannelmixer=aa=${opacity.toFixed(2)}[wm]`
+              );
+              filterParts.push(`${curVLabel}[wm]overlay=${overlayPos}:eof_action=repeat[vlogo]`);
+              curVLabel = '[vlogo]';
+            }
+
+            const postSteps: string[] = [];
+            if (subtitlePath) {
+              const esc = escapeFfmpegSubtitlePath(subtitlePath);
+              postSteps.push(
+                subtitlePath.toLowerCase().endsWith('.ass') ? `ass='${esc}'` : `subtitles='${esc}'`
+              );
+            }
+            if (hasSpeed) {
+              postSteps.push(`setpts=PTS/${speedVal.toFixed(4)}`);
+            }
+            postSteps.push('format=yuv420p');
+            filterParts.push(`${curVLabel}${postSteps.join(',')}[vout]`);
+          }
+
+          finalArgs.push('-filter_complex', filterParts.join(';'));
+          finalArgs.push('-map', needsVideoReencode ? '[vout]' : '0:v');
+          finalArgs.push('-map', '[aout]');
+
+          if (needsVideoReencode) {
+            finalArgs.push(...videoCodecArgs);
+          } else {
+            finalArgs.push('-c:v', 'copy');
+          }
+          finalArgs.push('-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', tmpFinalPath);
+
+          const expectedFinalDur = hasSpeed
+            ? Math.max(1, edl.actualDurationSeconds / speedVal)
+            : Math.max(1, edl.actualDurationSeconds);
+          const mixRes = await runFfmpegStep({
+            jobId,
+            args: finalArgs,
+            totalDurationSec: expectedFinalDur,
+            timeoutMs: 10 * 60 * 1000,
+            onProgress: (t) => {
+              const p = Math.min(94, 82 + Math.round((t / expectedFinalDur) * 12));
+              updateJob({ progressPct: p });
+            },
+          });
+          if (mixRes.cancelled) return;
+          if (mixRes.code !== 0 || !fs.existsSync(tmpFinalPath)) {
+            throw new Error(`Lỗi hoàn thiện âm thanh/phụ đề/hậu kỳ: ${mixRes.stderr.slice(-260)}`);
+          }
+        }
       });
+    }
+
+    if (cancelledJobs.has(jobId) || abortCtrl.signal.aborted) return;
+    if (!fs.existsSync(tmpFinalPath)) {
+      throw new Error('Không tạo được tệp video đầu ra sau bước render cuối.');
+    }
+
+    // Move finished file atomically into output/
+    fs.renameSync(tmpFinalPath, uniqueOut.filePath);
+    const outStat = fs.statSync(uniqueOut.filePath);
+    const outMeta = await probeSourceVideo(uniqueOut.filePath);
+
+    const outputFile: CiReOutputFile = {
+      id: generateCiReId('out'),
+      fileName: uniqueOut.fileName,
+      filePath: uniqueOut.filePath,
+      streamUrl: `/api/ci-re/projects/${projectId}/output/${encodeURIComponent(uniqueOut.fileName)}/stream`,
+      downloadUrl: `/api/ci-re/projects/${projectId}/output/${encodeURIComponent(uniqueOut.fileName)}/download`,
+      sizeBytes: outStat.size,
+      durationSec: outMeta.durationSec || edl.actualDurationSeconds,
+      resolution: outMeta.width && outMeta.height ? `${outMeta.width}x${outMeta.height}` : `${W}x${H}`,
+      aspectRatio: project.outputConfig.aspectRatio,
+      fps: outMeta.fps || fps,
+      videoCodec: outMeta.videoCodec || 'h264',
+      audioCodec: outMeta.audioCodec || 'aac',
+      qcStatus: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+
+    updateJob(
+      {
+        status: 'completed',
+        progressPct: 96,
+        stageLabel: 'Render hoàn tất! Đang chạy kiểm tra chất lượng (QC)...',
+        processedSec: roundSec(outputFile.durationSec),
+        outputFileName: outputFile.fileName,
+        outputPath: outputFile.filePath,
+        finishedAt: new Date().toISOString(),
+      },
+      'Render hoàn tất! Đang kiểm tra chất lượng (QC)...'
+    );
+
+    updateCiReProject(projectId, (p) => {
+      p.outputFile = outputFile;
+      p.outputHistory = [outputFile, ...(p.outputHistory || [])].slice(0, 20);
+      p.activeRenderJobId = null;
+      p.status = 'quality_checking';
+    });
+
+    appendCiReLog(projectId, 'info', 'render', `Render thành công: ${outputFile.fileName} (${outputFile.durationSec.toFixed(1)}s, ${(outputFile.sizeBytes / (1024 * 1024)).toFixed(2)} MB).`);
+
+    // Automatic QC right after render
+    await runQualityControl(projectId, outputFile.fileName).catch((qcErr) => {
+      appendCiReLog(projectId, 'warn', 'qc', `QC tự động lỗi: ${String(qcErr?.message || qcErr)}`);
     });
   } catch (err: any) {
     const msg = String(err?.message || err);
-    if (cancelledJobs.has(jobId)) return;
+    if (cancelledJobs.has(jobId) || abortCtrl.signal.aborted || msg.includes('JOB_ABORTED')) return;
     appendCiReLog(projectId, 'error', 'render', `Render thất bại: ${msg}`);
     updateJob(
       {
@@ -807,6 +909,7 @@ async function executeRenderJob(jobId: string): Promise<void> {
       p.lastError = msg;
     });
   } finally {
+    activeRenderAborts.delete(jobId);
     cancelledJobs.delete(jobId);
     try {
       fs.rmSync(runTmpDir, { recursive: true, force: true });
@@ -996,7 +1099,10 @@ export async function runQualityControl(projectId: string, outputFileName?: stri
       videoCodec: meta.videoCodec,
       audioCodec: meta.audioCodec,
       hasAudio: !meta.audioMissing,
-      hasSubtitles: Boolean(project.outputConfig.enableSubtitles && project.activeSubtitleFile?.path),
+      hasSubtitles: Boolean(
+        (project.localizationConfig?.enabled && project.localizationConfig?.burnNewSubtitles) ||
+          (project.outputConfig.enableSubtitles && project.activeSubtitleFile?.path)
+      ),
       maxSegmentDurationFound: maxSegFound,
     },
     issues,
